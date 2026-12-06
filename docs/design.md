@@ -117,7 +117,7 @@ Session storage is chosen by transport, not protocol revision, because `ctx.sess
 
 ### Containment (`GIT_BASE_DIR`)
 
-When `GIT_BASE_DIR` is set, every filesystem path the server will hand to git is resolved with `fs.realpath` (symlinks and Windows junctions followed; for a not-yet-existing destination, the nearest existing ancestor is resolved and the remainder appended) and must lie inside the resolved base. A relative `GIT_BASE_DIR` resolves once at startup against the directory the server was launched in, so a project-scoped client config can confine the server to its project without a machine-specific path; client roots never set it. This covers: the resolved repository, `git_clone` destination and any local clone source (`file://` or absolute path), `git_remote` local URLs, `git_worktree` paths, and file-path inputs after joining with the root. Violations throw `outside_base_dir`.
+When `GIT_BASE_DIR` is set, every filesystem path the server will hand to git is resolved with `fs.realpath` (symlinks and Windows junctions followed; for a not-yet-existing destination, the nearest existing ancestor is resolved and the remainder appended) and must lie inside the resolved base. A relative `GIT_BASE_DIR` resolves once at startup against the directory the server was launched in, so a project-scoped client config can confine the server to its project without a machine-specific path; client roots never set it. This covers: the resolved repository, `git_clone` destination and any local clone source (`file://` or absolute path), `git_remote` local URLs, `git_worktree` paths, and file-path inputs after joining with the root. Violations throw `outside_base_dir`. A `file://` URL with no local path (one naming a host other than localhost) throws `invalid_url`.
 
 `git_fetch`, `git_pull`, and `git_push` accept `remote` only as the name of a configured remote (else `remote_not_found`). git also takes a URL or path in that position, which would reach a repository outside the base directory. URLs therefore enter only through `git_remote` and `git_clone`, where they are validated. A remote configured outside the server (a `file://` or absolute URL in `.git/config`) is checked the same way: when its local URL resolves outside the base directory, fetch, pull, and push throw `outside_base_dir`.
 
@@ -224,13 +224,13 @@ Outside this net: `git_clean` (irreversible, behind the confirmation below) and 
 A conflict is a result, never an error. Every sequencer tool, `git_pull`, and `git_stash` pop / apply return:
 
 - `conflicts: [{ path, kind }]` — `kind` from the porcelain v2 `u` entry's XY code: `both-modified` (UU), `both-added` (AA), `deleted-by-us` (DU), `deleted-by-them` (UD), `added-by-us` (AU), `added-by-them` (UA), `both-deleted` (DD).
-- `nextToolSuggestions`, pre-filled: `git_diff { paths: <conflicted> }` to read the markers and `git_add { paths: <conflicted> }` once resolved, then the operation's owner with `{ mode: 'continue' }` and `{ mode: 'abort' }`. The owner is the tool itself for the four sequencer tools, and `git_merge` or `git_rebase` for `git_pull` (by its `strategy`). `git_stash` pop / apply leaves no operation to continue: it suggests only `git_diff` and `git_add`, and names `git_reset { mode: 'merge' }` to back out, with the stash entry kept. The same holds whenever git holds no operation to continue (a conflicted squash merge, a single `noCommit` cherry-pick or revert): the suggestions are `git_diff`, `git_add`, `git_commit`, and `git_reset { mode: 'merge' }` to back out. A multi-commit `noCommit` cherry-pick that stopped on a conflict has no `CHERRY_PICK_HEAD` to continue from: it suggests `git_diff`, `git_add`, `git_commit` (then `continue`), and `abort`. A stop on an empty commit suggests `skip` and `abort` only while the operation is in progress, else nothing.
+- `nextToolSuggestions`, pre-filled: `git_diff { paths: <conflicted> }` to read the markers and `git_add { paths: <conflicted> }` once resolved (a conflicted path starting with `-` is passed as `./<path>`, which the path schema accepts), then the operation's owner with `{ mode: 'continue' }` and `{ mode: 'abort' }`. The owner is the tool itself for the four sequencer tools, and `git_merge` or `git_rebase` for `git_pull` (by its `strategy`). `git_stash` pop / apply leaves no operation to continue: it suggests only `git_diff` and `git_add`, and names `git_reset { mode: 'merge' }` to back out, with the stash entry kept. The same holds whenever git holds no operation to continue (a conflicted squash merge, a single `noCommit` cherry-pick or revert): the suggestions are `git_diff`, `git_add`, `git_commit`, and `git_reset { mode: 'merge' }` to back out. A multi-commit `noCommit` cherry-pick that stopped on a conflict has no `CHERRY_PICK_HEAD` to continue from: it suggests `git_diff`, `git_add`, `git_commit` (then `continue`), and `abort`. A stop on an empty commit suggests `skip` and `abort` only while the operation is in progress, else nothing.
 
 `git_status` detects in-progress operations from markers read as files in the git directory — `MERGE_HEAD`, `rebase-merge/` (step from `msgnum` / `end`) or `rebase-apply/` (from `next` / `last`), `CHERRY_PICK_HEAD`, `REVERT_HEAD`, and `sequencer/todo` (a multi-commit cherry-pick or revert that stopped with only `sequencer/` left; its first todo command, `pick` or `revert`, names the kind) — and emits the same suggestions.
 
 ### Multi-mode inputs
 
-Ten tools choose an arm with a discriminator: `mode` on `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools; `kind` on `git_list_refs`. Their input is a flat `z.object`, never a `z.discriminatedUnion` root: Claude clients reduce a union root to its first branch, so the model would see one mode only (cyanheads/mcp-ts-core#510). The discriminator is an enum whose `.describe()` names each arm's required fields, per-arm fields are optional in the schema, and the handler enforces each arm. `invalid_combination` is declared on all ten (and on `git_switch`); `missing_field` only where an arm has a required field to omit: `git_branch`, `git_remote`, `git_worktree`, `git_merge`, `git_rebase`, `git_cherry_pick`, and `git_revert`. `git_list_refs`, `git_stash`, and `git_tag` have no arm-required field. The two reasons:
+Ten tools choose an arm with a discriminator: `mode` on `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools; `kind` on `git_list_refs`. Their input is a flat `z.object`, never a `z.discriminatedUnion` root: Claude clients reduce a union root to its first branch, so the model would see one mode only (cyanheads/mcp-ts-core#510). The discriminator is an enum whose `.describe()` names each arm's required fields, per-arm fields are optional in the schema, and the handler enforces each arm. `invalid_combination` is declared on all ten (and on `git_switch` and `git_fetch`); `missing_field` only where an arm has a required field to omit: `git_branch`, `git_remote`, `git_worktree`, `git_merge`, `git_rebase`, `git_cherry_pick`, and `git_revert`. `git_list_refs`, `git_stash`, and `git_tag` have no arm-required field. The two reasons:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -532,6 +532,7 @@ Output: `commit: { hash, shortHash, subject, author: { name, email, date }, pare
 | `unresolved_conflicts` | `Conflict` | The index still holds conflicted files from a merge, cherry-pick, revert, rebase, or stash | "List the conflicted files with git_status, resolve them and mark them resolved with git_add, then commit again." |
 | `operation_in_progress` | `Conflict` | `amend` in the middle of a merge or cherry-pick (`data.operation`) | "Commit without amend to conclude the merge or cherry-pick, or abort it with git_merge or git_cherry_pick { mode: 'abort' }." |
 | `signing_failed` | `ConfigurationError` | git config requires signing and it failed | "Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing." |
+| `outside_repository` | `ValidationError` | A `filesToStage` entry resolves outside the repository | "Pass filesToStage entries relative to the repository root that stay inside it, or set path to the repository holding those files." |
 | `pathspec_no_match` | `NotFound` | A `filesToStage` entry matched nothing | "Check the paths with git_status." |
 | `output_limit_exceeded` | `ValidationError` | Reading the new commit's files or the post-commit status exceeded the buffer; the commit exists | "The commit was created; confirm it with git_log { limit: 1 } instead of committing again." |
 
@@ -567,6 +568,7 @@ Output: `mode`, `previousHead`, `head`, `filesAffected: string[]` (both sides of
 | `capture_failed` | `InternalError` | Capturing the working-tree state or the old tip failed; nothing was reset | The shared capture recovery. |
 | `ref_not_found` | `NotFound` | `target` does not resolve | "Find the commit with git_log or git_reflog." |
 | `local_changes_conflict` | `Conflict` | `keep` or `merge` would overwrite local changes | "Stash them with git_stash { mode: 'push' } or use mode: 'hard' (the changes are captured first)." |
+| `no_commits` | `ValidationError` | `keep` on a branch with no commits yet (git needs a `HEAD` commit) | "Reset with mode: 'hard' instead (local changes are captured first), or make a first commit with git_commit and reset again." |
 | `output_limit_exceeded` | `ValidationError` | Reading status or the changed paths exceeded the buffer, before or after resetting | "Check where HEAD points with git_status { includeUntracked: false } before resetting again." |
 
 ### `git_stash`
@@ -588,6 +590,7 @@ Output: `mode`, `stash?: { selector, hash, message }` (created / applied), `drop
 | `capture_failed` | `InternalError` | Capturing stash commits or at-risk paths failed; nothing was changed | The shared capture recovery. |
 | `invalid_combination` | `ValidationError` | A field that does not apply to the chosen mode (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
 | `no_local_changes` | `ValidationError` | `push` with nothing to stash | "Nothing to stash; check git_status." |
+| `no_commits` | `ValidationError` | `push` on a branch with no commits yet | "Make a first commit with git_commit (filesToStage limits it to chosen files), then call git_stash { mode: 'push' } again." |
 | `pathspec_no_match` | `NotFound` | `push` with `paths` that match no tracked file | "Check the paths against git_status; pass includeUntracked: true to stash untracked files." |
 | `stash_not_found` | `NotFound` | The entry does not exist, or the hash passed to `apply` is not a stash-shaped commit | "List entries with git_list_refs { kind: 'stashes' }." |
 | `local_changes_conflict` | `Conflict` | `pop` / `apply` would overwrite local changes | "Commit or stash the current changes first, then apply again." |
@@ -774,6 +777,7 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)): `add { name, u
 | `remote_exists` | `Conflict` | `add` or `rename` onto an existing name, `rename` to the remote's own name included | "Use mode: 'set-url' to re-point it, or pick another name." |
 | `remote_not_found` | `NotFound` | | "List remotes with git_list_refs { kind: 'remotes' }." |
 | `outside_base_dir` | `Forbidden` | The repository path or a local remote URL resolves outside `GIT_BASE_DIR` | "Use a path or local URL inside GIT_BASE_DIR shown in data.baseDir." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` URL has no local path (names a host other than localhost) | "Pass the URL as an absolute path or a file:/// URL with no host." |
 | `repository_locked` | `ServiceUnavailable` | A held config lock (`could not lock config file … File exists`) outlasted the retries | The shared recovery. |
 | `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Inspect configured remotes with git_list_refs { kind: \"remotes\" } before retrying." |
 
@@ -796,6 +800,8 @@ Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forc
 | `remote_not_found` | `NotFound` | The requested or default remote is not configured | "List remotes with git_list_refs { kind: 'remotes' }, or add one with git_remote." |
 | `ref_not_found` | `NotFound` | `branch` does not exist on the remote | "Verify the remote branch name or fetch without branch to update all refs." |
 | `outside_base_dir` | `Forbidden` | The repository, or a local URL configured on the target remote, resolves outside `GIT_BASE_DIR` | "Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` URL configured on the target remote has no local path (names a host other than localhost) | "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host." |
+| `invalid_combination` | `ValidationError` | `all: true` with `remote` or `branch` (`data.fields`) | "Pass all true alone to fetch every remote, or drop all to fetch one remote or branch." |
 | `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Fetch a single branch or remote, or pass depth to limit fetched history." |
 | `auth_failed` | `ConfigurationError` | The remote rejected or never received credentials | "Make credentials available to the server process — an SSH agent reachable via SSH_AUTH_SOCK or a git credential helper — then retry." |
 | `remote_unreachable` | `ServiceUnavailable` (retryable) | DNS, connection, or TLS failure | "Check the network and the URL (git_list_refs { kind: 'remotes' }), then retry." |
@@ -810,12 +816,12 @@ Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forc
 
 The pull fetches with a forced refspec, so an upstream that was force-pushed still updates its remote-tracking ref, and then integrates per `strategy`. Output: `result` ∈ `up-to-date | fast-forward | rebased | merged | conflicts`, `previousHead` and `head` (null on an unborn repository), `commits` (count pulled), `files?`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?`, `nextToolSuggestions`.
 
-Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `output_limit_exceeded` (as `git_fetch`; the `output_limit_exceeded` recovery here is "Call git_fetch for the single target branch first, then integrate with git_merge or git_rebase."), `local_changes_conflict`, `unresolved_conflicts` (the repository already holds unresolved conflicts), `signing_failed`, plus:
+Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `invalid_url`, `output_limit_exceeded` (as `git_fetch`; the `output_limit_exceeded` recovery here is "Call git_fetch for the single target branch first, then integrate with git_merge or git_rebase."), `local_changes_conflict`, `unresolved_conflicts` (the repository already holds unresolved conflicts), `signing_failed`, plus:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
 | `ref_not_found` | `NotFound` | The target branch is not on the remote | "Verify the remote branch name with git_list_refs { kind: 'branches', scope: 'all' } before retrying." |
-| `operation_in_progress` | `Conflict` | A merge is unconcluded (`MERGE_HEAD` exists) when the pull would run `git merge` | "Conclude the merge with git_commit or abort it with git_merge { mode: 'abort' }, then pull again." |
+| `operation_in_progress` | `Conflict` | A merge, rebase, cherry-pick, or revert is in progress (`data.operation`); checked before anything is fetched or captured | "Finish or abort the operation named in data.operation with its tool (git_merge, git_rebase, git_cherry_pick, or git_revert, mode continue or abort), then pull again." |
 | `hook_rejected` | `ValidationError` | A hook rejected the merge commit (`data.hookOutput`); the merge stays in progress | "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }." |
 | `capture_failed` | `InternalError` | The pre-integration capture failed; the pull did not integrate | The shared capture recovery. |
 | `diverged` | `Conflict` | `ff-only` and both sides have commits (`data.ahead`, `data.behind`) | "Call git_pull with strategy 'rebase' to replay local commits, or 'merge' to create a merge commit." |
@@ -848,7 +854,7 @@ Output: `remote`, `updates: [{ localRef?, remoteRef, result: 'new' | 'fast-forwa
 | `remote_rejected` | `ValidationError` | A server-side hook or branch protection rejected the push (`data.remoteMessages`) | "Read the remote's message; branch protection usually means opening a pull request instead." |
 | `no_upstream` | `ValidationError` | No upstream and no `remote` | "Pass remote, or set setUpstream: true on the first push." |
 
-Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir` (as `git_fetch`), and `output_limit_exceeded` ("Push one branch at a time or avoid tags: \"all\" when pushing many refs.").
+Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `invalid_url` (as `git_fetch`), and `output_limit_exceeded` ("Push one branch at a time or avoid tags: \"all\" when pushing many refs.").
 
 ### `git_clone`
 
@@ -871,6 +877,7 @@ Output: `root`, `branch` (null when `branch` named a tag and HEAD is detached), 
 | `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute destination path for the clone before retrying." |
 | `ref_not_found` | `NotFound` | `branch` is neither a branch nor a tag in the source | "Omit branch to check out the remote default branch, or pass a branch or tag that exists in the source." |
 | `repository_not_found` | `NotFound` | The source URL or local path does not name an existing repository | "Check the repository URL; private repositories also report not found when credentials are missing." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` source URL has no local path (names a host other than localhost) | "Pass the source as an absolute path or a file:/// URL with no host." |
 
 Plus `outside_base_dir` (the destination or a local source), `auth_failed`, `remote_unreachable`.
 
@@ -889,6 +896,7 @@ Output: `root`, `branch` (null only when re-initializing a repository whose HEAD
 |:--|:--|:--|:--|
 | `outside_base_dir` | `Forbidden` | The target resolves outside `GIT_BASE_DIR` | "Choose an initialization path inside GIT_BASE_DIR shown in data.baseDir." |
 | `path_not_found` | `NotFound` | The target's parent directory does not exist | "Ensure the parent directory exists on disk before calling git_init." |
+| `path_exists` | `Conflict` | The target exists and is a file, not a directory | "Pass a path that does not exist yet or is an existing directory." |
 | `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute path for the repository to initialize, then retry." |
 | `bare_mismatch` | `Conflict` | The target already holds a repository of the other layout: `bare` requested on a working tree, or not requested on a bare repository (`data.bare` is the existing layout) | "Pass bare matching the existing repository (data.bare) to re-initialize it, or choose a different path." |
 
@@ -899,7 +907,7 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)):
 | `mode` | Fields |
 |:--|:--|
 | `add` | `worktreePath`, `branch?` (create this new branch; excludes `detach`), `commitish?` (check out an existing branch / commit, or base the new branch on it), `detach?`, `lock?`. With neither `branch` nor `commitish`, git checks out a branch named after the directory, creating it from `HEAD` when it does not exist. |
-| `remove` | `worktreePath`, `force?` (tracked changes and untracked files are captured first; ignored files in that worktree are deleted) |
+| `remove` | `worktreePath`, `force?` (tracked changes and untracked files are captured first; ignored files in that worktree are deleted; a worktree with checked-out submodules is removed only with `force`, and their checkouts are deleted uncaptured) |
 | `move` | `worktreePath`, `newPath` |
 | `prune` | `dryRun?` (false) |
 
@@ -914,6 +922,7 @@ Paths obey [Containment](#containment-git_base_dir). Output: `mode`, `worktree?:
 | `ref_not_found` | `NotFound` | `add` named a `commitish` that is not a branch, tag, or commit | "Check the name with git_list_refs { kind: 'branches', scope: 'all' } or { kind: 'tags' }, or omit commitish to start from HEAD." |
 | `branch_exists` | `Conflict` | `add` with `branch` that exists | "Pass it as commitish to check it out, or pick a new branch name." |
 | `branch_checked_out` | `Conflict` | `add` of a branch checked out elsewhere | "Pass detach true with that commitish, or create and check out a separate branch." |
+| `worktree_has_submodules` | `Conflict` | `remove` without `force`, or `move`, of a worktree with checked-out submodules (git refuses both; only `remove` with `force` gets through) | "Pass force true to remove it (its submodule checkouts are deleted uncaptured); git never moves such a worktree, so remove it and add a new one at newPath instead." |
 | `worktree_dirty` | `Conflict` | `remove` with changes and no `force` | "Commit or stash the changes in that worktree, or pass force: true (tracked and untracked changes are captured first; ignored files are deleted)." |
 | `path_exists` | `Conflict` | `add` / `move` target exists | "Choose a path that does not exist yet." |
 | `capture_failed` | `InternalError` | The pre-removal capture failed; the worktree was not removed | The shared capture recovery. |
