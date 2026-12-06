@@ -117,9 +117,13 @@ Session storage is chosen by transport, not protocol revision, because `ctx.sess
 
 ### Containment (`GIT_BASE_DIR`)
 
-When `GIT_BASE_DIR` is set, every filesystem path the server will hand to git is resolved with `fs.realpath` (symlinks and Windows junctions followed; for a not-yet-existing destination, the nearest existing ancestor is resolved and the remainder appended) and must lie inside the resolved base. A relative `GIT_BASE_DIR` resolves once at startup against the directory the server was launched in, so a project-scoped client config can confine the server to its project without a machine-specific path; client roots never set it. This covers: the resolved repository, `git_clone` destination and any local clone source (`file://` or absolute path), `git_remote` local URLs, `git_worktree` paths, and file-path inputs after joining with the root. Violations throw `outside_base_dir`. A `file://` URL with no local path (one naming a host other than localhost) throws `invalid_url`.
+When `GIT_BASE_DIR` is set, every filesystem path the server will hand to git is resolved with `fs.realpath` (symlinks and Windows junctions followed; for a not-yet-existing destination, the nearest existing ancestor is resolved and the remainder appended) and must lie inside the resolved base. A relative `GIT_BASE_DIR` resolves once at startup against the directory the server was launched in, so a project-scoped client config can confine the server to its project without a machine-specific path; client roots never set it. This covers: the resolved repository, `git_clone` destination and any local clone source (`file://` or absolute path), `git_remote` local URLs, `git_worktree` paths, and file-path inputs after joining with the root. Violations throw `outside_base_dir`.
 
-`git_fetch`, `git_pull`, and `git_push` accept `remote` only as the name of a configured remote (else `remote_not_found`). git also takes a URL or path in that position, which would reach a repository outside the base directory. URLs therefore enter only through `git_remote` and `git_clone`, where they are validated. A remote configured outside the server (a `file://` or absolute URL in `.git/config`) is checked the same way: when its local URL resolves outside the base directory, fetch, pull, and push throw `outside_base_dir`.
+git receives a local clone source or remote URL as written, so the check judges the path git opens. A `file://` URL is parsed as git parses it: percent-decoded, with the path running from the first `/` after `file://`, never read as a WHATWG URL. The path resolves one component at a time, so a symlink resolves before a following `..`, as the kernel resolves it. The suffixed paths git tries (`/.git`, `.git/.git`, `.git`, and `.bundle` for a clone) and the target of any gitfile among them are checked too. A local URL git would read differently than written throws `invalid_url`: a `file://` URL naming a host other than localhost, carrying a raw `?` or `#` (spell them `%3F` and `%23`), or with malformed or NUL percent-encoding; a path git reads as a bracketed host (a leading `[`, or `@[`) or a `~` home directory; and a configured URL that is not valid UTF-8.
+
+`git_fetch`, `git_pull`, and `git_push` accept `remote` only as the name of a configured remote (else `remote_not_found`). git also takes a URL or path in that position, which would reach a repository outside the base directory. URLs therefore enter only through `git_remote` and `git_clone`, where they are validated. A remote configured outside the server (a `file://` or absolute URL in `.git/config`) is checked the same way, along with every `url.<base>.insteadOf` or `pushInsteadOf` rewrite that matches it: when any of them resolves outside the base directory, fetch, pull, and push throw `outside_base_dir`.
+
+With or without `GIT_BASE_DIR`, a bare repository or git directory inside another repository's working tree is refused with `embedded_repository`, because its config could name programs for git to run. The refusal applies wherever such a path is reached: as a tool `path`, the session working directory, a client root, or the launch directory; as a local clone source, a `git_remote` URL, or a configured remote URL (and its `insteadOf` rewrites) on fetch, pull, and push; and as the target of a bare `git_clone` or `git_init`.
 
 ### Argument safety
 
@@ -136,7 +140,7 @@ Values that must begin with a dash as data (commit, merge, tag, and stash messag
 - `ctx.signal` aborts and timeouts kill the git child: SIGTERM, then SIGKILL after a grace period (see [Concurrency](#concurrency)). On POSIX, git spawns in its own session (`detached: true`), so it has no controlling terminal: an ssh host-key or passphrase prompt, or a terminal pinentry, fails and is classified instead of writing to the client's terminal and hanging. The kill signals the whole process group, so ssh and credential-helper children die with git.
 - `GIT_MAX_COMMAND_TIMEOUT_MS` bounds each invocation; exceeding it throws the framework `Timeout`.
 - `GIT_MAX_BUFFER_SIZE_MB` caps captured stdout; tools with byte budgets size their queries so the cap is a backstop, and exceeding it throws `output_limit_exceeded`, whose message states the overflow and whose per-tool recovery names that tool's narrowing parameters.
-- Environment: the server's environment passes through (credential helpers, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GNUPGHOME`, `HOME`), overlaid with `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_PAGER=cat`, `PAGER=cat`, `GIT_EDITOR=true`, `GIT_ALLOW_PROTOCOL=https:http:ssh:git:file` (limits git to those transports, whatever a configured URL names), `GIT_OPTIONAL_LOCKS=0` on reads only (read commands never write the index or contend for `index.lock`), and `LC_ALL=C` (stable machine output; paths come from `-z` formats, so no locale-dependent quoting). `log`, `show`, and `reflog` also run with `-c log.showSignature=false`, so a user's `log.showSignature` cannot put verification text into the records the parsers read. `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are set from config when configured. Diff and patch commands (`git_diff`, `git_show`, `git_log`) pass `--no-ext-diff`, `--no-textconv`, and `--color=never` so user diff drivers (e.g., difftastic, delta) and `color.ui=always` cannot corrupt unified-diff parsing or invoke external programs.
+- Environment: the server's environment passes through (credential helpers, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GNUPGHOME`, `HOME`), overlaid with `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_PAGER=cat`, `PAGER=cat`, `GIT_EDITOR=true`, `GIT_ALLOW_PROTOCOL=https:http:ssh:git:file` (limits git to those transports, whatever a configured URL names), `GIT_OPTIONAL_LOCKS=0` on reads only (read commands never write the index or contend for `index.lock`), and `LC_ALL=C` (stable machine output; paths come from `-z` formats, so no locale-dependent quoting). `log`, `show`, and `reflog` also run with `-c log.showSignature=false`, so a user's `log.showSignature` cannot put verification text into the records the parsers read. Every git call also runs with `-c safe.bareRepository=explicit`, and the runner passes `--bare` when the working directory is itself a standalone bare repository. `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are set from config when configured. Diff and patch commands (`git_diff`, `git_show`, `git_log`) pass `--no-ext-diff`, `--no-textconv`, and `--color=never` so user diff drivers (e.g., difftastic, delta) and `color.ui=always` cannot corrupt unified-diff parsing or invoke external programs.
 - Parsing reads machine formats only: `status --porcelain=v2 -z`, NUL-delimited `--format` strings, `--numstat -z`, `blame --porcelain`, `merge-tree -z`, `push --porcelain`, `for-each-ref --format` (every field ends in `%00`, and records are read back by field count, so a multi-line tag body cannot split one), `config -z --get-regexp`. Human-readable output is parsed in two places only, both stable under `LC_ALL=C` and covered by tests: a stderr pattern table that classifies failures (locks, an existing ref, an unfinished operation, signing, auth, a missing repository, an unreachable remote, local changes, lease and non-fast-forward rejections, pathspecs, paths outside the repository, invalid patterns, missing refs and remotes, and git merge's "Not committing merge" line as `hook_rejected`), and `git clean`'s `Would remove` / `Removing` lines (see [`git_clean`](#git_clean)).
 - Object names are full hex SHAs (40 or 64 characters; SHA-256 repositories work unchanged) plus `shortHash` where a human reads it. Dates are ISO 8601 strings.
 
@@ -156,7 +160,7 @@ One signing path serves every commit-creating operation: `git_commit`, `git_merg
 
 | `GIT_SIGN_COMMITS` | Flags passed | On signing failure |
 |:--|:--|:--|
-| unset (default) | none — git config decides (`commit.gpgSign`, `tag.gpgSign`, `gpg.format`) | Abort any partial state, throw `signing_failed` |
+| unset (default) | none — git config decides (`commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, `gpg.format`) | Abort any partial state, throw `signing_failed` |
 | `true` | `-S` / `--gpg-sign` (tags: `-s`) | Abort any partial state, re-run with `--no-gpg-sign` / `--no-sign`, return `signed: false` + `signingWarning` |
 | `false` | `--no-gpg-sign` / `--no-sign` | n/a |
 
@@ -259,7 +263,7 @@ Every string the model reads resolves from the same flag, so none names a disabl
 
 ### Shared error contract
 
-Declared inline in every repository-scoped tool's own `errors` array — the framework keeps each contract with its tool rather than in a shared constant. Exceptions: `git_set_working_dir` declares neither `ambiguous_working_directory` (it takes an explicit path) nor `output_limit_exceeded`; `git_wrapup_instructions` declares only `outside_base_dir` and `ambiguous_working_directory`; `git_clone` and `git_init` take a destination and declare their own set.
+Declared inline in every repository-scoped tool's own `errors` array — the framework keeps each contract with its tool rather than in a shared constant. Exceptions: `git_set_working_dir` declares neither `ambiguous_working_directory` (it takes an explicit path) nor `output_limit_exceeded`; `git_wrapup_instructions` declares only `outside_base_dir`, `embedded_repository`, and `ambiguous_working_directory`; `git_clone` and `git_init` take a destination and declare their own set.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -268,6 +272,7 @@ Declared inline in every repository-scoped tool's own `errors` array — the fra
 | `path_not_found` | `NotFound` | The resolved path does not exist | "Check the directory exists, then call git_set_working_dir with its absolute path." |
 | `not_a_repository` | `NotFound` | The path exists but is not inside a git repository | "Call git_init to create a repository there, or git_set_working_dir with an existing repository." (read-only: "Call git_set_working_dir with an existing repository.") |
 | `outside_base_dir` | `Forbidden` | A resolved real path lies outside `GIT_BASE_DIR` | "Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it." (`git_fetch`, `git_pull`, `git_push`, `git_remote`, `git_clone`, `git_init`, and `git_worktree` word it for their own targets: a remote's local URL, a destination, a worktree path.) |
+| `embedded_repository` | `Forbidden` | The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run | "Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree." (`git_fetch`, `git_pull`, `git_push`, `git_remote`, `git_clone`, and `git_init` word it for their own targets: a remote's local URL, a clone source, a bare destination.) |
 | `output_limit_exceeded` | `ValidationError` | git output exceeded `GIT_MAX_BUFFER_SIZE_MB`. Declared on `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, `git_changelog_analyze`, `git_add`, `git_commit`, `git_restore`, `git_reset`, `git_clean`, `git_remote`, `git_fetch`, `git_pull`, `git_push`, and `git_worktree` | Per tool — names that tool's narrowing parameters (`paths`, `limit`, `maxBytes`, line range). Where the output is read after the mutation (`git_add`, `git_commit`, `git_restore`, `git_reset`), the recovery says the mutation completed. |
 | `repository_locked` | `ServiceUnavailable` | The 18 write tools (every write tool except `git_clone` and `git_init`): another git process held a lock through the retries (`data.lockFile`, `data.lockAgeSeconds`) | "Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it." |
 
@@ -315,7 +320,7 @@ Mechanics: one `git status --porcelain=v2 --branch -z` call plus the marker chec
 
 Output: `guidance` (markdown — the file at `GIT_WRAPUP_INSTRUCTIONS_PATH` when set, else the built-in protocol carried from 2.x: orient on project conventions, then acceptance criteria for diff review, version bump, changelog, docs, verification, atomic Conventional Commits, and an annotated tag), `diagnostics: { branch?, isClean?, stagedCount?, unstagedCount?, untrackedCount?, ahead?, behind?, headTagged, recentCommits (≤ 5), recentTags (≤ 3) }` (the status fields are omitted when the status read fails; the whole object is absent when no repository resolves — `no_working_directory`, `path_not_found`, and `not_a_repository` succeed with a notice), `nextToolSuggestions` pre-filled from diagnostics: unstaged changes → `git_diff {}`; staged changes → `git_diff { staged: true }`; clean and ahead of upstream → `git_log { revision: '<upstream>..HEAD' }`.
 
-`GIT_WRAPUP_INSTRUCTIONS_PATH` is read once at startup; an unreadable file fails startup with a `ConfigurationError` naming the path (2.x silently fell back to the default). Errors: `outside_base_dir`, and `ambiguous_working_directory` (more than one client root is a repository, so there is no one to report on).
+`GIT_WRAPUP_INSTRUCTIONS_PATH` is read once at startup; an unreadable file fails startup with a `ConfigurationError` naming the path (2.x silently fell back to the default). Errors: `outside_base_dir`, `embedded_repository`, and `ambiguous_working_directory` (more than one client root is a repository, so there is no one to report on).
 
 ### `git_diff`
 
@@ -343,9 +348,9 @@ Comparison matrix (echoed as `comparison` enrichment, e.g. `working tree vs inde
 | X | — | true | index vs X |
 | X | Y | — | X vs Y (`mergeBase`: merge-base(X, Y) vs Y) |
 
-Output: `files: [{ path, from?, change, insertions, deletions, binary, excluded?, truncated? }]`, `patch?` (unified diff; absent for `detail: 'files'`), `totals: { files, insertions, deletions }`, `truncatedFiles?` (paths whose hunks were cut, plus untracked files past the first 200; call again with `paths` to read one in full).
+Output: `files: [{ path, from?, change, insertions, deletions, binary, excluded?, truncated?, unmerged? }]`, `patch?` (unified diff; absent for `detail: 'files'`), `totals: { files, insertions, deletions }`, `truncatedFiles?` (paths whose hunks were cut, plus untracked files past the first 200; call again with `paths` to read one in full).
 
-Mechanics: `--numstat -z -M` and `--name-status -z -M` first, then the patch with `-M`; the patch is split on `diff --git` boundaries and admitted file by file until `maxBytes`, so a cut never lands mid-hunk. A conflicted file's `diff --cc` block is kept as one unit. With `includeUntracked`, the first 200 untracked files are diffed; the rest are listed in `truncatedFiles` with a notice.
+Mechanics: `--numstat -z -M` and `--name-status -z -M` first, then the patch with `-M`; the patch is split on `diff --git` boundaries and admitted file by file until `maxBytes`, so a cut never lands mid-hunk. A conflicted file's `diff --cc` block is kept as one unit. git's stat reads list a conflicted path twice (a `U` row, then the working tree against `HEAD`'s side when they differ); `files` lists it once, with that comparison's change and counts and `unmerged: true`. With `includeUntracked`, the first 200 untracked files are diffed; the rest are listed in `truncatedFiles` with a notice.
 
 Zero-result notice fragments: working tree vs index with staged changes present → "Changes are staged — call git_diff with staged: true."; untracked files present and `includeUntracked` false → "Untracked files are not shown — set includeUntracked: true."; ref comparison → "No differences between <base> and <head>."
 
@@ -353,6 +358,7 @@ Zero-result notice fragments: working tree vs index with staged changes present 
 |:--|:--|:--|:--|
 | `ref_not_found` | `NotFound` | `base` or `head` does not resolve | "Check the name with git_list_refs (branches or tags) or git_log." |
 | `head_requires_base` | `ValidationError` | `head` or `mergeBase` without `base` | "Pass base as well, or omit head to compare against the working tree." |
+| `bare_repository` | `ValidationError` | The repository is bare, and the comparison reads the working tree or the index (no `head`) | "Pass both base and head to compare two commits, or pass path naming a non-bare clone or linked worktree of the repository." |
 | `outside_base_dir` | `Forbidden` | The repository or a `paths` entry resolves outside `GIT_BASE_DIR` | The shared recovery. |
 | `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
 | `output_limit_exceeded` | `ValidationError` | Raw diff output exceeded the buffer (`data.maxBufferBytes`) before `maxBytes` could trim it | "Narrow the diff with paths, or use detail: \"files\" to list changed files without hunks." |
@@ -421,6 +427,7 @@ Output: `commits: [{ hash, shortHash, author, authorEmail, date, summary }]` (ea
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
+| `bare_repository` | `ValidationError` | The repository is bare and `revision` is omitted, so there is no working-tree file to blame | "Pass revision (for example HEAD) to blame a committed version, or pass path naming a non-bare clone or linked worktree." |
 | `outside_repository` | `ValidationError` | `filePath` resolves outside the repository | "Pass filePath relative to the repository root and inside it, or set path to the repository holding that file." |
 | `ref_not_found` | `NotFound` | `revision` does not resolve to a commit or ref | "Check the revision name with git_list_refs or git_log." |
 | `file_not_found` | `NotFound` | `filePath` is not a tracked file at the revision (a directory or submodule path included) | "Check the path with git_status, or find where it moved with git_log { paths, follow: true }." |
@@ -502,6 +509,7 @@ Output: `staged: [{ path, change }]` (the index after the call), `unstagedRemain
 | `paths_or_patch_required` | `ValidationError` | Neither or both supplied | "Pass paths (use [\".\"] for everything) or patch, not both." |
 | `pathspec_no_match` | `NotFound` | A pathspec matched nothing | "Check the paths with git_status." |
 | `patch_does_not_apply` | `Conflict` | `--check` failed | "Regenerate the patch from a fresh git_diff and retry; hunks must match the current working tree." |
+| `bare_repository` | `ValidationError` | The repository is bare, so it has no working tree or index to stage into | "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone." |
 | `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
 | `output_limit_exceeded` | `ValidationError` | Reading the index after staging exceeded the buffer; the staging itself completed | "The changes were staged; inspect the index with git_diff { staged: true } or git_status { includeUntracked: false } before staging again." |
 
@@ -567,7 +575,7 @@ Output: `mode`, `previousHead`, `head`, `filesAffected: string[]` (both sides of
 |:--|:--|:--|:--|
 | `capture_failed` | `InternalError` | Capturing the working-tree state or the old tip failed; nothing was reset | The shared capture recovery. |
 | `ref_not_found` | `NotFound` | `target` does not resolve | "Find the commit with git_log or git_reflog." |
-| `local_changes_conflict` | `Conflict` | `keep` or `merge` would overwrite local changes | "Stash them with git_stash { mode: 'push' } or use mode: 'hard' (the changes are captured first)." |
+| `local_changes_conflict` | `Conflict` | `keep` or `merge` would overwrite local changes | "Reset with mode: 'hard' instead (local changes are captured first), or, on a branch with commits, stash them with git_stash { mode: 'push' } and reset again." |
 | `no_commits` | `ValidationError` | `keep` on a branch with no commits yet (git needs a `HEAD` commit) | "Reset with mode: 'hard' instead (local changes are captured first), or make a first commit with git_commit and reset again." |
 | `output_limit_exceeded` | `ValidationError` | Reading status or the changed paths exceeded the buffer, before or after resetting | "Check where HEAD points with git_status { includeUntracked: false } before resetting again." |
 
@@ -672,7 +680,7 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)):
 | `create` | `name`, `target?` (HEAD), `message?` (makes it annotated), `force?` |
 | `delete` | `name` |
 
-Signing per [Signing](#signing). A signed tag is always annotated, and git refuses to sign one without a message. So when signing will apply (`GIT_SIGN_COMMITS=true`, or unset with `git config --type=bool tag.gpgSign` true) and no `message` is given, the server passes `--message=<name>`. Output: `mode`, `tag: { name, target, annotated, signed }`, `signingWarning?`, `previousTarget?` (force overwrite, delete — pinned; recreate with `git_tag { mode: 'create', name, target: '<previousTarget>' }`), `recovery?`. Pushing tags is `git_push { tags }`.
+Signing per [Signing](#signing). A signed tag is always annotated, and git refuses to sign one without a message. So when signing will apply (`GIT_SIGN_COMMITS=true`, or unset with `git config --type=bool tag.gpgSign` true) and no `message` is given, the server passes `--message=<name>`. A `message` goes in with `-F`, which makes the tag annotated without `-a`: `-a` would override `tag.forceSignAnnotated`, so the server adds it only beside `--no-sign`, which that setting otherwise overrides. Output: `mode`, `tag: { name, target, annotated, signed }`, `signingWarning?`, `previousTarget?` (force overwrite, delete — pinned; recreate with `git_tag { mode: 'create', name, target: '<previousTarget>' }`), `recovery?`. Pushing tags is `git_push { tags }`.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -690,7 +698,7 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)); `start` fields
 | Param | Type | Default | Notes |
 |:--|:--|:--|:--|
 | `ref` | ref | — | Required: branch or commit to merge into the current branch. |
-| `preview` | boolean | `false` | Report the outcome without touching the index, working tree, or HEAD (`git merge-tree --write-tree --name-only -z HEAD <ref>`; exit 1 = conflicts). Requires git ≥ 2.38. Uses git's default strategy: `strategy` and `strategyOption` are not applied. A repository with no commits yet has nothing to merge into (`ref_not_found`). |
+| `preview` | boolean | `false` | Report the outcome without touching the index, working tree, or HEAD (`git merge-tree --write-tree --name-only -z HEAD <ref>`; exit 1 = conflicts). Requires git ≥ 2.38. Uses git's default strategy: `strategy` and `strategyOption` are not applied. A branch with no commits yet has nothing to merge into (`no_commits`). |
 | `fastForward` | `'allow' \| 'only' \| 'never'` | `'allow'` | `--ff` / `--ff-only` / `--no-ff`. |
 | `squash` | boolean | `false` | `--squash`: stage the result without committing. |
 | `message` | string | — | Merge commit message (`-F`). |
@@ -704,7 +712,8 @@ Output: `result` ∈ `preview | up-to-date | fast-forward | merged | squashed | 
 | `capture_failed` | `InternalError` | Capturing at-risk files or conflict resolutions failed; nothing was changed | The shared capture recovery. |
 | `missing_field` | `ValidationError` | `start` without `ref` | "Pass ref when starting a merge, or switch to mode continue or abort." |
 | `invalid_combination` | `ValidationError` | Start-only fields with `continue` / `abort` (`data.fields`) | "Remove the fields in data.fields because they only apply to mode start." |
-| `ref_not_found` | `NotFound` | `ref` does not resolve, or a preview runs on a repository with no commits | "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `ref_not_found` | `NotFound` | `ref` does not resolve | "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `no_commits` | `ValidationError` | A preview on a branch with no commits yet, checked before `ref` resolves | "Make a first commit on this branch with git_commit, then preview the merge again." |
 | `local_changes_conflict` | `Conflict` | Local changes would be overwritten | "Commit or stash them (git_commit, git_stash { mode: 'push' }), then merge again." |
 | `operation_in_progress` | `Conflict` | Another operation is in progress on `start` | "Finish or abort it first; git_status shows which." |
 | `no_operation_in_progress` | `ValidationError` | `continue` / `abort` with no merge in progress | "Nothing to continue or abort; inspect repository state with git_status. A conflicted squash merge records no merge: commit it with git_commit or back it out with git_reset { mode: 'merge' }." |
@@ -738,6 +747,7 @@ A rebase needs a clean tree; `start` does not auto-stash (the agent decides wher
 | `missing_field` | `ValidationError` | `start` without `upstream` | "Pass upstream when starting a rebase, or choose mode continue, skip, or abort." |
 | `invalid_combination` | `ValidationError` | Start-only fields with `continue` / `skip` / `abort` (`data.fields`) | "Remove the fields in data.fields because they only apply to mode start." |
 | `ref_not_found` | `NotFound` | `upstream` or `onto` does not resolve | "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `no_commits` | `ValidationError` | `start` on a branch with no commits yet, checked before the clean-tree check and ref resolution | "Make a first commit on this branch with git_commit; a branch with no commits has nothing to rebase." |
 | `local_changes_conflict` | `Conflict` | The tree is not clean | "Commit or stash the changes (git_commit, git_stash { mode: 'push' }), then rebase again." |
 | `plan_mismatch` | `ValidationError` | Plan commits ≠ the replay set (`data.expected`, `data.missing`, `data.unknown`) | "List every commit in data.expected exactly once, in the new order; use action 'drop' to remove one." |
 | `invalid_plan` | `ValidationError` | `reword` without `message`, a `message` on any action but `reword` / `squash`, the first plan entry that is not a `drop` being a `squash` / `fixup`, duplicates, `plan` with `autosquash` / `rebaseMerges` | "Fix every issue listed in data.problems and retry git_rebase." |
@@ -777,7 +787,8 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)): `add { name, u
 | `remote_exists` | `Conflict` | `add` or `rename` onto an existing name, `rename` to the remote's own name included | "Use mode: 'set-url' to re-point it, or pick another name." |
 | `remote_not_found` | `NotFound` | | "List remotes with git_list_refs { kind: 'remotes' }." |
 | `outside_base_dir` | `Forbidden` | The repository path or a local remote URL resolves outside `GIT_BASE_DIR` | "Use a path or local URL inside GIT_BASE_DIR shown in data.baseDir." |
-| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` URL has no local path (names a host other than localhost) | "Pass the URL as an absolute path or a file:/// URL with no host." |
+| `embedded_repository` | `Forbidden` | The repository path, or the local remote URL, names a git directory inside the working tree of another repository | "Point the remote at a repository outside every other working tree, such as the containing repository in data.containingRepository." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a local URL has no single path to check: a `file://` URL naming a host other than localhost or carrying a raw `?` or `#`, or a path git reads as a bracketed host or `~` home directory ([Containment](#containment-git_base_dir)) | "Pass the URL as an absolute path or a file:/// URL with no host." |
 | `repository_locked` | `ServiceUnavailable` | A held config lock (`could not lock config file … File exists`) outlasted the retries | The shared recovery. |
 | `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Inspect configured remotes with git_list_refs { kind: \"remotes\" } before retrying." |
 
@@ -800,7 +811,8 @@ Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forc
 | `remote_not_found` | `NotFound` | The requested or default remote is not configured | "List remotes with git_list_refs { kind: 'remotes' }, or add one with git_remote." |
 | `ref_not_found` | `NotFound` | `branch` does not exist on the remote | "Verify the remote branch name or fetch without branch to update all refs." |
 | `outside_base_dir` | `Forbidden` | The repository, or a local URL configured on the target remote, resolves outside `GIT_BASE_DIR` | "Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote." |
-| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` URL configured on the target remote has no local path (names a host other than localhost) | "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host." |
+| `embedded_repository` | `Forbidden` | The repository path, or a local URL configured on the target remote, names a git directory inside the working tree of another repository | "Re-point the remote with git_remote { mode: 'set-url' } to a repository outside every other working tree, or fetch another remote." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a local URL configured on the target remote has no single path to check: a `file://` URL naming a host other than localhost or carrying a raw `?` or `#`, or a path git reads as a bracketed host or `~` home directory ([Containment](#containment-git_base_dir)) | "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host." |
 | `invalid_combination` | `ValidationError` | `all: true` with `remote` or `branch` (`data.fields`) | "Pass all true alone to fetch every remote, or drop all to fetch one remote or branch." |
 | `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Fetch a single branch or remote, or pass depth to limit fetched history." |
 | `auth_failed` | `ConfigurationError` | The remote rejected or never received credentials | "Make credentials available to the server process — an SSH agent reachable via SSH_AUTH_SOCK or a git credential helper — then retry." |
@@ -816,7 +828,7 @@ Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forc
 
 The pull fetches with a forced refspec, so an upstream that was force-pushed still updates its remote-tracking ref, and then integrates per `strategy`. Output: `result` ∈ `up-to-date | fast-forward | rebased | merged | conflicts`, `previousHead` and `head` (null on an unborn repository), `commits` (count pulled), `files?`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?`, `nextToolSuggestions`.
 
-Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `invalid_url`, `output_limit_exceeded` (as `git_fetch`; the `output_limit_exceeded` recovery here is "Call git_fetch for the single target branch first, then integrate with git_merge or git_rebase."), `local_changes_conflict`, `unresolved_conflicts` (the repository already holds unresolved conflicts), `signing_failed`, plus:
+Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `embedded_repository`, `invalid_url`, `output_limit_exceeded` (as `git_fetch`; the `output_limit_exceeded` recovery here is "Call git_fetch for the single target branch first, then integrate with git_merge or git_rebase."), `local_changes_conflict`, `unresolved_conflicts` (the repository already holds unresolved conflicts), `signing_failed`, plus:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -854,7 +866,7 @@ Output: `remote`, `updates: [{ localRef?, remoteRef, result: 'new' | 'fast-forwa
 | `remote_rejected` | `ValidationError` | A server-side hook or branch protection rejected the push (`data.remoteMessages`) | "Read the remote's message; branch protection usually means opening a pull request instead." |
 | `no_upstream` | `ValidationError` | No upstream and no `remote` | "Pass remote, or set setUpstream: true on the first push." |
 
-Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `invalid_url` (as `git_fetch`), and `output_limit_exceeded` ("Push one branch at a time or avoid tags: \"all\" when pushing many refs.").
+Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `embedded_repository`, `invalid_url` (as `git_fetch`), and `output_limit_exceeded` ("Push one branch at a time or avoid tags: \"all\" when pushing many refs.").
 
 ### `git_clone`
 
@@ -877,7 +889,8 @@ Output: `root`, `branch` (null when `branch` named a tag and HEAD is detached), 
 | `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute destination path for the clone before retrying." |
 | `ref_not_found` | `NotFound` | `branch` is neither a branch nor a tag in the source | "Omit branch to check out the remote default branch, or pass a branch or tag that exists in the source." |
 | `repository_not_found` | `NotFound` | The source URL or local path does not name an existing repository | "Check the repository URL; private repositories also report not found when credentials are missing." |
-| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a `file://` source URL has no local path (names a host other than localhost) | "Pass the source as an absolute path or a file:/// URL with no host." |
+| `invalid_url` | `ValidationError` | With `GIT_BASE_DIR` set, a local source URL has no single path to check: a `file://` URL naming a host other than localhost or carrying a raw `?` or `#`, or a path git reads as a bracketed host ([Containment](#containment-git_base_dir)) | "Pass the source as an absolute path or a file:/// URL with no host." |
+| `embedded_repository` | `Forbidden` | The local clone source is a git directory inside the working tree of another repository, or `bare` or `mirror` would create one there | "Clone from a repository outside every other working tree, and choose a bare destination outside them too." |
 
 Plus `outside_base_dir` (the destination or a local source), `auth_failed`, `remote_unreachable`.
 
@@ -895,6 +908,7 @@ Output: `root`, `branch` (null only when re-initializing a repository whose HEAD
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
 | `outside_base_dir` | `Forbidden` | The target resolves outside `GIT_BASE_DIR` | "Choose an initialization path inside GIT_BASE_DIR shown in data.baseDir." |
+| `embedded_repository` | `Forbidden` | `bare` is true and the target sits inside the working tree of another repository | "Choose a path outside every working tree for a bare repository, or omit bare to create a normal one." |
 | `path_not_found` | `NotFound` | The target's parent directory does not exist | "Ensure the parent directory exists on disk before calling git_init." |
 | `path_exists` | `Conflict` | The target exists and is a file, not a directory | "Pass a path that does not exist yet or is an existing directory." |
 | `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute path for the repository to initialize, then retry." |
@@ -1048,6 +1062,8 @@ Read-only variant: drops the parallel-agents, conflict, capture, and confirmatio
 15. **Every discard is captured: mid-conflict, untracked, and ignored files included.** A sequencer `abort` discards resolution work as surely as `reset --hard` discards edits, and git overwrites ignored files on checkout and merge by default. So capture takes the tracked working tree, conflicts and all, plus every untracked or ignored file in the path of incoming content. One hand-built construction covers every case, since `stash create` can neither include such files nor run on an unmerged index.
 16. **Concurrency is made safe per working tree, not per agent.** MCP identifies connections, not agents, so the server cannot give each agent its own state. It serializes writes to a working tree, reports lock contention as a typed retryable error, and steers parallel agents to a worktree each.
 17. **A relative `GIT_BASE_DIR` resolves against the launch directory, never client roots.** It lets a portable project config confine the server without a machine-specific path. The containment boundary is operator config, so it never comes from the client: roots are client-supplied, and the 2026-07-28 revision deprecates them.
+18. **Local URLs are checked as git reads them, and refused rather than rewritten when that reading is ambiguous.** git stores a clone source or remote URL as written (`remote.origin.url`, what `git_list_refs` shows), and a local-path clone and a `file://` clone use different transports, so handing git a normalized path would change what the caller configured. The check models git's URL parsing and the kernel's path resolution instead, and a URL another reader would parse differently (a raw `?` or `#`, a bracketed host) is refused in favor of a spelling with one reading.
+19. **Embedded repositories are refused twice: by git's `safe.bareRepository=explicit` and by the server's filesystem check.** The setting needs git 2.38 or newer and fails with git's own message rather than a typed error. The server check refuses an embedded bare repository or git directory on any git version, with a declared `embedded_repository` reason the caller can act on.
 
 ## Known Limitations
 
