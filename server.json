@@ -105,7 +105,7 @@
         },
         {
           "name": "GIT_ELICIT_CONFIRMATION",
-          "description": "When 'true', confirm git_clean and protected-branch pushes via interactive MCP elicitation instead of confirmed: true.",
+          "description": "Opt-in, default 'false'. When 'true', confirm git_clean (preview: false), force-push or delete on a protected branch, and force-push with tags via interactive MCP elicitation instead of confirmed: true.",
           "format": "string",
           "isRequired": false,
           "isSecret": false,
@@ -253,7 +253,7 @@
         },
         {
           "name": "GIT_ELICIT_CONFIRMATION",
-          "description": "When 'true', confirm git_clean and protected-branch pushes via interactive MCP elicitation instead of confirmed: true.",
+          "description": "Opt-in, default 'false'. When 'true', confirm git_clean (preview: false), force-push or delete on a protected branch, and force-push with tags via interactive MCP elicitation instead of confirmed: true.",
           "format": "string",
           "isRequired": false,
           "isSecret": false,

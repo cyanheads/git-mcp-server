@@ -4,7 +4,7 @@ description: Multi-hop workflows, safety gates, and recovery paths for git_* too
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.0"
+  version: "1.1"
 ---
 
 ## Scope
@@ -17,13 +17,13 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 - **Commit / object SHAs:** Full 40- or 64-character hex hashes from `git_log`, `git_reflog`, `git_status`, or `git_list_refs`.
 - **Refs, remotes, stashes, worktrees:** Authoritative names and selectors (`stash@{n}`, branch/tag names, remote names, worktree paths) come from `git_list_refs`.
 - **Recovery capture hashes:** Pinned under `refs/git-mcp-server/recovery/` and listed newest-first by `git_list_refs` in recovery mode, or returned directly in a destructive tool's `recovery` array.
-- **Pagination cursors:** Opaque `nextCursor` strings from `git_log` (anchored to the tip SHA), `git_reflog`, and `git_list_refs`.
+- **Pagination cursors:** Opaque `nextCursor` strings from `git_log` (pinned to the commits the first page resolved, both ends of a range), `git_reflog`, and `git_list_refs`.
 
 ## Gates
 
 - **Parallel worktree isolation:** Subagents sharing one MCP connection share one session repository, and concurrent writers in one working tree share its index and `HEAD`. Before starting parallel branch work, create a dedicated worktree with `git_worktree` and pass its absolute path explicitly on every tool call instead of calling `git_set_working_dir`.
 - **Preview before irreversible removal:** Before removing untracked files, run `git_clean` in preview mode to inspect the exact file list, then obtain explicit confirmation before running with preview disabled.
-- **Protected-branch push confirmation:** Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES` fails until confirmed (via argument or human elicitation when `GIT_ELICIT_CONFIRMATION=true`). Inspect divergence with `git_fetch` and `git_log` first; prefer lease-checked force pushes over unconditional force.
+- **Protected-branch push confirmation:** Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, or any force-push that includes tags, fails until confirmed (via argument or human elicitation when `GIT_ELICIT_CONFIRMATION=true`). Inspect divergence with `git_fetch` and `git_log` first; prefer lease-checked force pushes over unconditional force.
 - **Validate rebase plan against live range:** A declarative `git_rebase` plan must cover the exact commit set git would place in its interactive todo list (excluding already-upstream cherry-picked commits). Read `git_log` over the upstream-to-HEAD range before assembling the plan.
 - **Stop on unresolved conflicts:** Never call `continue` on a sequencer tool until every path in `conflicts` has been edited to remove markers and staged via `git_add`.
 - **Respect `GIT_READ_ONLY`:** In read-only deployments only nine read tools are registered (`git_wrapup_instructions` and all write tools are disabled); inspect with `git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, and `git_changelog_analyze`.
@@ -40,11 +40,11 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 
 1. Any conflicted sequencer call, `git_pull`, or `git_stash` pop/apply returns `conflicts` and pre-filled `nextToolSuggestions` rather than failing.
 2. Inspect conflict markers with `git_diff` scoped to the conflicted paths, edit the files with your file tools, then stage them with `git_add`.
-3. Follow the suggested owner tool (`git_merge`, `git_rebase`, `git_cherry_pick`, or `git_revert`) in `continue` mode, or `abort` mode to restore pre-operation state (captured first). For a conflicted `git_stash` pop/apply, back out with `git_reset` in merge mode; the stash entry stays in the stash list.
+3. Follow `nextToolSuggestions`: usually the owner tool (`git_merge`, `git_rebase`, `git_cherry_pick`, or `git_revert`) in `continue` mode, or `abort` mode to restore pre-operation state (captured first). When git records no operation to continue (a conflicted squash merge, or a single `noCommit` cherry-pick or revert), conclude with `git_commit` or back out with `git_reset` in merge mode. For a conflicted `git_stash` pop/apply, back out with `git_reset` in merge mode; the stash entry stays in the stash list.
 
 ### Restoring a recovery capture
 
-Destructive operations (`git_reset`, `git_restore`, sequencer `abort`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. List captures with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
+Destructive operations (`git_reset`, `git_restore`, sequencer `abort` and `skip`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. List captures with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
 
 - **Files capture:** `git_restore` targeting the working tree with the capture hash as source (the capture's second parent holds the index tree).
 - **Tip capture:** `git_branch` create from the capture hash, or `git_reset` hard to it.
@@ -57,7 +57,7 @@ Note: ignored files inside a force-removed worktree are not captured.
 
 1. Confirm a clean working tree with `git_status` and inspect commits since upstream with `git_log`.
 2. Call `git_rebase` with the upstream ref and an ordered `plan` (`pick`, `reword`, `squash`, `fixup`, `drop`) covering every commit in the range.
-3. If conflicts pause the rebase, resolve and stage them, then call `git_rebase` in `continue` mode (or `abort` to restore the captured pre-rebase tip).
+3. If conflicts pause the rebase, resolve and stage them, then call `git_rebase` in `continue` mode (or `abort` to restore the captured pre-rebase tip). A `result: "empty"` stop means upstream already has that commit's change: call `skip` mode.
 
 ### Session wrap-up and changelog audit
 

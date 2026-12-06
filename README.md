@@ -130,7 +130,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_log` <sub>tool</sub>
 
 - Accepts `revision` (default `HEAD`, supports ranges), `paths`, `follow` (requires exactly one path), `author`, `grep`, `pickaxe` (`-S`, or `-G` with `pickaxeRegex: true`), `since`, `until`, `noMerges`, `firstParent`, `detail` (`"summary"` | `"stat"` | `"patch"`, default `"summary"`), and `verifySignatures`
-- Paginates via tip-anchored `cursor` / `nextCursor` with `limit` 1–500 (default `20`)
+- Paginates via `cursor` / `nextCursor` with `limit` 1–500 (default `20`); the cursor pins the commits the first page resolved, so later pages hold still while branches move
 
 ---
 
@@ -206,7 +206,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_switch` <sub>tool</sub>
 
-- Required `target`; optional `create` (`-c`), `startPoint`, `detach`, and `track`
+- Required `target`; optional `create` (`--create`), `startPoint`, `detach`, and `track`
 - Never force-switches: conflicting edits fail with `local_changes_conflict`; at-risk untracked/ignored files are captured first; returns `branch`, `head`, `previousBranch`, `created`, `upstream`, `snapshot`, and `recovery`
 
 ---
@@ -278,7 +278,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_push` <sub>tool</sub>
 
 - Optional `remote`, `branch`, `remoteBranch`, `setUpstream`, `force` (`"none"` | `"with-lease"` | `"always"`), `delete`, `tags` (`"none"` | `"follow"` | `"all"`), `dryRun`, and `confirmed`
-- Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES` requires confirmation unless `dryRun: true`; classifies rejections as `non_fast_forward`, `lease_rejected`, `remote_tag_exists`, or `remote_rejected`
+- Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, or force-pushing with tags, requires confirmation unless `dryRun: true`; classifies rejections as `non_fast_forward`, `lease_rejected`, `remote_tag_exists`, or `remote_rejected`
 
 ---
 
@@ -291,7 +291,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_init` <sub>tool</sub>
 
-- Required `path` (parent must exist, obeys `GIT_BASE_DIR`); optional `initialBranch` (default `main`), `bare`, and `setWorkingDir` (default `true`)
+- Required `path` (absolute, or relative to `GIT_BASE_DIR`; parent must exist); optional `initialBranch` (default `main`), `bare`, and `setWorkingDir` (default `true`)
 - Safe and idempotent on existing repositories (`reinitialized: true`); returns `root`, `branch`, `bare`, `reinitialized`, and `workingDirSet`
 
 ---
@@ -338,7 +338,7 @@ Git-specific:
 - **Three-layer argument safety** — schema validation rejects leading `-` (and leading `+` on branch, tag, and remote names) and unsafe URL schemes; per-subcommand flag allow-lists block dangerous flags (`--upload-pack`, `--config`, `--exec`, `--output`); `--end-of-options` and `--` isolate positional values
 - **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes
 - **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs
-- **Irreversible-action confirmation** — `git_clean` (`preview: false`) and force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES` require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
+- **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, and force-pushing tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
 - **Read-only mode & parallel worktree safety** — `GIT_READ_ONLY=true` exposes only the 9 read tools and disables write tools and `git_wrapup`; writes serialize per working tree with lock-contention retries while reads stay lock-free (`GIT_OPTIONAL_LOCKS=0`), and parallel agents isolate in linked worktrees (`git_worktree add`)
 - **Config-driven signing with read-back** — unset `GIT_SIGN_COMMITS` follows git config, `true` signs with unsigned fallback and `signingWarning`, `false` disables signing; `signed` is read back from the created git object rather than assumed from flags
 
@@ -347,7 +347,7 @@ Agent-friendly output:
 - **Provenance and redaction** — every tool echoes `resolvedRepo` (`{ root, source }`), diff/log tools echo effective comparisons and filters, and embedded URL credentials are redacted to `REDACTED` across outputs, logs, and errors
 - **Structured conflicts and next steps** — merge, rebase, cherry-pick, revert, pull, and stash conflicts return `conflicts[]` (`{ path, kind }`) and pre-filled `nextToolSuggestions` rather than opaque failures
 - **Discriminated outputs and disclosed bounds** — typed `result`, `kind`, `type`, and `recovery` fields let callers branch on data; diffs budget on file boundaries (`truncatedFiles`), lists paginate via opaque `cursor` / `nextCursor`, and blame/changelog caps report truncation explicitly
-- **Untrusted content fencing** — commit messages, tag bodies, diffs, file contents, and remote hook messages are rendered in code fences or blockquotes with flattened inline newlines so repository text stays data
+- **Untrusted content fencing** — commit messages, tag bodies, diffs, file contents, and remote hook messages are rendered in code fences, blockquotes, or code spans (a control character in a name or path is C-quoted, as git quotes paths) so repository text stays data
 
 ## Getting started
 
@@ -387,7 +387,7 @@ Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git
 | `GIT_MAX_BUFFER_SIZE_MB` | Maximum captured stdout buffer per git command, in MiB (`1`–`256`). | `10` |
 | `GIT_READ_ONLY` | Set `true` to expose only the 9 read tools and disable `git_wrapup_instructions`, all 20 write tools, and `git_wrapup`. | `false` |
 | `GIT_PROTECTED_BRANCHES` | Comma-separated branch glob patterns requiring confirmation for force-push or remote branch deletion. | `main,master,production,prod,develop,dev` |
-| `GIT_ELICIT_CONFIRMATION` | Set `true` to confirm `git_clean` and protected-branch pushes through MCP elicitation instead of `confirmed: true`. Requires stateful HTTP sessions when enabled. | `false` |
+| `GIT_ELICIT_CONFIRMATION` | Opt-in. Set `true` to confirm `git_clean` (`preview: false`), force-push or delete on a protected branch, and force-push with `tags` through MCP elicitation instead of `confirmed: true`. Requires stateful HTTP sessions when enabled. | `false` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto` (resolves to `stateful`). Forced to `stateful` when `GIT_ELICIT_CONFIRMATION=true`. | `auto` |
@@ -467,7 +467,7 @@ See [`CHANGELOG.md`](./CHANGELOG.md) and [`docs/design.md`](./docs/design.md#mig
 | `src/index.ts` | `createApp()` entry point — registers tools, resource, prompt, skill, and services. |
 | `src/config` | `GIT_*` env var schema (`server-config.ts`) and dynamic server instructions (`instructions.ts`). |
 | `src/services/git` | `GitRunner`, working-directory containment, signing, pinned recovery captures, confirmation gates, operations (`operations/`), and machine-format parsers (`parsers/`). |
-| `src/mcp-server/tools` | 30 tool definitions (`definitions/*.tool.ts`), `GIT_READ_ONLY` gating barrel, and shared schemas (`schemas/common.ts`). |
+| `src/mcp-server/tools` | 30 tool definitions (`definitions/*.tool.ts`), `GIT_READ_ONLY` gating barrel, shared input/output/enrichment schemas (`schemas/`), and `content[]` renderers (`format/`). |
 | `src/mcp-server/resources` | `git://working-directory` resource definition. |
 | `src/mcp-server/prompts` | `git_wrapup` prompt definition. |
 | `skills/git-guide` | Published `git-guide` agent skill served over MCP and shipped in npm, `.mcpb`, and Docker. |

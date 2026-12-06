@@ -115,7 +115,7 @@
     "git_elicit_confirmation": {
       "type": "string",
       "title": "Elicit Confirmation",
-      "description": "Set 'true' to confirm git_clean and protected-branch pushes through interactive MCP elicitation instead of confirmed: true (default false).",
+      "description": "Opt-in (default false). Set 'true' to confirm git_clean (preview: false), force-push or delete on a protected branch, and force-push with tags through interactive MCP elicitation instead of confirmed: true.",
       "default": ""
     }
   },

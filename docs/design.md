@@ -107,7 +107,7 @@ Every repository-scoped tool takes an optional `path`. Resolution order:
 | 3 | Client roots | `client-root` | MCP `roots/list`, only when the client declares `roots` (`ctx.clientCapabilities?.roots`). Used when exactly one `file://` root resolves to a repository; more than one → `ambiguous_working_directory`; none → the next step. |
 | 4 | Launch directory | `launch-directory` | stdio only: `process.cwd()` at startup, when it is inside a repository. |
 
-The resolved directory is normalized to its repository root (`git rev-parse --show-toplevel`; `--git-dir` for bare repositories). Git runs with that root as `cwd`, and every file-path input is relative to the root. Every result carries a `resolvedRepo: { root, source }` enrichment field (trailer: `Repository: <root> (<source>)`).
+The resolved directory is normalized to its repository root (`git rev-parse --show-toplevel`; `--git-dir` for bare repositories). Git runs with that root as `cwd`, and every file-path input is relative to the root. Every result carries a `resolvedRepo: { root, source }` enrichment field (trailer: ``**Repository:** `<root>` (<source>)``).
 
 Session storage is chosen by transport, not protocol revision, because `ctx.sessionId` is undefined on stdio whatever revision the client speaks:
 
@@ -119,7 +119,7 @@ Session storage is chosen by transport, not protocol revision, because `ctx.sess
 
 When `GIT_BASE_DIR` is set, every filesystem path the server will hand to git is resolved with `fs.realpath` (symlinks and Windows junctions followed; for a not-yet-existing destination, the nearest existing ancestor is resolved and the remainder appended) and must lie inside the resolved base. A relative `GIT_BASE_DIR` resolves once at startup against the directory the server was launched in, so a project-scoped client config can confine the server to its project without a machine-specific path; client roots never set it. This covers: the resolved repository, `git_clone` destination and any local clone source (`file://` or absolute path), `git_remote` local URLs, `git_worktree` paths, and file-path inputs after joining with the root. Violations throw `outside_base_dir`.
 
-`git_fetch`, `git_pull`, and `git_push` accept `remote` only as the name of a configured remote (else `remote_not_found`). git also takes a URL or path in that position, which would reach a repository outside the base directory. URLs therefore enter only through `git_remote` and `git_clone`, where they are validated.
+`git_fetch`, `git_pull`, and `git_push` accept `remote` only as the name of a configured remote (else `remote_not_found`). git also takes a URL or path in that position, which would reach a repository outside the base directory. URLs therefore enter only through `git_remote` and `git_clone`, where they are validated. A remote configured outside the server (a `file://` or absolute URL in `.git/config`) is checked the same way: when its local URL resolves outside the base directory, fetch, pull, and push throw `outside_base_dir`.
 
 ### Argument safety
 
@@ -135,9 +135,9 @@ Values that must begin with a dash as data (commit, merge, tag, and stash messag
 
 - `ctx.signal` aborts and timeouts kill the git child: SIGTERM, then SIGKILL after a grace period (see [Concurrency](#concurrency)). On POSIX, git spawns in its own session (`detached: true`), so it has no controlling terminal: an ssh host-key or passphrase prompt, or a terminal pinentry, fails and is classified instead of writing to the client's terminal and hanging. The kill signals the whole process group, so ssh and credential-helper children die with git.
 - `GIT_MAX_COMMAND_TIMEOUT_MS` bounds each invocation; exceeding it throws the framework `Timeout`.
-- `GIT_MAX_BUFFER_SIZE_MB` caps captured stdout; tools with byte budgets size their queries so the cap is a backstop, and exceeding it throws `output_limit_exceeded` naming the narrowing parameters.
-- Environment: the server's environment passes through (credential helpers, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GNUPGHOME`, `HOME`), overlaid with `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_PAGER=cat`, `PAGER=cat`, `GIT_EDITOR=true`, `GIT_OPTIONAL_LOCKS=0` (read commands never write the index or contend for `index.lock`), and `LC_ALL=C` (stable machine output; paths come from `-z` formats, so no locale-dependent quoting). `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are set from config when configured. Diff and patch commands (`git_diff`, `git_show`, `git_log`) pass `--no-ext-diff`, `--no-textconv`, and `--color=never` so user diff drivers (e.g., difftastic, delta) and `color.ui=always` cannot corrupt unified-diff parsing or invoke external programs.
-- Parsing reads machine formats only: `status --porcelain=v2 -z`, NUL-delimited `--format` strings, `--numstat -z`, `blame --porcelain`, `merge-tree -z`, `push --porcelain`, `for-each-ref --format` (fields separated by `%00`, each record ending in `%00%00` so a multi-line tag body cannot split one), `config -z --get-regexp`. Human-readable output is parsed in two places only, both stable under `LC_ALL=C` and covered by tests: a stderr pattern table that classifies failures (auth, not-found, non-fast-forward, signing, hooks, local changes, locks), and `git clean`'s `Would remove` / `Removing` lines (see [`git_clean`](#git_clean)).
+- `GIT_MAX_BUFFER_SIZE_MB` caps captured stdout; tools with byte budgets size their queries so the cap is a backstop, and exceeding it throws `output_limit_exceeded`, whose message states the overflow and whose per-tool recovery names that tool's narrowing parameters.
+- Environment: the server's environment passes through (credential helpers, `SSH_AUTH_SOCK`, `GPG_AGENT_INFO`, `GNUPGHOME`, `HOME`), overlaid with `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `GIT_PAGER=cat`, `PAGER=cat`, `GIT_EDITOR=true`, `GIT_ALLOW_PROTOCOL=https:http:ssh:git:file` (limits git to those transports, whatever a configured URL names), `GIT_OPTIONAL_LOCKS=0` on reads only (read commands never write the index or contend for `index.lock`), and `LC_ALL=C` (stable machine output; paths come from `-z` formats, so no locale-dependent quoting). `log`, `show`, and `reflog` also run with `-c log.showSignature=false`, so a user's `log.showSignature` cannot put verification text into the records the parsers read. `GIT_AUTHOR_*` / `GIT_COMMITTER_*` are set from config when configured. Diff and patch commands (`git_diff`, `git_show`, `git_log`) pass `--no-ext-diff`, `--no-textconv`, and `--color=never` so user diff drivers (e.g., difftastic, delta) and `color.ui=always` cannot corrupt unified-diff parsing or invoke external programs.
+- Parsing reads machine formats only: `status --porcelain=v2 -z`, NUL-delimited `--format` strings, `--numstat -z`, `blame --porcelain`, `merge-tree -z`, `push --porcelain`, `for-each-ref --format` (every field ends in `%00`, and records are read back by field count, so a multi-line tag body cannot split one), `config -z --get-regexp`. Human-readable output is parsed in two places only, both stable under `LC_ALL=C` and covered by tests: a stderr pattern table that classifies failures (locks, an existing ref, an unfinished operation, signing, auth, a missing repository, an unreachable remote, local changes, lease and non-fast-forward rejections, pathspecs, paths outside the repository, invalid patterns, missing refs and remotes, and git merge's "Not committing merge" line as `hook_rejected`), and `git clean`'s `Would remove` / `Removing` lines (see [`git_clean`](#git_clean)).
 - Object names are full hex SHAs (40 or 64 characters; SHA-256 repositories work unchanged) plus `shortHash` where a human reads it. Dates are ISO 8601 strings.
 
 ### Concurrency
@@ -147,7 +147,7 @@ The server takes concurrent calls from any number of agents. What it cannot shar
 - **The session repository belongs to the connection, not the agent.** Subagents that share their parent's MCP connection, the usual arrangement inside one client session, share one session repository; a `git_set_working_dir` from one moves it for all. Agents working in parallel pass `path` on every call, and each result's `resolvedRepo` shows the repository it touched.
 - **One worktree per agent.** Agents in the same working tree share its index, `HEAD`, and any operation in progress. One agent's commit sweeps in files another staged, and a write can land inside another agent's rebase. Parallel agents each take a worktree (`git_worktree add`) and pass its path; the server instructions and `git_worktree`'s description say so.
 - **Writes serialize per working tree.** Within one process, write tools hold an async lock keyed by the resolved root for the length of the call, capture included. Reads never wait: `GIT_OPTIONAL_LOCKS=0` keeps them off git's locks.
-- **Across processes, git's lock files decide.** A write that meets an existing `index.lock` or `cannot lock ref` retries three times over about a second, then throws `repository_locked` (shared contract).
+- **Across processes, git's lock files decide.** Contention means `Unable to create '<path>.lock': File exists` (an index, ref, or packed-refs lock) or `could not lock config file … File exists`. A write that meets one retries after 200, 350, and 450 ms, whatever exit codes the call otherwise tolerates, then throws `repository_locked` with the absolute `lockFile` (shared contract). A `cannot lock ref` caused by a name an existing ref blocks is not contention and is classified as that ref error.
 - **Kills don't strand locks.** git removes its lock files on SIGTERM. SIGKILL follows only if git is still running after 10 s, or 2 s for read commands, which hold no locks.
 
 ### Signing
@@ -165,7 +165,7 @@ One signing path serves every commit-creating operation: `git_commit`, `git_merg
 "Abort any partial state" applies to `mode: 'start'`: `--abort` before the retry or the throw, so no operation is left half-applied. A `continue` never aborts, because that would throw away the caller's conflict resolutions:
 
 - `git_merge` continue runs `git commit --no-edit` with the signing flags (`merge --continue` accepts none), so it signs, and falls back to unsigned, exactly like `git_commit`.
-- Rebase, cherry-pick, and revert keep the signing flags chosen at `start` in their sequencer state. On `continue`, a signing failure throws `signing_failed` and leaves the operation in progress, resolutions intact.
+- A rebase keeps the flags git recorded at `start`. Cherry-pick and revert `continue` and `skip` pass no signing flags: a single commit's continue runs a plain `git commit` (git config decides), a sequence re-reads config, and under `GIT_SIGN_COMMITS=false` the server pins `-c commit.gpgSign=false` so the step stays unsigned. On `continue`, a signing failure throws `signing_failed` and leaves the operation in progress, resolutions intact.
 
 ### Destructive operations
 
@@ -175,19 +175,19 @@ One signing path serves every commit-creating operation: `git_commit`, `git_merg
 
 | Trigger | Captured |
 |:--|:--|
-| `git_reset` `hard` / `merge`; `git_restore` with `target: worktree \| both`; `mode: 'abort'` on the four sequencer tools | Uncommitted changes to tracked files, conflict resolutions included (`reset --merge` drops staged-only changes; `keep` refuses rather than discard) |
-| Every operation that writes incoming content into the working tree: `git_switch`, `git_reset`, `git_restore` with `source`, `git_stash` pop / apply, `git_pull`, and each sequencer `start` and `abort` | Untracked and ignored files at paths that content will overwrite. git overwrites ignored files silently on checkout and merge (`--overwrite-ignore` is its default), and `reset --hard` overwrites untracked ones too — a locally ignored `.env` replaced by a branch that commits one, for example |
+| `git_reset` `hard` / `merge`; `git_restore` with `target: worktree \| both`; `mode: 'abort'` on the four sequencer tools; `mode: 'skip'` on rebase, cherry-pick, and revert (the partial resolution it drops) | Uncommitted changes to tracked files, conflict resolutions included (`reset --merge` drops staged-only changes; `keep` refuses rather than discard) |
+| Every operation that writes incoming content into the working tree: `git_switch` (off an unborn branch too), `git_reset`, `git_restore` with `source`, `git_stash` pop / apply, `git_pull`, and each sequencer `start` (`git_merge` on an unborn branch included) and `abort` | Untracked and ignored files at paths that content will overwrite. git overwrites ignored files silently on checkout and merge (`--overwrite-ignore` is its default), and `reset --hard` overwrites untracked ones too — a locally ignored `.env` replaced by a branch that commits one, for example |
 | `git_worktree` remove with `force` | That worktree's tracked changes and untracked files |
 | `git_stash` drop, clear, and the drop after a clean pop; `git_branch` delete, force-create, force-rename; `git_tag` delete and force | The dropped stash commits, the old branch tips, the old tag objects (or the commit a lightweight tag named) |
 | A branch or `HEAD` moving to a commit that does not contain its old tip: `git_reset`, `git_rebase`, `git_commit { amend }`, `git_pull` with `strategy: 'rebase'` | The old tip |
 
 A capture of files is a stash-shaped commit, built without touching the working tree, the real index, or the stash list:
 
-1. **Index commit:** the index's tree (`write-tree`), or `HEAD`'s tree when the index has unmerged entries; parent `HEAD`. Skipped on an unborn repository (no `HEAD` yet).
+1. **Index commit:** the index's tree (`write-tree`), or, when the index has unmerged entries, `HEAD`'s version of each unmerged path with the staged (stage-0) entries kept as they are; parent `HEAD`. Skipped on an unborn repository (no `HEAD` yet).
 2. **Working-tree commit:** a temporary index inside the git dir (`GIT_INDEX_FILE`, copied from the real one) takes the tracked files' working-tree content (`add -u`, conflict markers and partial resolutions included) and the at-risk untracked and ignored paths (`add -f -- <paths>`). Then `write-tree`, and `commit-tree` with parents `HEAD` and the index commit (or no `-p` parent on an unborn repository), message `git-mcp-server: before <tool> <mode>`.
 3. **Pin:** create-only `update-ref refs/git-mcp-server/recovery/<epoch-ms>-<tool>-<kind>-<shortHash> <commit>`.
 
-Ref-only captures (tips, tags, stash commits) skip steps 1–2 and pin the existing object. At-risk untracked and ignored paths are computed by collecting the incoming paths each operation writes (e.g., `git diff --name-only -z HEAD <target>` or the changed file list of the incoming commit / stash) and probing those specific paths with `git ls-files -o -z -- <paths>` (chunked to stay within Windows' argv limit):
+Ref-only captures (tips, tags, stash commits) skip steps 1–2 and pin the existing object. At-risk untracked and ignored paths are computed by collecting the incoming paths each operation writes (e.g., `git diff --name-only -z HEAD <target>` or the changed file list of the incoming commit / stash) and probing those specific paths with `git ls-files -o -z -- <paths>` (chunked to stay within Windows' argv limit), plus any file standing where an incoming directory goes. Incoming paths include rename sources. The incoming side is:
 - the target for `git_switch`, `git_reset`, and `git_restore` with `source`
 - `ref` for merge and pull
 - `onto` / `upstream` for rebase
@@ -213,7 +213,7 @@ Probing per incoming path avoids walking large ignored trees (such as `node_modu
 
 Outside this net: `git_clean` (irreversible, behind the confirmation below) and the ignored files inside a worktree removed with `force` (build output, `node_modules`, a local `.env` there), which that tool's description names.
 
-**Confirmation for what cannot be undone.** Two arms: `git_clean` with `preview: false`, and `git_push` force (either kind) or delete when the target remote branch (`remoteBranch` when set, else `branch` or the current branch) matches `GIT_PROTECTED_BRANCHES`. By default they require `confirmed: true` in the call; without it they throw `confirmation_required`. With `GIT_ELICIT_CONFIRMATION=true`, the `confirmed` field is absent from those tools' input schemas and the handler asks the human through `ctx.requestInput` / `inputRequired.elicit` instead, binding the pending approval to a single-use `ctx.state` record keyed by `(operation, target)` (with `requestState` carrying only the record ID) so an approved response cannot be replayed; a decline or cancel throws `confirmation_declined` and is never re-asked. A client that cannot elicit gets the framework's `client_capability_missing` refusal, with a `fallbackHint` naming the manual command.
+**Confirmation for what cannot be undone.** Three arms: `git_clean` with `preview: false`; `git_push` force (either kind) or delete when the target remote branch (`remoteBranch` when set, else `branch` or the current branch) matches `GIT_PROTECTED_BRANCHES`; and any `git_push` force with `tags: 'follow' | 'all'`, on any branch, because a forced tag push can move published tags. A `dryRun` push never asks. By default they require `confirmed: true` in the call; without it they throw `confirmation_required`. With `GIT_ELICIT_CONFIRMATION=true`, the `confirmed` field is absent from those tools' input schemas and the handler asks the human through `ctx.requestInput` / `inputRequired.elicit` instead, binding the pending approval to a single-use `ctx.state` record keyed by `(operation, target)` (with `requestState` carrying only the record ID) so an approved response cannot be replayed. For a push, `target` binds the repository, remote, branch, redacted push URL, force and tags modes, and the local branch tip, so an approval does not follow a re-pointed remote or a moved branch; a decline or cancel throws `confirmation_declined` and is never re-asked. A client that cannot elicit gets the framework's `client_capability_missing` refusal, with a `fallbackHint` naming the manual command.
 
 `GIT_PROTECTED_BRANCHES` is a comma-separated glob list (default `main,master,production,prod,develop,dev`), matched against the short branch name.
 
@@ -224,13 +224,13 @@ Outside this net: `git_clean` (irreversible, behind the confirmation below) and 
 A conflict is a result, never an error. Every sequencer tool, `git_pull`, and `git_stash` pop / apply return:
 
 - `conflicts: [{ path, kind }]` — `kind` from the porcelain v2 `u` entry's XY code: `both-modified` (UU), `both-added` (AA), `deleted-by-us` (DU), `deleted-by-them` (UD), `added-by-us` (AU), `added-by-them` (UA), `both-deleted` (DD).
-- `nextToolSuggestions`, pre-filled: `git_diff { paths: <conflicted> }` to read the markers and `git_add { paths: <conflicted> }` once resolved, then the operation's owner with `{ mode: 'continue' }` and `{ mode: 'abort' }`. The owner is the tool itself for the four sequencer tools, and `git_merge` or `git_rebase` for `git_pull` (by its `strategy`). `git_stash` pop / apply leaves no operation to continue: it suggests only `git_diff` and `git_add`, and names `git_reset { mode: 'merge' }` to back out, with the stash entry kept.
+- `nextToolSuggestions`, pre-filled: `git_diff { paths: <conflicted> }` to read the markers and `git_add { paths: <conflicted> }` once resolved, then the operation's owner with `{ mode: 'continue' }` and `{ mode: 'abort' }`. The owner is the tool itself for the four sequencer tools, and `git_merge` or `git_rebase` for `git_pull` (by its `strategy`). `git_stash` pop / apply leaves no operation to continue: it suggests only `git_diff` and `git_add`, and names `git_reset { mode: 'merge' }` to back out, with the stash entry kept. The same holds whenever git holds no operation to continue (a conflicted squash merge, a single `noCommit` cherry-pick or revert): the suggestions are `git_diff`, `git_add`, `git_commit`, and `git_reset { mode: 'merge' }` to back out. A multi-commit `noCommit` cherry-pick that stopped on a conflict has no `CHERRY_PICK_HEAD` to continue from: it suggests `git_diff`, `git_add`, `git_commit` (then `continue`), and `abort`. A stop on an empty commit suggests `skip` and `abort` only while the operation is in progress, else nothing.
 
-`git_status` detects in-progress operations from `git rev-parse --git-path` markers — `MERGE_HEAD`, `rebase-merge/` (step from `msgnum` / `end`) or `rebase-apply/` (from `next` / `last`), `CHERRY_PICK_HEAD`, `REVERT_HEAD` — and emits the same suggestions.
+`git_status` detects in-progress operations from markers read as files in the git directory — `MERGE_HEAD`, `rebase-merge/` (step from `msgnum` / `end`) or `rebase-apply/` (from `next` / `last`), `CHERRY_PICK_HEAD`, `REVERT_HEAD`, and `sequencer/todo` (a multi-commit cherry-pick or revert that stopped with only `sequencer/` left; its first todo command, `pick` or `revert`, names the kind) — and emits the same suggestions.
 
 ### Multi-mode inputs
 
-Ten tools choose an arm with a discriminator: `mode` on `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools; `kind` on `git_list_refs`. Their input is a flat `z.object`, never a `z.discriminatedUnion` root: Claude clients reduce a union root to its first branch, so the model would see one mode only (cyanheads/mcp-ts-core#510). The discriminator is an enum whose `.describe()` names each arm's required fields, per-arm fields are optional in the schema, and the handler enforces each arm, adding two reasons to these tools' `errors`:
+Ten tools choose an arm with a discriminator: `mode` on `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools; `kind` on `git_list_refs`. Their input is a flat `z.object`, never a `z.discriminatedUnion` root: Claude clients reduce a union root to its first branch, so the model would see one mode only (cyanheads/mcp-ts-core#510). The discriminator is an enum whose `.describe()` names each arm's required fields, per-arm fields are optional in the schema, and the handler enforces each arm. `invalid_combination` is declared on all ten (and on `git_switch`); `missing_field` only where an arm has a required field to omit: `git_branch`, `git_remote`, `git_worktree`, `git_merge`, `git_rebase`, `git_cherry_pick`, and `git_revert`. `git_list_refs`, `git_stash`, and `git_tag` have no arm-required field. The two reasons:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -242,7 +242,7 @@ Per-arm field lists appear as tables in each tool's section below.
 ### Output conventions
 
 - Typed `output` schema plus a `format()` markdown twin carrying the same content. camelCase throughout. No `success: true` field: a failure is an error.
-- **Repository content is third-party text.** Commit messages, tag annotations, file contents, blame lines, diffs, reflog messages, and remote hook output were written by others. `format()` fences them (code fence for diffs and file content, blockquote for messages) and flattens CR/LF wherever such a value is interpolated inline; `structuredContent` keeps values verbatim. The server instructions state that this content is data.
+- **Repository content is third-party text.** Commit messages, tag annotations, file contents, blame lines, diffs, reflog messages, and remote hook output were written by others. `format()` fences them (code fence for diffs and file content, blockquote for messages), renders names and paths as code spans (a value with a control character or a leading `"` is C-quoted as git quotes a path, so it keeps exactly one rendering), and flattens CR/LF wherever other such text is interpolated inline; `structuredContent` keeps values verbatim. The server instructions state that this content is data.
 - **Credentials are redacted** from every URL in output, enrichment, logs, and error messages: `https://user:token@host/…` → `https://REDACTED@host/…`.
 - **Truncation is disclosed** through `ctx.enrich.truncated({ shown, cap })` or a per-tool `truncatedFiles` field. Lists paginate with an opaque `cursor` (`nextCursor` when more remain).
 - `nextToolSuggestions` entries are declared with `nextToolSuggestionsSchema` from `@cyanheads/mcp-ts-core/tools` (`{ toolName, reason, args }`), same-server only, built from the same config that decides registration — in read-only mode no entry names a write tool.
@@ -259,7 +259,7 @@ Every string the model reads resolves from the same flag, so none names a disabl
 
 ### Shared error contract
 
-Declared inline in every repository-scoped tool's own `errors` array — the framework keeps each contract with its tool rather than in a shared constant:
+Declared inline in every repository-scoped tool's own `errors` array — the framework keeps each contract with its tool rather than in a shared constant. Exceptions: `git_set_working_dir` declares neither `ambiguous_working_directory` (it takes an explicit path) nor `output_limit_exceeded`; `git_wrapup_instructions` declares only `outside_base_dir` and `ambiguous_working_directory`; `git_clone` and `git_init` take a destination and declare their own set.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
@@ -267,9 +267,9 @@ Declared inline in every repository-scoped tool's own `errors` array — the fra
 | `ambiguous_working_directory` | `ValidationError` | More than one client root is a repository | "Pass path naming one of the repositories in data.roots, or call git_set_working_dir with it." |
 | `path_not_found` | `NotFound` | The resolved path does not exist | "Check the directory exists, then call git_set_working_dir with its absolute path." |
 | `not_a_repository` | `NotFound` | The path exists but is not inside a git repository | "Call git_init to create a repository there, or git_set_working_dir with an existing repository." (read-only: "Call git_set_working_dir with an existing repository.") |
-| `outside_base_dir` | `Forbidden` | A resolved real path lies outside `GIT_BASE_DIR` | "Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it." |
-| `output_limit_exceeded` | `ValidationError` | git output exceeded `GIT_MAX_BUFFER_SIZE_MB` | Per tool — names that tool's narrowing parameters (`paths`, `limit`, `maxBytes`, line range). |
-| `repository_locked` | `ServiceUnavailable` | Write tools only: another git process held the repository's lock through the retries (`data.lockFile`, `data.lockAgeSeconds`) | "Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it." |
+| `outside_base_dir` | `Forbidden` | A resolved real path lies outside `GIT_BASE_DIR` | "Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it." (`git_fetch`, `git_pull`, `git_push`, `git_remote`, `git_clone`, `git_init`, and `git_worktree` word it for their own targets: a remote's local URL, a destination, a worktree path.) |
+| `output_limit_exceeded` | `ValidationError` | git output exceeded `GIT_MAX_BUFFER_SIZE_MB`. Declared on `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, `git_changelog_analyze`, `git_add`, `git_commit`, `git_restore`, `git_reset`, `git_clean`, `git_remote`, `git_fetch`, `git_pull`, `git_push`, and `git_worktree` | Per tool — names that tool's narrowing parameters (`paths`, `limit`, `maxBytes`, line range). Where the output is read after the mutation (`git_add`, `git_commit`, `git_restore`, `git_reset`), the recovery says the mutation completed. |
+| `repository_locked` | `ServiceUnavailable` | The 18 write tools (every write tool except `git_clone` and `git_init`): another git process held a lock through the retries (`data.lockFile`, `data.lockAgeSeconds`) | "Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it." |
 
 These recoveries resolve per request. When the call arrives on HTTP with no session, `git_set_working_dir` would fail, so each names `path` alone instead ("Pass path with the repository's absolute path.").
 
@@ -287,7 +287,7 @@ Set the session repository so later calls can omit `path`, and return an orienta
 |:--|:--|:--|
 | `path` | `string \| null` | Absolute, or relative to the current session repository. `null` clears the session repository. Normalized to the repository root. |
 
-Output: `root` (null after clear), `previousRoot?`, `snapshot?` — `{ branch, head, upstream?, ahead?, behind?, isClean, stagedCount, unstagedCount, untrackedCount, conflictCount, operation?, recentCommits (≤ 5: hash, shortHash, subject, author, date), recentTags (≤ 3: name, date, subject), remotes (name, fetchUrl redacted) }`. Snapshot parts gather with `Promise.allSettled`; a failed part becomes a `snapshotWarnings` enrichment entry rather than failing the call.
+Output: `root` (null after clear), `previousRoot?`, `snapshot?` — `{ branch?, head?, upstream?, ahead?, behind?, isClean?, stagedCount?, unstagedCount?, untrackedCount?, conflictCount?, operation?, recentCommits (≤ 5: hash, shortHash, subject, author, date), recentTags (≤ 3: name, date, subject), remotes (name, fetchUrl redacted) }`. Snapshot parts gather with `Promise.allSettled`; a failed part becomes a `snapshotWarnings` enrichment entry rather than failing the call, and the status fields (`branch` through `operation`) are omitted when the status read is the part that failed.
 
 Errors: shared, plus:
 
@@ -313,9 +313,9 @@ Mechanics: one `git status --porcelain=v2 --branch -z` call plus the marker chec
 |:--|:--|:--|:--|
 | `createTag` | boolean | `true` | `false` omits the tag criterion from the default protocol. |
 
-Output: `guidance` (markdown — the file at `GIT_WRAPUP_INSTRUCTIONS_PATH` when set, else the built-in protocol carried from 2.x: orient on project conventions, then acceptance criteria for diff review, version bump, changelog, docs, verification, atomic Conventional Commits, and an annotated tag), `diagnostics: { branch, isClean, stagedCount, unstagedCount, untrackedCount, ahead?, behind?, headTagged, recentCommits (≤ 5), recentTags (≤ 3) }` (absent when no repository resolves — the call still succeeds, with a notice), `nextToolSuggestions` pre-filled from diagnostics: unstaged changes → `git_diff {}`; staged changes → `git_diff { staged: true }`; clean and ahead of upstream → `git_log { revision: '<upstream>..HEAD' }`.
+Output: `guidance` (markdown — the file at `GIT_WRAPUP_INSTRUCTIONS_PATH` when set, else the built-in protocol carried from 2.x: orient on project conventions, then acceptance criteria for diff review, version bump, changelog, docs, verification, atomic Conventional Commits, and an annotated tag), `diagnostics: { branch?, isClean?, stagedCount?, unstagedCount?, untrackedCount?, ahead?, behind?, headTagged, recentCommits (≤ 5), recentTags (≤ 3) }` (the status fields are omitted when the status read fails; the whole object is absent when no repository resolves — `no_working_directory`, `path_not_found`, and `not_a_repository` succeed with a notice), `nextToolSuggestions` pre-filled from diagnostics: unstaged changes → `git_diff {}`; staged changes → `git_diff { staged: true }`; clean and ahead of upstream → `git_log { revision: '<upstream>..HEAD' }`.
 
-`GIT_WRAPUP_INSTRUCTIONS_PATH` is read once at startup; an unreadable file fails startup with a `ConfigurationError` naming the path (2.x silently fell back to the default). No declared errors.
+`GIT_WRAPUP_INSTRUCTIONS_PATH` is read once at startup; an unreadable file fails startup with a `ConfigurationError` naming the path (2.x silently fell back to the default). Errors: `outside_base_dir`, and `ambiguous_working_directory` (more than one client root is a repository, so there is no one to report on).
 
 ### `git_diff`
 
@@ -343,9 +343,9 @@ Comparison matrix (echoed as `comparison` enrichment, e.g. `working tree vs inde
 | X | — | true | index vs X |
 | X | Y | — | X vs Y (`mergeBase`: merge-base(X, Y) vs Y) |
 
-Output: `files: [{ path, from?, change, insertions, deletions, binary, excluded?, truncated? }]`, `patch?` (unified diff; absent for `detail: 'files'`), `totals: { files, insertions, deletions }`, `truncatedFiles?` (paths whose hunks were cut; call again with `paths` to read one in full).
+Output: `files: [{ path, from?, change, insertions, deletions, binary, excluded?, truncated? }]`, `patch?` (unified diff; absent for `detail: 'files'`), `totals: { files, insertions, deletions }`, `truncatedFiles?` (paths whose hunks were cut, plus untracked files past the first 200; call again with `paths` to read one in full).
 
-Mechanics: `--numstat -z -M` and `--name-status -z -M` first, then the patch with `-M`; the patch is split on `diff --git` boundaries and admitted file by file until `maxBytes`, so a cut never lands mid-hunk.
+Mechanics: `--numstat -z -M` and `--name-status -z -M` first, then the patch with `-M`; the patch is split on `diff --git` boundaries and admitted file by file until `maxBytes`, so a cut never lands mid-hunk. A conflicted file's `diff --cc` block is kept as one unit. With `includeUntracked`, the first 200 untracked files are diffed; the rest are listed in `truncatedFiles` with a notice.
 
 Zero-result notice fragments: working tree vs index with staged changes present → "Changes are staged — call git_diff with staged: true."; untracked files present and `includeUntracked` false → "Untracked files are not shown — set includeUntracked: true."; ref comparison → "No differences between <base> and <head>."
 
@@ -353,6 +353,9 @@ Zero-result notice fragments: working tree vs index with staged changes present 
 |:--|:--|:--|:--|
 | `ref_not_found` | `NotFound` | `base` or `head` does not resolve | "Check the name with git_list_refs (branches or tags) or git_log." |
 | `head_requires_base` | `ValidationError` | `head` or `mergeBase` without `base` | "Pass base as well, or omit head to compare against the working tree." |
+| `outside_base_dir` | `Forbidden` | The repository or a `paths` entry resolves outside `GIT_BASE_DIR` | The shared recovery. |
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
+| `output_limit_exceeded` | `ValidationError` | Raw diff output exceeded the buffer (`data.maxBufferBytes`) before `maxBytes` could trim it | "Narrow the diff with paths, or use detail: \"files\" to list changed files without hunks." |
 
 ### `git_log`
 
@@ -361,27 +364,30 @@ Zero-result notice fragments: working tree vs index with staged changes present 
 | `revision` | string | `HEAD` | A ref or range (`main..HEAD`, `v1.0.0...v2.0.0`). |
 | `paths` | string[] | — | Only commits touching these pathspecs. |
 | `follow` | boolean | `false` | Track renames; requires exactly one entry in `paths`. |
-| `author` | string | — | `--author` pattern. |
+| `author` | string | — | `--author` pattern, a POSIX extended regular expression (`--extended-regexp`). |
 | `grep` | string | — | Message regex (`--grep`, extended). |
 | `pickaxe` | string | — | Commits that add or remove this string (`-S`). |
 | `pickaxeRegex` | boolean | `false` | Treat `pickaxe` as a regex matched against diff lines (`-G`). |
 | `since` / `until` | string | — | Dates git accepts (ISO 8601 recommended). |
 | `noMerges` | boolean | `false` | |
 | `firstParent` | boolean | `false` | |
-| `detail` | `'summary' \| 'stat' \| 'patch'` | `'summary'` | |
-| `verifySignatures` | boolean | `false` | Adds `signature` per commit (`%G?` / `%GS` / `%GK`); runs verification, so it is slower. |
+| `detail` | `'summary' \| 'stat' \| 'patch'` | `'summary'` | A merge commit carries `stat` or `patch` only with `firstParent` (git ≥ 2.31); `git_show` reads any merge against its first parent. `stat` carries the real change kinds (added, renamed, …). |
+| `verifySignatures` | boolean | `false` | Adds `signature` per commit (`%G?` / `%GS` / `%GK`); runs verification, so it is slower. An SSH signature with no `gpg.ssh.allowedSignersFile` reports `no-trust-config`. |
 | `limit` | int 1–500 | `20` | |
-| `cursor` | string | — | From `nextCursor`. Encodes the resolved tip SHA and offset, so pages stay stable while the branch moves. |
+| `cursor` | string | — | From `nextCursor`. Encodes the commits the first page resolved (the tip, and for a range both ends) and the offset, so pages stay stable while branches move. |
 
 Output: `commits: [{ hash, shortHash, subject, body?, author: { name, email, date }, committer?: { name, email, date }, parents, refs?, stat?, patch?, signature? }]`, `nextCursor?`. Enrichment: `appliedFilters` echo. Output size is governed by `limit` and `detail` (default `summary`, opt into `stat` or `patch`), never a hidden byte budget that would split a page against `nextCursor`.
 
-Zero-result notice: "No commits matched <filters>." plus per-filter fragments — `since`/`until` set → "widen the date range"; `author` set → "author matches name or email substrings; check spelling"; `pickaxe` set → "pickaxe is case-sensitive; try pickaxeRegex with (?i)"; `paths` set with a renamed file → "set follow: true".
+Zero-result notice: "No commits matched <filters>." plus per-filter fragments — `since`/`until` set → "widen the date range"; `author` set → "author matches name or email substrings; check spelling"; `pickaxe` set → "pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes" (git's POSIX regex has no `(?i)`); `paths` set to a single path without `follow` → "if the file was renamed, set follow: true". A repository with no commits returns `[]` with the notice "Repository has no commits yet."
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
 | `ref_not_found` | `NotFound` | `revision` does not resolve | "Check the name with git_list_refs, or use HEAD." |
+| `invalid_pattern` | `ValidationError` | `author`, `grep`, or `pickaxe` with `pickaxeRegex` is not a valid POSIX extended regular expression | "Fix the regular expression the error message quotes (backslash-escape metacharacters to match them literally), or set pickaxeRegex: false to search pickaxe as plain text." |
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
 | `follow_requires_single_path` | `ValidationError` | `follow` with zero or several paths | "Pass exactly one entry in paths when follow is true." |
-| `invalid_cursor` | `ValidationError` | Cursor fails to decode or its tip no longer exists | "Call git_log again without cursor to restart from the first page." |
+| `invalid_cursor` | `ValidationError` | Cursor fails to decode, or a commit it pins (the tip, or a range's left side) no longer exists | "Call git_log again without cursor to restart from the first page." |
+| `output_limit_exceeded` | `ValidationError` | Log output exceeded the buffer | "Reduce limit, switch detail to \"summary\" or \"stat\", or narrow history with paths or a revision range." |
 
 ### `git_show`
 
@@ -391,14 +397,15 @@ Zero-result notice: "No commits matched <filters>." plus per-filter fragments �
 | `filePath` | string | — | Show this file's content as of `ref`. |
 | `detail` | `'stat' \| 'patch'` | `'patch'` | For commits. |
 | `verifySignature` | boolean | `false` | Verify the commit or tag signature. |
-| `maxBytes` | int | `100000` | Budget for patch or file content. |
+| `maxBytes` | int 1 KB–1 MB | `100000` | Budget for patch or file content. A blob past it is cut at `maxBytes`. |
 
-Output: `type: 'commit' | 'tag' | 'tree' | 'blob'`, `hash`, `commit?` (as `git_log` entry), `tag?: { name, target, targetType, tagger, date, subject, body? }`, `files?` (per-file stats), `patch?`, `content?` + `binary?` + `size?` (blob or `filePath`), `entries?: [{ mode, type, hash, name }]` (tree), `signature?: { status, format?, signer?, key?, detail? }` with `status` ∈ `good | bad | unsigned | untrusted | expired | revoked | no-trust-config | unknown`. `no-trust-config` covers an SSH signature with no `gpg.ssh.allowedSignersFile`; its `detail` names the missing setting. Enrichment: `truncated` when content was cut.
+Output: `type: 'commit' | 'tag' | 'tree' | 'blob'`, `hash`, `commit?` (as `git_log` entry), `tag?: { name, target, targetType, tagger, date, subject, body? }`, `files?` (per-file stats; a merge or stash is compared with its first parent, as its `patch` is), `patch?`, `content?` + `binary?` + `size?` (blob or `filePath`), `entries?: [{ mode, type, hash, name }]` (tree), `signature?: { status, format?, signer?, key?, detail? }` with `status` ∈ `good | bad | unsigned | untrusted | expired | revoked | no-trust-config | unknown`. `format` names the signature type (`openpgp`, `ssh`, or `x509`). `no-trust-config` covers an SSH signature with no `gpg.ssh.allowedSignersFile`; its `detail` names the missing setting. Enrichment: `truncated` when content was cut.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `ref_not_found` | `NotFound` | `ref` does not resolve | "Check the name with git_list_refs or git_log." |
+| `ref_not_found` | `NotFound` | `ref` does not resolve, or names an object this repository does not hold (a submodule commit or an unfetched commit) | "Check the name with git_list_refs or git_log; for a submodule commit, call git_show with path set to the submodule checkout." |
 | `file_not_in_ref` | `NotFound` | `filePath` absent at `ref` | "List the files changed at that ref with git_show { detail: 'stat' }, or search history with git_log { paths }." |
+| `output_limit_exceeded` | `ValidationError` | A commit patch exceeded the buffer (`data.maxBufferBytes`) before `maxBytes` could trim it | "Pass detail: \"stat\" to list a commit's changed files without hunks." |
 
 ### `git_blame`
 
@@ -410,12 +417,15 @@ Output: `type: 'commit' | 'tag' | 'tree' | 'blob'`, `hash`, `commit?` (as `git_l
 | `ignoreWhitespace` | boolean | `false` | `-w`. |
 | `limit` | int 1–5000 | `500` | Max lines returned when no range is given. |
 
-Output: `commits: [{ hash, shortHash, author, authorEmail, date, summary }]` (each once), `lines: [{ line, hash, content }]`, `range: { start, end }`. Mechanics: `git blame --porcelain`, which states commit metadata on first occurrence only — the parser keys on the hash line and carries metadata forward (the 2.x single-line bug came from assuming a header per line). `blame.ignoreRevsFile` in git config is honored as git applies it. Enrichment: `truncated` when `limit` cut the file.
+Output: `commits: [{ hash, shortHash, author, authorEmail, date, summary }]` (each once), `lines: [{ line, hash, content }]`, `range: { start, end }`. Mechanics: `git blame --porcelain`, which states commit metadata on first occurrence only — the parser keys on the hash line and carries metadata forward (the 2.x single-line bug came from assuming a header per line). `blame.ignoreRevsFile` in git config is honored as git applies it. A line's `content` keeps the file's own bytes, so a CRLF file's lines end in `\r`. Enrichment: `truncated` when `limit` cut the file.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `file_not_found` | `NotFound` | The file is not tracked at the revision | "Check the path with git_status, or find where it moved with git_log { paths, follow: true }." |
+| `outside_repository` | `ValidationError` | `filePath` resolves outside the repository | "Pass filePath relative to the repository root and inside it, or set path to the repository holding that file." |
+| `ref_not_found` | `NotFound` | `revision` does not resolve to a commit or ref | "Check the revision name with git_list_refs or git_log." |
+| `file_not_found` | `NotFound` | `filePath` is not a tracked file at the revision (a directory or submodule path included) | "Check the path with git_status, or find where it moved with git_log { paths, follow: true }." |
 | `line_range_invalid` | `ValidationError` | Range outside the file or `startLine > endLine` (`data.lineCount`, counted from the file at the revision) | "Use a range within the file's data.lineCount lines." |
+| `output_limit_exceeded` | `ValidationError` | The file, or blame output for the range, exceeded the buffer (`data.maxBufferBytes`) | "A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is \"cat-file\") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is \"blame\", only the blame output overflowed: pass a narrower startLine/endLine range, or without a range a smaller limit." |
 
 ### `git_reflog`
 
@@ -430,6 +440,8 @@ Output: `entries: [{ selector, hash, shortHash, action, message, date }]` (`sele
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
 | `ref_not_found` | `NotFound` | The ref has no reflog | "Check the name with git_list_refs; reflogs exist only for local refs." |
+| `invalid_cursor` | `ValidationError` | Cursor fails to decode | "Call git_reflog again without cursor to restart from the first page." |
+| `output_limit_exceeded` | `ValidationError` | Reflog output exceeded the buffer | "Retry git_reflog with a smaller limit and paginate with cursor." |
 
 ### `git_list_refs`
 
@@ -446,11 +458,14 @@ Input is flat per [Multi-mode inputs](#multi-mode-inputs), with `kind` defaultin
 
 Output (flat): `kind` plus the one populated array (`branches` / `tags` / `remotes` / `stashes` / `worktrees` / `recovery`), `nextCursor?`. Enrichment: `totalCount`, truncation. Mechanics: `for-each-ref` with NUL-separated `--format` fields (`%(upstream:track)` for divergence), `worktree list --porcelain -z`, `stash list` with a NUL format.
 
-Zero-result notices: `merged` / `notMerged` / `contains` / `pattern` set → "No <kind> matched <filter>; drop it to list all."; `branches` with `scope: 'local'` in a fresh clone → "Remote branches are listed with scope: 'remote' or 'all'."
+Zero-result notices: a filter set on `branches` or `tags` → "No branches matched the filter; drop it to list all." (tags likewise); `recovery` with `tool` set → "No recovery captures matched tool "<tool>"; drop the tool filter to list all."; `branches` with `scope: 'local'` and no filter → "Remote branches are listed with scope: 'remote' or 'all'." A bare repository has no stash ref, so `stashes` is empty.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `ref_not_found` | `NotFound` | A filter ref does not resolve | "Check the name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `ref_not_found` | `NotFound` | A filter ref (`merged`, `notMerged`, `contains`, or `pointsAt`) does not resolve | "Check the name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `invalid_combination` | `ValidationError` | A field that does not apply to the chosen `kind` (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `invalid_cursor` | `ValidationError` | Cursor fails to decode | "Call git_list_refs again without cursor to restart from the first page." |
+| `output_limit_exceeded` | `ValidationError` | The ref listing exceeded the buffer | "Narrow the listing with scope, merged, notMerged, contains, or pointsAt; pattern and limit filter only after git lists every ref." |
 
 ### `git_changelog_analyze`
 
@@ -466,7 +481,8 @@ Output: `guidance` (the frameworks for the requested types, plus "read the chang
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `ref_not_found` | `NotFound` | `sinceTag` or `branch` does not resolve | "List tags with git_list_refs { kind: 'tags' }." |
+| `ref_not_found` | `NotFound` | `sinceTag` or `branch` does not resolve | "Check the name with git_list_refs { kind: \"tags\" } for sinceTag or git_list_refs { kind: \"branches\" } for branch." |
+| `output_limit_exceeded` | `ValidationError` | History output exceeded the buffer | "Reduce maxCommits or maxTags, or pass sinceTag to narrow the commit window." |
 
 ### `git_add`
 
@@ -486,6 +502,8 @@ Output: `staged: [{ path, change }]` (the index after the call), `unstagedRemain
 | `paths_or_patch_required` | `ValidationError` | Neither or both supplied | "Pass paths (use [\".\"] for everything) or patch, not both." |
 | `pathspec_no_match` | `NotFound` | A pathspec matched nothing | "Check the paths with git_status." |
 | `patch_does_not_apply` | `Conflict` | `--check` failed | "Regenerate the patch from a fresh git_diff and retry; hunks must match the current working tree." |
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
+| `output_limit_exceeded` | `ValidationError` | Reading the index after staging exceeded the buffer; the staging itself completed | "The changes were staged; inspect the index with git_diff { staged: true } or git_status { includeUntracked: false } before staging again." |
 
 ### `git_commit`
 
@@ -495,7 +513,7 @@ Output: `staged: [{ path, change }]` (the index after the call), `unstagedRemain
 | `filesToStage` | string[] | — | Staged first, as one call. |
 | `amend` | boolean | `false` | Without `message`, keeps the previous message (`--no-edit`). |
 | `allowEmpty` | boolean | `false` | |
-| `fixup` | ref | — | `--fixup=<ref>`: creates `fixup! <subject>` for autosquash. |
+| `fixup` | ref | — | `--fixup=<ref>`: creates `fixup! <subject>` for autosquash. git rejects `-F` with `--fixup`, so a `message` travels as `--message` and becomes the body. |
 | `squash` | ref | — | `--squash=<ref>`; `message` becomes the body. |
 | `author` | `{ name, email }` | — | Overrides the author for this commit. `email`'s advertised `pattern` must carry no regex lookaround, which OpenAI's schema validator rejects. Zod 4.6's `z.email()` has none; the Zod 4.3 regex in 2.x did. |
 | `signoff` | boolean | `false` | `Signed-off-by` trailer. |
@@ -505,28 +523,35 @@ Output: `commit: { hash, shortHash, subject, author: { name, email, date }, pare
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `nothing_to_commit` | `ValidationError` | No staged changes and not `allowEmpty` | "Stage changes with git_add, or pass filesToStage." |
-| `message_required` | `ValidationError` | No `message` without `fixup` / `amend` | "Pass message; only fixup and amend may omit it." |
+| `capture_failed` | `InternalError` | Pinning the pre-amend `HEAD` failed; nothing was committed | The shared capture recovery. |
+| `nothing_to_commit` | `ValidationError` | No staged changes and not `allowEmpty`, or `amend` in a repository with no commits | "Stage changes with git_add or pass filesToStage; in a repository with no commits, commit without amend." |
+| `message_required` | `ValidationError` | No `message` without `fixup` / `amend`, or a message that is empty after git's cleanup | "Pass a message with text in it; only fixup and amend commits may omit message." |
 | `fixup_conflict` | `ValidationError` | More than one of `fixup`, `squash`, `amend` | "Use one of fixup, squash, or amend per call." |
 | `ref_not_found` | `NotFound` | `fixup` / `squash` target does not resolve | "Find the target with git_log." |
-| `hook_rejected` | `ValidationError` | A pre-commit or commit-msg hook failed (output in `data.hookOutput`) | "Fix what the hook reports and retry, or pass noVerify: true to skip hooks." |
+| `hook_rejected` | `ValidationError` | Any failing hook: pre-commit, prepare-commit-msg, or commit-msg (output in `data.hookOutput`) | "Fix what the hook reports and retry, or pass noVerify: true to skip the pre-commit and commit-msg hooks." |
+| `unresolved_conflicts` | `Conflict` | The index still holds conflicted files from a merge, cherry-pick, revert, rebase, or stash | "List the conflicted files with git_status, resolve them and mark them resolved with git_add, then commit again." |
+| `operation_in_progress` | `Conflict` | `amend` in the middle of a merge or cherry-pick (`data.operation`) | "Commit without amend to conclude the merge or cherry-pick, or abort it with git_merge or git_cherry_pick { mode: 'abort' }." |
 | `signing_failed` | `ConfigurationError` | git config requires signing and it failed | "Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing." |
 | `pathspec_no_match` | `NotFound` | A `filesToStage` entry matched nothing | "Check the paths with git_status." |
+| `output_limit_exceeded` | `ValidationError` | Reading the new commit's files or the post-commit status exceeded the buffer; the commit exists | "The commit was created; confirm it with git_log { limit: 1 } instead of committing again." |
 
 ### `git_restore`
 
 | Param | Type | Default | Notes |
 |:--|:--|:--|:--|
 | `paths` | string[] | — | Required; `["."]` for everything. |
-| `target` | `'staged' \| 'worktree' \| 'both'` | `'staged'` | `staged` unstages (safe default); `worktree` discards working-tree changes; `both` does both. In a repository with no commits yet, `staged` runs `git rm --cached -r --` (`restore --staged` needs a `HEAD`). |
+| `target` | `'staged' \| 'worktree' \| 'both'` | `'staged'` | `staged` unstages (safe default); `worktree` discards working-tree changes; `both` does both. In a repository with no commits yet, `staged` runs `git rm --cached -r -f --` and `both` runs `git rm -r -f --` (`restore --staged` needs a `HEAD`). |
 | `source` | ref | — | Restore content from this commit instead of the index / HEAD. |
 
-Output: `restored: string[]`, `target`, `recovery?` (when working-tree content was discarded or overwritten — restore one file later with `git_restore { paths, target: 'worktree', source: '<hash>' }`), `status` post-state counts.
+Output: `restored: string[]` (the paths whose index or working-tree content changed), `target`, `recovery?` (when working-tree content was discarded or overwritten — restore one file later with `git_restore { paths, target: 'worktree', source: '<hash>' }`), `status` post-state counts.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
+| `capture_failed` | `InternalError` | Capturing the working-tree changes failed; nothing was restored | The shared capture recovery. |
 | `pathspec_no_match` | `NotFound` | A pathspec matched nothing | "Check the paths with git_status." |
 | `ref_not_found` | `NotFound` | `source` does not resolve | "Check the name with git_log or git_list_refs." |
+| `output_limit_exceeded` | `ValidationError` | Reading repository status exceeded the buffer, before or after restoring | "Check whether the restore ran with git_status { includeUntracked: false } before restoring again." |
 
 ### `git_reset`
 
@@ -535,12 +560,14 @@ Output: `restored: string[]`, `target`, `recovery?` (when working-tree content w
 | `mode` | `'soft' \| 'mixed' \| 'hard' \| 'merge' \| 'keep'` | `'mixed'` | |
 | `target` | ref | `HEAD` | |
 
-Output: `mode`, `previousHead`, `head`, `filesAffected: string[]`, `recovery?` (captured changes and files; the old tip when commits leave the branch), `commitsLeft?: int` (commits no longer on the branch; restore with `git_reset { mode: 'hard', target: '<previousHead>' }`).
+Output: `mode`, `previousHead`, `head`, `filesAffected: string[]` (both sides of a rename are listed), `recovery?` (captured changes and files; the old tip when commits leave the branch), `commitsLeft?: int` (commits no longer on the branch; restore with `git_reset { mode: 'hard', target: '<previousHead>' }`).
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
+| `capture_failed` | `InternalError` | Capturing the working-tree state or the old tip failed; nothing was reset | The shared capture recovery. |
 | `ref_not_found` | `NotFound` | `target` does not resolve | "Find the commit with git_log or git_reflog." |
-| `local_changes_conflict` | `Conflict` | `keep` would overwrite local changes | "Stash them with git_stash { mode: 'push' } or use mode: 'hard' (the changes are captured first)." |
+| `local_changes_conflict` | `Conflict` | `keep` or `merge` would overwrite local changes | "Stash them with git_stash { mode: 'push' } or use mode: 'hard' (the changes are captured first)." |
+| `output_limit_exceeded` | `ValidationError` | Reading status or the changed paths exceeded the buffer, before or after resetting | "Check where HEAD points with git_status { includeUntracked: false } before resetting again." |
 
 ### `git_stash`
 
@@ -549,7 +576,7 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)):
 | `mode` | Fields |
 |:--|:--|
 | `push` | `message?`, `includeUntracked?` (false), `keepIndex?` (false), `paths?` |
-| `pop` / `apply` | `stash?` (default `stash@{0}`; a bare integer `n` normalizes to `stash@{n}`), `restoreIndex?` (false) |
+| `pop` / `apply` | `stash?` (default `stash@{0}`; a bare integer `n` normalizes to `stash@{n}`; `apply` also takes the hash of a `stash` or `files` recovery capture), `restoreIndex?` (false) |
 | `drop` | `stash?` |
 | `clear` | — |
 
@@ -557,8 +584,12 @@ Output: `mode`, `stash?: { selector, hash, message }` (created / applied), `drop
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
+| `capture_failed` | `InternalError` | Capturing stash commits or at-risk paths failed; nothing was changed | The shared capture recovery. |
+| `invalid_combination` | `ValidationError` | A field that does not apply to the chosen mode (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
 | `no_local_changes` | `ValidationError` | `push` with nothing to stash | "Nothing to stash; check git_status." |
-| `stash_not_found` | `NotFound` | The entry does not exist | "List entries with git_list_refs { kind: 'stashes' }." |
+| `pathspec_no_match` | `NotFound` | `push` with `paths` that match no tracked file | "Check the paths against git_status; pass includeUntracked: true to stash untracked files." |
+| `stash_not_found` | `NotFound` | The entry does not exist, or the hash passed to `apply` is not a stash-shaped commit | "List entries with git_list_refs { kind: 'stashes' }." |
 | `local_changes_conflict` | `Conflict` | `pop` / `apply` would overwrite local changes | "Commit or stash the current changes first, then apply again." |
 
 ### `git_clean`
@@ -579,6 +610,8 @@ Mechanics: the lists are parsed from `git clean`'s own output, `Would remove <pa
 |:--|:--|:--|:--|
 | `confirmation_required` | `ValidationError` | `preview: false` without `confirmed: true` | "Review git_clean { preview: true }, then call again with preview: false and confirmed: true." |
 | `confirmation_declined` | `ValidationError` | Elicitation declined or cancelled | "The user declined; leave the files or remove them with a narrower paths list after asking again." |
+| `outside_repository` | `ValidationError` | A `paths` entry resolves outside the repository | "Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files." |
+| `output_limit_exceeded` | `ValidationError` | The list of untracked files exceeded the buffer; nothing was removed | "Narrow the clean with paths, or leave ignored false, and preview again." |
 
 ### `git_switch`
 
@@ -592,15 +625,18 @@ Mechanics: the lists are parsed from `git clean`'s own output, `Would remove <pa
 
 No force option: a switch that would overwrite local changes fails with `local_changes_conflict`, and ignored files it would overwrite are captured first ([Destructive operations](#destructive-operations)), so `git_switch` never discards work. `create` with `detach` → `invalid_combination`.
 
-Output: `branch` (null when detached), `head`, `previousBranch?`, `created`, `upstream?`, `snapshot: { isClean, stagedCount, unstagedCount, recentCommits (≤ 3) }`, `recovery?`.
+Switching off an unborn branch captures too: every path in the target's tree counts as incoming, so untracked and ignored files at those paths are pinned first. Output: `branch` (null when detached), `head` (`""` for a new unborn branch), `previousBranch?`, `created`, `upstream?`, `snapshot: { isClean, stagedCount, unstagedCount, recentCommits (≤ 3) }`, `recovery?`.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `branch_not_found` | `NotFound` | No local or matching remote branch | "List branches with git_list_refs { kind: 'branches', scope: 'all' }, or pass create: true." |
-| `branch_exists` | `Conflict` | `create` with an existing name | "Switch to it without create, or pick another name." |
+| `capture_failed` | `InternalError` | Capturing at-risk untracked or ignored files failed; nothing was switched | The shared capture recovery. |
+| `branch_not_found` | `NotFound` | No local or matching remote branch, or `target` names a tag or commit without `detach` | "List branches with git_list_refs { kind: 'branches', scope: 'all' }; pass create: true for a new branch, or detach: true for a tag or commit." |
+| `ref_not_found` | `NotFound` | `startPoint` (with `create`) or `target` (with `detach`) does not resolve to a commit (`data.ref`) | "Check the name in data.ref with git_list_refs { kind: 'branches', scope: 'all' } or git_log, then retry with a commit that exists." |
+| `branch_exists` | `Conflict` | `create` with an existing name, or a name an existing branch blocks (`a` blocks `a/b`) | "Switch to the existing branch without create: true, or pick another branch name." |
+| `branch_checked_out` | `Conflict` | `target` names a branch already checked out in another worktree (`data.branch`) | "Work in the worktree that has data.branch checked out (git_list_refs { kind: 'worktrees' } lists it), or here pass detach: true, or create: true with startPoint set to data.branch for a separate branch." |
 | `local_changes_conflict` | `Conflict` | Local changes would be overwritten (`data.paths`) | "Stash them with git_stash { mode: 'push' } or discard them with git_restore { paths: data.paths, target: 'worktree' }, then switch again." |
 | `operation_in_progress` | `Conflict` | A merge / rebase / cherry-pick / revert is in progress | "Finish or abort it first; git_status shows which." |
-| `invalid_combination` | `ValidationError` | `create` with `detach`, or `startPoint` / `track` without `create` | "Use create for a new branch or detach for a commit, not both." |
+| `invalid_combination` | `ValidationError` | `create` with `detach`, or `startPoint` / `track` without `create` | "Use create for a new branch or detach for a commit, not both, and pass startPoint/track only with create." |
 
 ### `git_branch`
 
@@ -616,10 +652,13 @@ Output: `mode`, `branch: { name, head }`, `previousHead?` (delete, force-create,
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `branch_not_found` | `NotFound` | | "List branches with git_list_refs { kind: 'branches' }." |
-| `branch_exists` | `Conflict` | create / rename target exists | "Pick another name, or pass force: true (its current tip is returned so it stays recoverable)." |
+| `capture_failed` | `InternalError` | Pinning the previous tip failed; nothing was changed | The shared capture recovery. |
+| `missing_field` | `ValidationError` | A field the mode requires is absent | The [multi-mode](#multi-mode-inputs) recovery. |
+| `invalid_combination` | `ValidationError` | A field that does not apply to the mode (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `branch_not_found` | `NotFound` | The named branch or start point does not exist, or `create` has no `startPoint` and `HEAD` has no commit yet | "List branches with git_list_refs { kind: 'branches' }." |
+| `branch_exists` | `Conflict` | `create` / `rename` target exists without `force`, or an existing branch blocks the name (`a` blocks `a/b`) | "Pick another name, or pass force: true to overwrite a branch of exactly that name (its current tip is returned and pinned)." |
 | `branch_not_merged` | `Conflict` | delete of an unmerged branch without `force` | "Merge it first, or pass force: true; the deleted tip is returned in the result." |
-| `branch_checked_out` | `Conflict` | delete of the current branch or one checked out in a worktree | "Switch away with git_switch, or remove the worktree with git_worktree." |
+| `branch_checked_out` | `Conflict` | delete, or force-overwrite with `create` / `rename`, of the current branch or one checked out in a worktree | "Switch away with git_switch, remove the linked worktree with git_worktree, or move the current branch with git_reset." |
 
 ### `git_tag`
 
@@ -634,7 +673,9 @@ Signing per [Signing](#signing). A signed tag is always annotated, and git refus
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `tag_exists` | `Conflict` | | "Pick another name, or pass force: true to move it." |
+| `capture_failed` | `InternalError` | Pinning the previous tag object failed; nothing was changed | The shared capture recovery. |
+| `invalid_combination` | `ValidationError` | A field that does not apply to the mode (`data.fields`); `name` is schema-required, so there is no `missing_field` | The [multi-mode](#multi-mode-inputs) recovery. |
+| `tag_exists` | `Conflict` | The name exists and `force` is false, or an existing tag blocks the name (`v1` blocks `v1/rc`) | "Pick another tag name, or pass force: true to overwrite a tag of exactly that name." |
 | `tag_not_found` | `NotFound` | | "List tags with git_list_refs { kind: 'tags' }." |
 | `ref_not_found` | `NotFound` | `target` does not resolve | "Find the commit with git_log." |
 | `signing_failed` | `ConfigurationError` | as `git_commit` | as `git_commit` |
@@ -646,22 +687,26 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)); `start` fields
 | Param | Type | Default | Notes |
 |:--|:--|:--|:--|
 | `ref` | ref | — | Required: branch or commit to merge into the current branch. |
-| `preview` | boolean | `false` | Report the outcome without touching the index, working tree, or HEAD (`git merge-tree --write-tree --name-only -z HEAD <ref>`; exit 1 = conflicts). Requires git ≥ 2.38. |
+| `preview` | boolean | `false` | Report the outcome without touching the index, working tree, or HEAD (`git merge-tree --write-tree --name-only -z HEAD <ref>`; exit 1 = conflicts). Requires git ≥ 2.38. Uses git's default strategy: `strategy` and `strategyOption` are not applied. A repository with no commits yet has nothing to merge into (`ref_not_found`). |
 | `fastForward` | `'allow' \| 'only' \| 'never'` | `'allow'` | `--ff` / `--ff-only` / `--no-ff`. |
 | `squash` | boolean | `false` | `--squash`: stage the result without committing. |
 | `message` | string | — | Merge commit message (`-F`). |
 | `strategy` | `'ort' \| 'recursive' \| 'octopus' \| 'ours' \| 'subtree'` | git's default | `-s`. |
 | `strategyOption` | `'ours' \| 'theirs'` | — | `-X`: favor one side on conflicting hunks. |
 
-Output: `result` ∈ `preview | up-to-date | fast-forward | merged | squashed | conflicts | continued | aborted`, `head`, `previousHead`, `mergeCommit?`, `files?`, `conflicts?` (preview: the paths that would conflict), `wouldConflict?: boolean` (preview), `signed?`, `signingWarning?`, `recovery?` (see [Destructive operations](#destructive-operations)), `nextToolSuggestions`. A preview with no conflicts suggests `git_merge { ref }`; with conflicts, it suggests nothing (the agent decides).
+Output: `result` ∈ `preview | up-to-date | fast-forward | merged | squashed | conflicts | continued | aborted`, `head`, `previousHead`, `mergeCommit?`, `files?`, `conflicts?` (preview: the paths that would conflict), `wouldConflict?: boolean` (preview), `signed?`, `signingWarning?`, `recovery?` (see [Destructive operations](#destructive-operations)), `nextToolSuggestions`. A preview with no conflicts suggests `git_merge` with every `start` field the preview was called with except `mode` and `preview`, so the merge runs the way the preview was asked about; with conflicts, it suggests nothing (the agent decides). A `squash` of a ref already contained in `HEAD` is `up-to-date`.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `ref_not_found` | `NotFound` | | "Check the name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `capture_failed` | `InternalError` | Capturing at-risk files or conflict resolutions failed; nothing was changed | The shared capture recovery. |
+| `missing_field` | `ValidationError` | `start` without `ref` | "Pass ref when starting a merge, or switch to mode continue or abort." |
+| `invalid_combination` | `ValidationError` | Start-only fields with `continue` / `abort` (`data.fields`) | "Remove the fields in data.fields because they only apply to mode start." |
+| `ref_not_found` | `NotFound` | `ref` does not resolve, or a preview runs on a repository with no commits | "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }." |
 | `local_changes_conflict` | `Conflict` | Local changes would be overwritten | "Commit or stash them (git_commit, git_stash { mode: 'push' }), then merge again." |
 | `operation_in_progress` | `Conflict` | Another operation is in progress on `start` | "Finish or abort it first; git_status shows which." |
-| `no_operation_in_progress` | `ValidationError` | `continue` / `abort` with no merge in progress | "Nothing to continue; git_status shows the current state." |
-| `unresolved_conflicts` | `Conflict` | `continue` with conflicts left (`data.paths`) | "Resolve the listed files, stage them with git_add, then continue." |
+| `no_operation_in_progress` | `ValidationError` | `continue` / `abort` with no merge in progress | "Nothing to continue or abort; inspect repository state with git_status. A conflicted squash merge records no merge: commit it with git_commit or back it out with git_reset { mode: 'merge' }." |
+| `unresolved_conflicts` | `Conflict` | `continue` with conflicts left, or `start` over conflicts an earlier operation left in the index, such as a conflicted stash pop (`data.paths`) | "Resolve the files in data.paths (git_status lists them) and stage them with git_add, then retry the same call." |
+| `hook_rejected` | `ValidationError` | A hook rejected the merge commit (`data.hookOutput`); the merge stays in progress | "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }." |
 | `not_fast_forward` | `Conflict` | `fastForward: 'only'` and the histories diverged | "Rebase first with git_rebase, or merge with fastForward: 'allow'." |
 | `git_version_unsupported` | `ConfigurationError` | `preview` on git < 2.38 | "Upgrade git to 2.38 or newer, or merge without preview and use mode: 'abort' if it conflicts." |
 | `signing_failed` | `ConfigurationError` | as `git_commit` | as `git_commit` |
@@ -678,21 +723,24 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)); `start` fields
 | `autosquash` | boolean | `false` | Fold `fixup!` / `squash!` commits into their targets. Exclusive with `plan`. |
 | `rebaseMerges` | boolean | `false` | `--rebase-merges`. Exclusive with `plan`. |
 
-Plan validation: each entry's `commit` resolves to a full SHA, and the set must equal the commits git's own todo would list, each exactly once: `rev-list --reverse --topo-order --no-merges --cherry-pick --right-only <upstream>...HEAD`. Merge commits are excluded because `pick` rejects them. Commits already upstream are excluded because git skips them before the todo runs. Omitted commits would be silently dropped, so omission is an error (`drop` is explicit). The first entry cannot be `squash` / `fixup`.
+Plan validation: each entry's `commit` resolves to a full SHA, and the set must equal the commits git's own todo would list, each exactly once: `rev-list --reverse --topo-order --no-merges --cherry-pick --right-only <upstream>...HEAD`. Merge commits are excluded because `pick` rejects them. Commits already upstream are excluded because git skips them before the todo runs. Omitted commits would be silently dropped, so omission is an error (`drop` is explicit). The first entry that is not a `drop` cannot be `squash` / `fixup`. `message` is accepted only on `reword` and `squash`.
 
-Output: `result` ∈ `rebased | up-to-date | conflicts | continued | skipped | aborted`, `head`, `previousHead` (restore with `git_reset { mode: 'hard', target: '<previousHead>' }`), `rewritten` (count of commits replayed), `step?: { current, total }` (git's todo position; the `exec` line each `reword` compiles to counts as a step), `conflicts?`, `signed?`, `signingWarning?`, `recovery?` (the pre-rebase tip; abort captures), `nextToolSuggestions`.
+Output: `result` ∈ `rebased | up-to-date | conflicts | empty | continued | skipped | aborted`, `head`, `previousHead` (restore with `git_reset { mode: 'hard', target: '<previousHead>' }`), `rewritten` (count of commits replayed), `step?: { current, total }` (git's todo position; the `exec` line each `reword` compiles to counts as a step), `conflicts?`, `signed?`, `signingWarning?`, `recovery?` (the pre-rebase tip; abort and skip capture the work they drop), `nextToolSuggestions`. `empty` appears only for a `plan` or `autosquash` rebase: a replayed commit became empty because upstream already has its change, and the rebase stays stopped (suggesting `skip` and `abort`).
 
 A rebase needs a clean tree; `start` does not auto-stash (the agent decides where local changes go).
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `ref_not_found` | `NotFound` | | "Check the name with git_list_refs { kind: 'branches', scope: 'all' }." |
+| `capture_failed` | `InternalError` | Capturing the pre-rebase tip, or the work an `abort` or `skip` discards, failed; nothing was changed | The shared capture recovery. |
+| `missing_field` | `ValidationError` | `start` without `upstream` | "Pass upstream when starting a rebase, or choose mode continue, skip, or abort." |
+| `invalid_combination` | `ValidationError` | Start-only fields with `continue` / `skip` / `abort` (`data.fields`) | "Remove the fields in data.fields because they only apply to mode start." |
+| `ref_not_found` | `NotFound` | `upstream` or `onto` does not resolve | "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }." |
 | `local_changes_conflict` | `Conflict` | The tree is not clean | "Commit or stash the changes (git_commit, git_stash { mode: 'push' }), then rebase again." |
 | `plan_mismatch` | `ValidationError` | Plan commits ≠ the replay set (`data.expected`, `data.missing`, `data.unknown`) | "List every commit in data.expected exactly once, in the new order; use action 'drop' to remove one." |
-| `invalid_plan` | `ValidationError` | `reword` without `message`, plan starting with `squash` / `fixup`, `plan` with `autosquash` / `rebaseMerges` | "Fix the plan as data.problems describes and retry." |
+| `invalid_plan` | `ValidationError` | `reword` without `message`, a `message` on any action but `reword` / `squash`, the first plan entry that is not a `drop` being a `squash` / `fixup`, duplicates, `plan` with `autosquash` / `rebaseMerges` | "Fix every issue listed in data.problems and retry git_rebase." |
 | `operation_in_progress` | `Conflict` | | "Finish or abort it first; git_status shows which." |
-| `no_operation_in_progress` | `ValidationError` | | "Nothing to continue; git_status shows the current state." |
-| `unresolved_conflicts` | `Conflict` | | "Resolve the listed files, stage them with git_add, then continue." |
+| `no_operation_in_progress` | `ValidationError` | `continue` / `skip` / `abort` with no rebase in progress | "Nothing to continue, skip, or abort; inspect repository state with git_status." |
+| `unresolved_conflicts` | `Conflict` | `continue` with conflicts left, or `start` over conflicts an earlier operation left in the index (`data.paths`) | "Resolve the files in data.paths (git_status lists them) and stage them with git_add, then retry the same call." |
 | `signing_failed` | `ConfigurationError` | as `git_commit` | as `git_commit` |
 
 ### `git_cherry_pick` / `git_revert`
@@ -701,19 +749,19 @@ Same shape; flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)). `s
 
 | Param | Type | Default | Notes |
 |:--|:--|:--|:--|
-| `commits` | ref[] (≥ 1) | — | Commits or ranges (`a..b`), applied in order. |
+| `commits` | ref[] (≥ 1) | — | Commits or ranges (`a..b`). Single commits apply in the order given; once any entry is a range, git walks all entries together and applies them oldest first (revert: newest first). |
 | `mainline` | int ≥ 1 | — | Parent number for merge commits (`-m`). |
 | `noCommit` | boolean | `false` | Apply to the index and working tree only. |
 | `strategy` / `strategyOption` | as `git_merge` | — | |
 | `signoff` | boolean | `false` | Cherry-pick only. |
 
-Revert runs with `--no-edit` (default message `Revert "<subject>"`). Output: `result` ∈ `applied | conflicts | empty | continued | skipped | aborted`, `created: [{ source, hash }]`, `head`, `previousHead`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?`, `nextToolSuggestions`. `empty` (the change is already present) suggests `mode: 'skip'`.
+Revert runs with `--no-edit` (default message `Revert "<subject>"`). Output: `result` ∈ `applied | conflicts | empty | continued | skipped | aborted`, `created: [{ source, hash }]` (`source` is the full SHA of the commit replayed or reverted; `continue` and `skip` list the commits they made), `head`, `previousHead`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?` (abort and skip capture the work they drop), `nextToolSuggestions`. `empty` (the change is already present) suggests `mode: 'skip'`.
 
-Errors: `ref_not_found`, `local_changes_conflict`, `operation_in_progress`, `no_operation_in_progress`, `unresolved_conflicts`, `signing_failed` (as `git_rebase`), plus:
+Errors: `ref_not_found`, `capture_failed`, `missing_field` (`start` without `commits`), `invalid_combination`, `local_changes_conflict`, `operation_in_progress`, `no_operation_in_progress`, `unresolved_conflicts` (also on `start` over conflicts an earlier operation left in the index), `signing_failed` (as `git_rebase`), plus:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `mainline_required` | `ValidationError` | A merge commit without `mainline` | "Pass mainline: 1 to use the first parent (the branch merged into)." |
+| `mainline_required` | `ValidationError` | A merge commit without `mainline`, or `mainline` names a parent the commit lacks. A multi-commit `start` stops at the merge and stays in progress | "Pass mainline: 1 to use the first parent (the branch merged into). If git_status shows the operation still in progress, call mode abort first." |
 
 ### `git_remote`
 
@@ -721,8 +769,13 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)): `add { name, u
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `remote_exists` | `Conflict` | | "Use mode: 'set-url' to re-point it, or pick another name." |
+| `missing_field` | `ValidationError` | A field the mode requires is absent (`data.field`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `invalid_combination` | `ValidationError` | A field that does not apply to the mode (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `remote_exists` | `Conflict` | `add` or `rename` onto an existing name, `rename` to the remote's own name included | "Use mode: 'set-url' to re-point it, or pick another name." |
 | `remote_not_found` | `NotFound` | | "List remotes with git_list_refs { kind: 'remotes' }." |
+| `outside_base_dir` | `Forbidden` | The repository path or a local remote URL resolves outside `GIT_BASE_DIR` | "Use a path or local URL inside GIT_BASE_DIR shown in data.baseDir." |
+| `repository_locked` | `ServiceUnavailable` | A held config lock (`could not lock config file … File exists`) outlasted the retries | The shared recovery. |
+| `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Inspect configured remotes with git_list_refs { kind: \"remotes\" } before retrying." |
 
 ### `git_fetch`
 
@@ -730,17 +783,20 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)): `add { name, u
 |:--|:--|:--|:--|
 | `remote` | string | upstream's remote, else `origin` | A configured remote's name ([Containment](#containment-git_base_dir)). |
 | `all` | boolean | `false` | Fetch every remote. |
-| `branch` | string | — | Fetch one remote branch into its remote-tracking ref (`refs/heads/<branch>:refs/remotes/<remote>/<branch>`, built server-side). |
+| `branch` | string | — | Fetch one remote branch into its remote-tracking ref (`+refs/heads/<branch>:refs/remotes/<remote>/<branch>`, built server-side and force-updating like a default fetch). |
 | `prune` | boolean | `false` | Drop remote-tracking refs deleted on the remote. |
 | `tags` | boolean | `false` | Fetch all tags. |
 | `depth` | int ≥ 1 | — | Deepen / limit a shallow clone. |
 | `unshallow` | boolean | `false` | |
 
-Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forced' | 'deleted', from?, to? }]` (derived by diffing `for-each-ref refs/remotes refs/tags` before and after, which avoids depending on `fetch --porcelain`), `branch?: { upstream, ahead, behind }` for the current branch. Zero-result notice: "Already up to date."
+Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forced' | 'deleted', from?, to? }]` (derived by diffing `for-each-ref refs/remotes refs/tags` before and after, which avoids depending on `fetch --porcelain`), `branch?: { upstream, ahead, behind, upstreamGone? }` for the current branch (`upstreamGone: true`, with `ahead` and `behind` 0, when the upstream branch no longer exists on the remote). Zero-result notice: "Already up to date."
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `remote_not_found` | `NotFound` | | "List remotes with git_list_refs { kind: 'remotes' }." |
+| `remote_not_found` | `NotFound` | The requested or default remote is not configured | "List remotes with git_list_refs { kind: 'remotes' }, or add one with git_remote." |
+| `ref_not_found` | `NotFound` | `branch` does not exist on the remote | "Verify the remote branch name or fetch without branch to update all refs." |
+| `outside_base_dir` | `Forbidden` | The repository, or a local URL configured on the target remote, resolves outside `GIT_BASE_DIR` | "Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote." |
+| `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Fetch a single branch or remote, or pass depth to limit fetched history." |
 | `auth_failed` | `ConfigurationError` | The remote rejected or never received credentials | "Make credentials available to the server process — an SSH agent reachable via SSH_AUTH_SOCK or a git credential helper — then retry." |
 | `remote_unreachable` | `ServiceUnavailable` (retryable) | DNS, connection, or TLS failure | "Check the network and the URL (git_list_refs { kind: 'remotes' }), then retry." |
 | `repository_not_found` | `NotFound` | The remote reports no such repository | "Check the URL; private repositories also report not-found when credentials are missing." |
@@ -752,12 +808,16 @@ Output: `remotes: string[]`, `updated: [{ ref, change: 'new' | 'updated' | 'forc
 | `remote` / `branch` | string | the upstream | `remote` is a configured remote's name. |
 | `strategy` | `'ff-only' \| 'rebase' \| 'merge'` | `'ff-only'` | Safe default: never creates a merge commit or rewrites local commits unless asked. |
 
-Output: `result` ∈ `up-to-date | fast-forward | rebased | merged | conflicts`, `previousHead`, `head`, `commits` (count pulled), `files?`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?`, `nextToolSuggestions`.
+The pull fetches with a forced refspec, so an upstream that was force-pushed still updates its remote-tracking ref, and then integrates per `strategy`. Output: `result` ∈ `up-to-date | fast-forward | rebased | merged | conflicts`, `previousHead` and `head` (null on an unborn repository), `commits` (count pulled), `files?`, `conflicts?`, `signed?`, `signingWarning?`, `recovery?`, `nextToolSuggestions`.
 
-Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found` (as `git_fetch`), `local_changes_conflict`, `unresolved_conflicts`, `signing_failed`, plus:
+Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir`, `output_limit_exceeded` (as `git_fetch`; the `output_limit_exceeded` recovery here is "Call git_fetch for the single target branch first, then integrate with git_merge or git_rebase."), `local_changes_conflict`, `unresolved_conflicts` (the repository already holds unresolved conflicts), `signing_failed`, plus:
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
+| `ref_not_found` | `NotFound` | The target branch is not on the remote | "Verify the remote branch name with git_list_refs { kind: 'branches', scope: 'all' } before retrying." |
+| `operation_in_progress` | `Conflict` | A merge is unconcluded (`MERGE_HEAD` exists) when the pull would run `git merge` | "Conclude the merge with git_commit or abort it with git_merge { mode: 'abort' }, then pull again." |
+| `hook_rejected` | `ValidationError` | A hook rejected the merge commit (`data.hookOutput`); the merge stays in progress | "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }." |
+| `capture_failed` | `InternalError` | The pre-integration capture failed; the pull did not integrate | The shared capture recovery. |
 | `diverged` | `Conflict` | `ff-only` and both sides have commits (`data.ahead`, `data.behind`) | "Call git_pull with strategy 'rebase' to replay local commits, or 'merge' to create a merge commit." |
 | `no_upstream` | `ValidationError` | No upstream and no `remote` / `branch` | "Pass remote and branch, or set the upstream with git_push { setUpstream: true }." |
 
@@ -773,21 +833,22 @@ Errors: `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not
 | `delete` | boolean | `false` | Delete `remoteBranch` (default `branch`) on the remote. |
 | `tags` | `'none' \| 'follow' \| 'all'` | `'none'` | `follow` pushes annotated tags reachable from pushed commits. |
 | `dryRun` | boolean | `false` | |
-| `confirmed` | boolean | `false` | Required `true` for force or delete on a protected branch. Absent under `GIT_ELICIT_CONFIRMATION`. |
+| `confirmed` | boolean | `false` | Required `true` for force or delete on a protected branch, and for any force with `tags` `follow` or `all`. Ignored on `dryRun`. Absent under `GIT_ELICIT_CONFIRMATION`. |
 
-Output: `remote`, `updates: [{ localRef?, remoteRef, result: 'new' | 'fast-forward' | 'forced' | 'deleted' | 'up-to-date' | 'rejected', from?, to?, reason? }]` (from `push --porcelain`), `upstreamSet`, `dryRun`, `remoteMessages?` (server hook output, fenced as third-party text).
+Output: `remote`, `updates: [{ localRef?, remoteRef, result: 'new' | 'fast-forward' | 'forced' | 'deleted' | 'up-to-date' | 'rejected', from?, to?, reason? }]` (from `push --porcelain`; a forced update carries `from` and `to`), `upstreamSet`, `dryRun`, `remoteMessages?` (server hook output, fenced as third-party text).
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
 | `non_fast_forward` | `Conflict` | The remote has commits the local branch lacks | "Call git_fetch, then git_rebase { upstream: '<remote>/<branch>' } or git_merge, then push again." |
 | `remote_tag_exists` | `Conflict` | A pushed tag already exists on the remote at another commit | "Tag the release under a new name; moving a published tag breaks every clone that fetched it." |
 | `lease_rejected` | `Conflict` | `with-lease` and the remote moved | "Call git_fetch and review the new remote commits before forcing again." |
-| `confirmation_required` | `ValidationError` | Force or delete on a protected branch without `confirmed` | "Force-pushing or deleting '<branch>' rewrites shared history; call again with confirmed: true only if that is intended." |
-| `confirmation_declined` | `ValidationError` | Elicitation declined | "The user declined; push without force, or to a different branch." |
+| `confirmation_required` | `ValidationError` | Force or delete on a protected branch, or a force with `tags`, without `confirmed` | "Force-pushing or deleting a protected branch rewrites shared history, and a forced tag push can move published tags; retry with confirmed true only if intended." |
+| `confirmation_declined` | `ValidationError` | Elicitation declined | "The user declined the destructive push; push without force or target a different branch." |
+| `ref_not_found` | `NotFound` | `branch` names no local branch | "Check the name with git_list_refs { kind: 'branches' }, or omit branch to push the current branch." |
 | `remote_rejected` | `ValidationError` | A server-side hook or branch protection rejected the push (`data.remoteMessages`) | "Read the remote's message; branch protection usually means opening a pull request instead." |
 | `no_upstream` | `ValidationError` | No upstream and no `remote` | "Pass remote, or set setUpstream: true on the first push." |
 
-Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found` (as `git_fetch`).
+Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_found`, `outside_base_dir` (as `git_fetch`), and `output_limit_exceeded` ("Push one branch at a time or avoid tags: \"all\" when pushing many refs.").
 
 ### `git_clone`
 
@@ -802,25 +863,34 @@ Plus `auth_failed`, `remote_unreachable`, `repository_not_found`, `remote_not_fo
 | `mirror` | boolean | `false` | Implies `bare`. |
 | `setWorkingDir` | boolean | `true` | Make the clone the session repository (ignored for bare, and on session-less connections — echoed). |
 
-Output: `root`, `branch`, `head`, `remote: { name: 'origin', fetchUrl }` (redacted), `workingDirSet`, `recentCommits` (≤ 3). The description notes that large repositories can outlast a client's request timeout and that `depth` bounds them.
+Output: `root`, `branch` (null when `branch` named a tag and HEAD is detached), `head` (null for an empty repository), `remote: { name: 'origin', fetchUrl }` (redacted), `workingDirSet`, `recentCommits` (≤ 3). The description notes that large repositories can outlast a client's request timeout and that `depth` bounds them.
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `destination_exists` | `Conflict` | `path` exists and is not empty | "Choose a new or empty directory, or work in the existing one with git_set_working_dir." |
-| `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute destination path for the clone." |
+| `destination_exists` | `Conflict` | `path` exists and is not an empty directory | "Choose a new or empty destination directory, or open the existing repository with git_set_working_dir." |
+| `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute destination path for the clone before retrying." |
+| `ref_not_found` | `NotFound` | `branch` is neither a branch nor a tag in the source | "Omit branch to check out the remote default branch, or pass a branch or tag that exists in the source." |
+| `repository_not_found` | `NotFound` | The source URL or local path does not name an existing repository | "Check the repository URL; private repositories also report not found when credentials are missing." |
 
-Plus `outside_base_dir`, `auth_failed`, `remote_unreachable`, `repository_not_found`.
+Plus `outside_base_dir` (the destination or a local source), `auth_failed`, `remote_unreachable`.
 
 ### `git_init`
 
 | Param | Type | Default |
 |:--|:--|:--|
 | `path` | string | — (required) |
-| `initialBranch` | string | `main` |
+| `initialBranch` | string | `main` (ignored when re-initializing an existing repository) |
 | `bare` | boolean | `false` |
 | `setWorkingDir` | boolean | `true` |
 
-Output: `root`, `branch`, `bare`, `reinitialized` (git re-init of an existing repository is safe and idempotent), `workingDirSet`. Errors: `outside_base_dir`, `path_not_found` (parent missing).
+Output: `root`, `branch` (null only when re-initializing a repository whose HEAD is detached), `bare`, `reinitialized` (git re-init of an existing repository is safe and idempotent), `workingDirSet`.
+
+| Reason | Code | When | Recovery |
+|:--|:--|:--|:--|
+| `outside_base_dir` | `Forbidden` | The target resolves outside `GIT_BASE_DIR` | "Choose an initialization path inside GIT_BASE_DIR shown in data.baseDir." |
+| `path_not_found` | `NotFound` | The target's parent directory does not exist | "Ensure the parent directory exists on disk before calling git_init." |
+| `path_not_absolute` | `ValidationError` | Relative `path` with no `GIT_BASE_DIR` to resolve it against | "Pass an absolute path for the repository to initialize, then retry." |
+| `bare_mismatch` | `Conflict` | The target already holds a repository of the other layout: `bare` requested on a working tree, or not requested on a bare repository (`data.bare` is the existing layout) | "Pass bare matching the existing repository (data.bare) to re-initialize it, or choose a different path." |
 
 ### `git_worktree`
 
@@ -828,24 +898,31 @@ Flat input with `mode` ([Multi-mode inputs](#multi-mode-inputs)):
 
 | `mode` | Fields |
 |:--|:--|
-| `add` | `worktreePath`, `branch?` (create this new branch), `commitish?` (check out an existing branch / commit), `detach?`, `lock?` |
+| `add` | `worktreePath`, `branch?` (create this new branch; excludes `detach`), `commitish?` (check out an existing branch / commit, or base the new branch on it), `detach?`, `lock?`. With neither `branch` nor `commitish`, git checks out a branch named after the directory, creating it from `HEAD` when it does not exist. |
 | `remove` | `worktreePath`, `force?` (tracked changes and untracked files are captured first; ignored files in that worktree are deleted) |
 | `move` | `worktreePath`, `newPath` |
 | `prune` | `dryRun?` (false) |
 
-Paths obey [Containment](#containment-git_base_dir). Output: `mode`, `worktree?: { path, head, branch? }`, `removed?: string` (path), `moved?: { from, to }`, `pruned?: string[]`, `recovery?`. Listing is `git_list_refs { kind: 'worktrees' }`. The `add` result's notice tells the caller to pass the new worktree's path on later calls: a worktree per agent is how parallel agents stay out of each other's index ([Concurrency](#concurrency)).
+Paths obey [Containment](#containment-git_base_dir). Output: `mode`, `worktree?: { path, head (null when its branch is unborn), branch? }`, `removed?: string` (path), `moved?: { from, to }`, `pruned?: string[]`, `recovery?`. Listing is `git_list_refs { kind: 'worktrees' }`. The `add` result's notice tells the caller to pass the new worktree's path on later calls: a worktree per agent is how parallel agents stay out of each other's index ([Concurrency](#concurrency)).
 
 | Reason | Code | When | Recovery |
 |:--|:--|:--|:--|
-| `worktree_not_found` | `NotFound` | | "List worktrees with git_list_refs { kind: 'worktrees' }." |
+| `missing_field` | `ValidationError` | A field the mode requires is absent (`data.field`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `invalid_combination` | `ValidationError` | A field that does not apply to or conflicts with the mode (`data.fields`) | The [multi-mode](#multi-mode-inputs) recovery. |
+| `worktree_not_found` | `NotFound` | No linked worktree at `worktreePath`; the main working tree is never removed or moved | "List worktrees with git_list_refs { kind: 'worktrees' }." |
+| `worktree_locked` | `Conflict` | `remove` or `move` of a locked worktree (`data.lockReason`) | "A person must unlock the worktree with git worktree unlock before it can be removed or moved." |
+| `ref_not_found` | `NotFound` | `add` named a `commitish` that is not a branch, tag, or commit | "Check the name with git_list_refs { kind: 'branches', scope: 'all' } or { kind: 'tags' }, or omit commitish to start from HEAD." |
 | `branch_exists` | `Conflict` | `add` with `branch` that exists | "Pass it as commitish to check it out, or pick a new branch name." |
-| `branch_checked_out` | `Conflict` | `add` of a branch checked out elsewhere | "Pass detach: true with that commitish, or use another branch." |
+| `branch_checked_out` | `Conflict` | `add` of a branch checked out elsewhere | "Pass detach true with that commitish, or create and check out a separate branch." |
 | `worktree_dirty` | `Conflict` | `remove` with changes and no `force` | "Commit or stash the changes in that worktree, or pass force: true (tracked and untracked changes are captured first; ignored files are deleted)." |
 | `path_exists` | `Conflict` | `add` / `move` target exists | "Choose a path that does not exist yet." |
+| `capture_failed` | `InternalError` | The pre-removal capture failed; the worktree was not removed | The shared capture recovery. |
+| `outside_base_dir` | `Forbidden` | The repository or a worktree target path resolves outside `GIT_BASE_DIR` | "Use paths inside GIT_BASE_DIR shown in data.baseDir." |
+| `output_limit_exceeded` | `ValidationError` | Git output exceeded the buffer | "Remove or prune linked worktrees the repository no longer needs, then retry the call." |
 
 ## Resources — detail
 
-**`git://working-directory`** — no params, no `list()`. Returns `{ root, source }` for the session repository, or `{ root: null }` with a note that none is set. `cacheHint: { cacheScope: 'private' }`, no TTL (it changes on every `git_set_working_dir`). Tool coverage: every tool's `resolvedRepo` enrichment and `git_set_working_dir`'s output.
+**`git://working-directory`** — no params, no `list()`. Returns `{ root, source }` for the session repository, or `{ root: null }` with a note that none is set. More than one client root that is a repository raises `ambiguous_working_directory`. `cacheHint: { cacheScope: 'private' }`, no TTL (it changes on every `git_set_working_dir`). Tool coverage: every tool's `resolvedRepo` enrichment and `git_set_working_dir`'s output.
 
 ## Prompts — detail
 
@@ -855,12 +932,12 @@ Paths obey [Containment](#containment-git_base_dir). Output: `mode`, `worktree?:
 
 | Service | Wraps | Used By |
 |:--|:--|:--|
-| `GitRunner` (`src/services/git/git-runner.ts`) | `git` child processes: argv allow-list, env overlay, cwd, stdin, timeout, `ctx.signal`, stdout cap, stderr classification into typed errors | `GitService` only |
-| `GitService` (`src/services/git/git-service.ts` + `operations/*.ts`) | One method per domain operation, returning parsed results | Every tool |
+| `GitRunner` (`src/services/git/git-runner.ts`) | `git` child processes: argv allow-list, env overlay, cwd, stdin, timeout, `ctx.signal`, stdout cap, stderr classification into typed errors | The domain operations |
+| Domain operations (`src/services/git/operations/{read,local-write,sequencer,remote}/*.ts` plus shared operation modules) | One function per domain operation, returning parsed results | Every tool, called directly |
 | `WorkingDirectory` (`src/services/git/working-directory.ts`) | Resolution chain, root normalization, `GIT_BASE_DIR` realpath containment, session repository (process memory on stdio, `ctx.state` per HTTP session) | Every repository-scoped tool, `git_clone`, `git_init`, the resource |
 | `Signing` (`src/services/git/signing.ts`) | Flag selection per `GIT_SIGN_COMMITS`, failure detection, abort-and-retry, read-back | Commit-creating operations |
 | `Recovery` (`src/services/git/recovery.ts`) | Stash-shaped capture commits built on a temporary index, at-risk untracked / ignored path detection, pins under `refs/git-mcp-server/recovery/`; gates the operation on success | Every capture trigger in [Destructive operations](#destructive-operations) |
-| Parsers (`src/services/git/parsers/`) | porcelain v2, NUL-delimited log / for-each-ref formats, numstat, blame porcelain, merge-tree, push porcelain, worktree porcelain | `GitService` |
+| Parsers (`src/services/git/parsers/`) | porcelain v2, NUL-delimited log / for-each-ref formats, numstat, blame porcelain, merge-tree, push porcelain, worktree porcelain | The domain operations |
 
 No provider interface: 2.x's `IGitProvider` / `BaseGitProvider` / `GitProviderFactory` existed for backends that were never built. A seam comes back if a second backend does. Services init in `setup()` and are reached through accessors, per the framework's service pattern.
 
@@ -879,7 +956,7 @@ No provider interface: 2.x's `IGitProvider` / `BaseGitProvider` / `GitProviderFa
 | `GIT_MAX_BUFFER_SIZE_MB` | No | `10` | stdout cap per invocation. |
 | `GIT_READ_ONLY` | No | `false` | Register read tools only. |
 | `GIT_PROTECTED_BRANCHES` | No | `main,master,production,prod,develop,dev` | Glob list for push confirmation. |
-| `GIT_ELICIT_CONFIRMATION` | No | `false` | Confirm irreversible arms through MCP elicitation instead of `confirmed`. |
+| `GIT_ELICIT_CONFIRMATION` | No | `false` | Opt-in. Confirm the irreversible arms (`git_clean` with `preview: false`, force-push or delete on a protected branch, a force-push with `tags`) through MCP elicitation instead of `confirmed`. |
 
 Framework variables (among them `MCP_TRANSPORT_TYPE`, `MCP_HTTP_*`, `MCP_SESSION_MODE`, `MCP_STATEFUL_SESSION_STALE_TIMEOUT_MS`, `MCP_ALLOWED_ORIGINS`, `MCP_AUTH_*`, `OAUTH_*`, `STORAGE_PROVIDER_TYPE`, `MCP_LOG_LEVEL` — default `info`, where 2.x was `debug`, `LOGS_DIR`, `OTEL_*`, plus opt-in usage reporting `MCP_USAGE_REPORTING`, `MCP_USAGE_REPORTING_ENDPOINT`, `DO_NOT_TRACK`) come from mcp-ts-core under the same names as 2.x. Removed: `MCP_RESPONSE_FORMAT`, `MCP_RESPONSE_VERBOSITY`, `GIT_PROVIDER`, and `OAUTH_PROXY_*` (parsed by 2.x, never used, absent from the framework).
 
@@ -906,16 +983,18 @@ Read-only variant: drops the parallel-agents, conflict, capture, and confirmatio
 
 ## Workflow Analysis
 
-**`git_commit`** (2–6 git calls):
+**`git_commit`:**
 
 | # | Call | Purpose | Gate |
 |:--|:--|:--|:--|
 | 1 | `add -- <filesToStage>` | Stage | `filesToStage` |
-| 2 | `commit -F <tmp> [signing flags]` | Create | always |
-| 3 | `commit --no-gpg-sign -F <tmp>` | Unsigned retry | `GIT_SIGN_COMMITS=true` + signing failure |
-| 4 | `cat-file commit HEAD` | Read back `signed` | always |
-| 5 | `show --numstat -z --format= HEAD` | `files` | always |
-| 6 | `status --porcelain=v2 --branch -z` | Post-state; upstream check for the amend notice | always |
+| 2 | `rev-parse --abbrev-ref --symbolic-full-name @{u}` + `merge-base --is-ancestor <HEAD> <upstream>`, then the pin of the replaced tip | Amend notice and recovery | `amend` |
+| 3 | `commit -F <tmp> [signing flags]` (`--message=<text>` for a `fixup` message) | Create | always |
+| 4 | `commit --no-gpg-sign …` | Unsigned retry | `GIT_SIGN_COMMITS=true` + signing failure |
+| 5 | `show -s --format=raw HEAD` | Read back `signed` | always |
+| 6 | `show -s --format=<log> HEAD` | The `commit` object | always |
+| 7 | `show --numstat -z -M -m --first-parent HEAD` and `--name-status -z -M -m --first-parent HEAD` | `files`, read against the first parent | always |
+| 8 | `status --porcelain=v2 --branch -z` | Post-state counts | always |
 
 **`git_rebase` with a plan:**
 
@@ -923,23 +1002,23 @@ Read-only variant: drops the parallel-agents, conflict, capture, and confirmatio
 |:--|:--|:--|
 | 1 | `status --porcelain=v2 -z` + markers | Clean tree, nothing in progress |
 | 2 | `rev-list --reverse --topo-order --no-merges --cherry-pick --right-only <upstream>...HEAD` | Expected commit set (git's own todo); validate the plan |
-| 3 | write todo + message files in a private temp dir (`mkdtemp`, 0700) | Server-generated content only |
+| 3 | write todo + message files (`msg-<sha>.txt`) in a private temp dir (`mkdtemp`, 0700) | Server-generated content only |
 | 4 | `rebase -i [--onto X] <upstream>` with `GIT_SEQUENCE_EDITOR` = a command copying the todo file over git's | Replay |
 | 5 | on signing failure: `rebase --abort`, then per [Signing](#signing) | |
 | 6 | `status` + markers | `conflicts` / `step` / `head` |
 
-`reword` compiles to `pick <sha>` followed by `exec git commit --amend --no-verify -F <message file>` (plus the signing flags). `squash` messages use `GIT_EDITOR=true`, keeping git's combined message, unless the plan entry supplies `message`, which compiles to an `exec` amend the same way. `GIT_SEQUENCE_EDITOR` and every `exec` line contain only server-generated paths, quoted for git's shell; no caller string reaches them.
+`reword` compiles to `pick <sha>` followed by `exec git commit --amend --no-verify -F <message file>` (plus the signing flags). `squash` messages use `GIT_EDITOR=true`, keeping git's combined message, unless the plan entry supplies `message`, which compiles to an `exec` amend the same way. A `skip`, or a `continue` over a commit that became empty, removes that commit's pending amend `exec` first; left in, it would rewrite the previous commit with the wrong message. `GIT_SEQUENCE_EDITOR` and every `exec` line contain only server-generated paths, quoted for git's shell; no caller string reaches them.
 
 **`git_push`:**
 
 | # | Call | Purpose |
 |:--|:--|:--|
 | 1 | resolve remote, branch, remote branch, upstream | Defaults |
-| 2 | protected-branch match on force / delete | `confirmation_required` or elicitation |
+| 2 | protected-branch match on force / delete, or a force with `tags` (skipped on `dryRun`) | `confirmation_required` or elicitation |
 | 3 | `push --porcelain [--force-with-lease \| --force] [--set-upstream] [--follow-tags \| --tags] [--dry-run] --end-of-options <remote> refs/heads/<branch>:refs/heads/<remoteBranch>` | Push (delete: `--delete` with the remote ref) |
 | 4 | classify `!` lines: `[rejected] (non-fast-forward)` and `(fetch first)` → `non_fast_forward`; `(stale info)` → `lease_rejected`; `(already exists)` → `remote_tag_exists`; `[remote rejected]` → `remote_rejected` | Typed errors |
 
-**`git_merge` preview:** `merge-tree --write-tree --name-only -z HEAD <ref>` → exit 0 (clean; `fastForward` detected separately with `merge-base --is-ancestor`), exit 1 (conflicted names from the NUL-separated list before the empty separator), other exits → error.
+**`git_merge` preview:** `merge-tree --write-tree --name-only -z HEAD <ref>` → exit 0 (clean), exit 1 (conflicted names from the NUL-separated list before the empty separator), other exits → error. The preview does not distinguish a fast-forward from a clean merge.
 
 ## Design Decisions
 
@@ -947,7 +1026,7 @@ Read-only variant: drops the parallel-agents, conflict, capture, and confirmatio
 2. **Listing moved to `git_list_refs`.** MCP annotations are tool-scoped; a `list` mode inside a tool that can delete makes every listing look like a write, so clients prompt for it and read-only mode would lose it.
 3. **`git_switch` + `git_restore` replace `git_checkout`,** following git's own 2.23 split. `git_switch` has no force option, so it is non-destructive and `idempotentHint`; all discarding goes through `git_restore`, whose default target (`staged`) loses nothing.
 4. **Confirmation by argument, elicitation opt-in.** Elicitation support is uneven across clients, and 2.x never required it. `confirmed: true` is the default contract; `GIT_ELICIT_CONFIRMATION` upgrades it to a human prompt.
-5. **Recoverability over confirmation.** Pinned captures make resets, restores, aborts, drops, and deletes undoable, which leaves only `git_clean` and protected-branch force-push/delete behind a confirmation.
+5. **Recoverability over confirmation.** Pinned captures make resets, restores, aborts, drops, and deletes undoable, which leaves only `git_clean`, protected-branch force-push/delete, and forced tag pushes behind a confirmation.
 6. **Signing follows git config by default.** The server no longer overrides the operator's policy; `GIT_SIGN_COMMITS=true` keeps 2.x's force-with-fallback for those who set it. `signed` is read back, not inferred.
 7. **`git_pull` defaults to `ff-only`.** A pull never creates a merge commit or rewrites local commits unless the call asks.
 8. **`git_set_working_dir` is `readOnlyHint: true`.** It moves a server-side pointer and never touches the repository.

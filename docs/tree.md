@@ -1,6 +1,6 @@
 # git-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 03:27:18
+Generated on: 2026-12-06 07:14:01
 
 ```text
 git-mcp-server/
@@ -200,21 +200,73 @@ git-mcp-server/
 │   │       │   ├── git-worktree.tool.ts
 │   │       │   ├── git-wrapup-instructions.tool.ts
 │   │       │   └── index.ts
+│   │       ├── format/
+│   │       │   ├── commits.ts
+│   │       │   ├── diff-file-stats.ts
+│   │       │   ├── markdown-safety.ts
+│   │       │   ├── next-tool-suggestions.ts
+│   │       │   ├── recovery-captures.ts
+│   │       │   ├── repository-state.ts
+│   │       │   └── sections.ts
 │   │       └── schemas/
-│   │           └── common.ts
+│   │           ├── enrichment.ts
+│   │           ├── git-url-schema.ts
+│   │           ├── input-schemas.ts
+│   │           └── output-schemas.ts
 │   ├── services/
 │   │   └── git/
 │   │       ├── operations/
-│   │       │   ├── local-write-ops.ts
-│   │       │   ├── read-ops.ts
-│   │       │   ├── remote-ops.ts
-│   │       │   ├── sequencer-ops.ts
-│   │       │   └── shared-ops.ts
+│   │       │   ├── local-write/
+│   │       │   │   ├── clean-repository.ts
+│   │       │   │   ├── commit-changes.ts
+│   │       │   │   ├── manage-branch.ts
+│   │       │   │   ├── manage-tag.ts
+│   │       │   │   ├── reset-repository.ts
+│   │       │   │   ├── restore-paths.ts
+│   │       │   │   ├── stage-changes.ts
+│   │       │   │   ├── stash-operation.ts
+│   │       │   │   ├── status-changes.ts
+│   │       │   │   └── switch-branch.ts
+│   │       │   ├── read/
+│   │       │   │   ├── analyze-changelog.ts
+│   │       │   │   ├── blame-file.ts
+│   │       │   │   ├── diff-repository.ts
+│   │       │   │   ├── list-refs.ts
+│   │       │   │   ├── log-repository.ts
+│   │       │   │   ├── reflog-entries.ts
+│   │       │   │   └── show-object.ts
+│   │       │   ├── remote/
+│   │       │   │   ├── branch-upstream-config.ts
+│   │       │   │   ├── clone-repository.ts
+│   │       │   │   ├── fetch-remote.ts
+│   │       │   │   ├── init-repository.ts
+│   │       │   │   ├── manage-remote.ts
+│   │       │   │   ├── manage-worktree.ts
+│   │       │   │   ├── pull-remote.ts
+│   │       │   │   ├── push-remote.ts
+│   │       │   │   └── remote-url-containment.ts
+│   │       │   ├── sequencer/
+│   │       │   │   ├── commit-replay.ts
+│   │       │   │   ├── merge-operation.ts
+│   │       │   │   ├── operation-state.ts
+│   │       │   │   └── rebase-operation.ts
+│   │       │   ├── commit-message.ts
+│   │       │   ├── commit-range.ts
+│   │       │   ├── diff-file-stats.ts
+│   │       │   ├── multi-mode-fields.ts
+│   │       │   ├── next-tool-suggestions.ts
+│   │       │   ├── path-listing.ts
+│   │       │   ├── posix-shell-quote.ts
+│   │       │   ├── ref-resolution.ts
+│   │       │   ├── remote-config.ts
+│   │       │   ├── repo-snapshot.ts
+│   │       │   ├── repository-status.ts
+│   │       │   ├── stash-listing.ts
+│   │       │   └── worktree-listing.ts
 │   │       ├── parsers/
 │   │       │   ├── blame.ts
 │   │       │   ├── clean.ts
 │   │       │   ├── diff.ts
-│   │       │   ├── index.ts
 │   │       │   ├── log.ts
 │   │       │   ├── merge-tree.ts
 │   │       │   ├── push.ts
@@ -222,6 +274,7 @@ git-mcp-server/
 │   │       │   └── status.ts
 │   │       ├── confirmation.ts
 │   │       ├── git-runner.ts
+│   │       ├── path-exists.ts
 │   │       ├── recovery.ts
 │   │       ├── signing.ts
 │   │       ├── types.ts
@@ -242,15 +295,21 @@ git-mcp-server/
 │   ├── services/
 │   │   ├── argument-injection.test.ts
 │   │   ├── git-runner-and-parsers.test.ts
+│   │   ├── path-listing.test.ts
 │   │   ├── recovery.test.ts
 │   │   ├── security-hardening-batch2.test.ts
 │   │   ├── security-hardening.test.ts
+│   │   ├── shared-operations.test.ts
 │   │   ├── signing.test.ts
 │   │   └── working-directory-and-containment.test.ts
+│   ├── setup/
+│   │   └── git-config-isolation.ts
 │   ├── smoke/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
 │       ├── branch-sequencer-tools.test.ts
+│       ├── format-renderers.test.ts
+│       ├── input-schemas.test.ts
 │       ├── local-write-tools.test.ts
 │       ├── read-tools.test.ts
 │       └── remote-worktree-tools.test.ts

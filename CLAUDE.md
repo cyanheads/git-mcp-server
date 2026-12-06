@@ -60,14 +60,11 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 ```ts
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getRepositoryStatus } from '@/services/git/operations/shared-ops.js';
+import { getRepositoryStatus } from '@/services/git/operations/repository-status.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
-import {
-  optionalNonBlank,
-  ResolvedRepoEnrichmentSchema,
-  resolvedRepoEnrichmentTrailer,
-  safePathSchema,
-} from '../schemas/common.js';
+import { renderBranchHead } from '../format/repository-state.js';
+import { ResolvedRepoEnrichmentSchema, resolvedRepoEnrichmentTrailer } from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema } from '../schemas/input-schemas.js';
 
 export const gitStatusTool = tool('git_status', {
   title: 'Git Status',
@@ -107,10 +104,12 @@ export const gitStatusTool = tool('git_status', {
 
   // format() populates content[] — the markdown twin of structuredContent.
   // Different clients read different surfaces (Claude Code → structuredContent,
-  // Claude Desktop → content[]); both must carry the same data.
+  // Claude Desktop → content[]); both must carry the same data. Repository
+  // values (branch names, paths) go through the format/ renderers, which
+  // code-span them.
   format: (result) => [{
     type: 'text',
-    text: `**Branch:** ${result.branch ?? '(detached HEAD)'} | **HEAD:** \`${result.head ?? '(unborn)'}\` | **Clean:** ${result.isClean}`,
+    text: `${renderBranchHead(result)}\n**Clean:** ${result.isClean}`,
   }],
 });
 ```
@@ -222,7 +221,7 @@ Handlers receive a unified `ctx` object. Key properties:
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
 | `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Stores stateful HTTP session working directories and single-use elicitation approval records. |
-| `ctx.requestInput` | Suspend and ask the caller for confirmation (`GIT_ELICIT_CONFIRMATION=true` on `git_clean` and protected-branch `git_push`) — `return ctx.requestInput({ inputRequests: { ... } })`. Never returns; the handler is re-entered with the answers. |
+| `ctx.requestInput` | Suspend and ask the caller for confirmation (`GIT_ELICIT_CONFIRMATION=true` on `git_clean`, protected-branch `git_push`, and force-pushes with `tags`) — `return ctx.requestInput({ inputRequests: { ... } })`. Never returns; the handler is re-entered with the answers. |
 | `ctx.inputs` | The request's responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to what the client declared (`elicitation`, `roots`). Consent gates trust only a single-use `ctx.state` record bound to the operation and target. |
 | `ctx.clientCapabilities` | What the client declared for this request (`roots`, `elicitation`). Decides whether to inspect client roots; never a reason to skip a consent prompt. |
 | `ctx.enrich` | Success-path agent context (`resolvedRepo`, applied comparison/filters, totals, truncation, notices) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.truncated()`. |
@@ -265,8 +264,8 @@ src/
   mcp-server/
     tools/
       definitions/                      # 30 tool definitions (*.tool.ts) + GIT_READ_ONLY barrel
-      schemas/
-        common.ts                       # Shared Zod schemas, safe path/ref/URL validators, formatting helpers
+      schemas/                          # Input validators (safe path/ref/URL), output and enrichment schemas
+      format/                           # content[] renderers: markdown safety, commits, diffs, repo state, recovery
     resources/definitions/
       working-directory.resource.ts     # git://working-directory resource
     prompts/definitions/
