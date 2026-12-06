@@ -17,7 +17,7 @@
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
-          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
+          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warning').",
           "format": "string",
           "isRequired": false,
           "default": "info"
@@ -165,7 +165,7 @@
         },
         {
           "name": "MCP_LOG_LEVEL",
-          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
+          "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warning').",
           "format": "string",
           "isRequired": false,
           "default": "info"
