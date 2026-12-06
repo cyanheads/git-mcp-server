@@ -57,9 +57,12 @@ export function classifyPushRejectionSummary(summary: string): PushRejectionReas
   return 'remote_rejected';
 }
 
-/** Extracts `from` and `to` hashes from a range summary like `abc1234..def5678` or `abc1234...def5678`. */
+/**
+ * Extracts `from` and `to` hashes from a range summary like `abc1234..def5678`,
+ * or a forced update's `abc1234...def5678 (forced update)`.
+ */
 function parseRangeSummary(summary: string): { from?: string; to?: string } {
-  const match = /^([0-9a-f]{4,64})\.{2,3}([0-9a-f]{4,64})$/.exec(summary.trim());
+  const match = /^([0-9a-f]{4,64})\.{2,3}([0-9a-f]{4,64})(?: \(.+\))?$/.exec(summary.trim());
   if (!match?.[1] || !match[2]) return {};
   return { from: match[1], to: match[2] };
 }

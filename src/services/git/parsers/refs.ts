@@ -20,53 +20,79 @@ import type {
 /** Canonical prefix for server-owned pinned recovery references. */
 export const RECOVERY_REF_PREFIX = 'refs/git-mcp-server/recovery/';
 
-/** ASCII Record Separator (0x1E) terminating `for-each-ref`, `stash`, and `reflog` records. */
-const RECORD_SEP = String.fromCharCode(0x1e);
+/**
+ * Builds a format string that ends every field with NUL (`%00` in
+ * `for-each-ref`, `%x00` in `log`-family formats). Records are read back by
+ * field count rather than by a separator byte, so a commit subject, tag body,
+ * or reflog message, which can hold any byte but NUL, can never split one.
+ */
+function nulFieldFormat(atoms: readonly string[], nul: '%00' | '%x00'): string {
+  return atoms.map((atom) => `${atom}${nul}`).join('');
+}
 
 /**
- * `for-each-ref` format string for branches.
- * Fields separated by `%00`, records terminated by `%1e` (ASCII RS, safe even
- * when adjacent optional fields are empty).
+ * Splits output of a `nulFieldFormat` format into records of `fieldCount`
+ * fields. git ends each record with a newline, which lands at the start of the
+ * next record's first field.
  */
-export const BRANCH_FOR_EACH_REF_FORMAT =
-  '%(refname)%00%(refname:short)%00%(HEAD)%00%(objectname)%00%(upstream:short)%00%(upstream:track)%00%(committerdate:iso-strict)%00%(contents:subject)%1e';
-
-/**
- * `for-each-ref` format string for tags.
- * Safe with multi-line tag annotation bodies and empty lightweight-tag fields
- * because `%1e` (ASCII RS) terminates each record.
- */
-export const TAG_FOR_EACH_REF_FORMAT =
-  '%(refname:short)%00%(objecttype)%00%(objectname)%00%(*objectname)%00%(*objecttype)%00%(taggername)%00%(creatordate:iso-strict)%00%(contents:subject)%00%(contents:body)%1e';
-
-/** `for-each-ref` format string for recovery references. */
-export const RECOVERY_FOR_EACH_REF_FORMAT = '%(refname)%00%(objectname)%00%(contents:subject)%1e';
-
-/** `git stash list` NUL-delimited format string terminated by ASCII RS (`%x1e`). */
-export const STASH_LIST_FORMAT = '%gd%x00%H%x00%gs%x00%aI%x1e';
-
-/** `git reflog` NUL-delimited format string terminated by ASCII RS (`%x1e`). */
-export const REFLOG_FORMAT = '%gd%x00%H%x00%h%x00%gs%x00%gD%x00%cI%x1e';
-
-/** Splits ASCII-RS-terminated (`%1e` / `%x1e`) output into per-record NUL-split field arrays. */
-function splitRecordSepRecords(stdout: string): string[][] {
-  if (stdout.length === 0) return [];
-  const rawRecords = stdout.split(RECORD_SEP);
+function splitNulRecords(stdout: string, fieldCount: number): string[][] {
+  const tokens = stdout.split('\0');
   const records: string[][] = [];
-
-  for (const raw of rawRecords) {
-    // `for-each-ref` / `git log` appends `\n` after each formatted record.
-    const trimmed = raw.startsWith('\n')
-      ? raw.slice(1)
-      : raw.startsWith('\r\n')
-        ? raw.slice(2)
-        : raw;
-    if (trimmed.length === 0) continue;
-    records.push(trimmed.split('\0'));
+  for (let i = 0; i + fieldCount <= tokens.length; i += fieldCount) {
+    const [first = '', ...rest] = tokens.slice(i, i + fieldCount);
+    records.push([first.replace(/^\n/, ''), ...rest]);
   }
-
   return records;
 }
+
+const BRANCH_FIELDS = [
+  '%(refname)',
+  '%(refname:short)',
+  '%(HEAD)',
+  '%(objectname)',
+  '%(upstream:short)',
+  '%(upstream:track)',
+  '%(committerdate:iso-strict)',
+  '%(contents:subject)',
+];
+
+/** `for-each-ref` format string for branches, parsed by `parseBranchesForEachRef`. */
+export const BRANCH_FOR_EACH_REF_FORMAT = nulFieldFormat(BRANCH_FIELDS, '%00');
+
+const TAG_FIELDS = [
+  '%(refname:short)',
+  '%(objecttype)',
+  '%(objectname)',
+  '%(*objectname)',
+  '%(*objecttype)',
+  '%(taggername)',
+  '%(creatordate:iso-strict)',
+  '%(contents:subject)',
+  '%(contents:body)',
+];
+
+/** `for-each-ref` format string for tags, parsed by `parseTagsForEachRef`. */
+export const TAG_FOR_EACH_REF_FORMAT = nulFieldFormat(TAG_FIELDS, '%00');
+
+const RECOVERY_FIELDS = ['%(refname)', '%(objectname)', '%(contents:subject)'];
+
+/** `for-each-ref` format string for recovery references, parsed by `parseRecoveryRefs`. */
+export const RECOVERY_FOR_EACH_REF_FORMAT = nulFieldFormat(RECOVERY_FIELDS, '%00');
+
+const STASH_FIELDS = ['%gd', '%H', '%gs', '%aI'];
+
+/** `git stash list` format string, parsed by `parseStashList`. */
+export const STASH_LIST_FORMAT = nulFieldFormat(STASH_FIELDS, '%x00');
+
+/**
+ * Under `--date=iso-strict`, `%gd` renders as `<ref>@{<entry time>}`: when the
+ * ref moved. git has no other placeholder for that time; `%cI` is the date of
+ * the commit the ref moved to.
+ */
+const REFLOG_FIELDS = ['%gd', '%H', '%h', '%gs'];
+
+/** `git reflog` format string, parsed by `parseReflogOutput`; run it with `--date=iso-strict`. */
+export const REFLOG_FORMAT = nulFieldFormat(REFLOG_FIELDS, '%x00');
 
 /** Parses `%(upstream:track)` such as `[ahead 2, behind 1]` or `[gone]`. */
 function parseUpstreamTrack(track: string): {
@@ -96,15 +122,17 @@ function parseUpstreamTrack(track: string): {
 export function parseBranchesForEachRef(stdout: string): BranchRef[] {
   const branches: BranchRef[] = [];
 
-  for (const fields of splitRecordSepRecords(stdout)) {
-    const fullRef = fields[0] ?? '';
-    const shortName = fields[1] ?? '';
-    const headMarker = (fields[2] ?? '').trim();
-    const head = fields[3] ?? '';
-    const upstreamRaw = (fields[4] ?? '').trim();
-    const trackRaw = fields[5] ?? '';
-    const date = (fields[6] ?? '').trim();
-    const subject = fields[7] ?? '';
+  for (const fields of splitNulRecords(stdout, BRANCH_FIELDS.length)) {
+    const [
+      fullRef = '',
+      shortName = '',
+      headMarker = '',
+      head = '',
+      upstreamRaw = '',
+      trackRaw = '',
+      date = '',
+      subject = '',
+    ] = fields;
 
     if (shortName.length === 0 || head.length === 0) continue;
     // Skip symbolic remote HEAD pointers like `refs/remotes/origin/HEAD`.
@@ -142,22 +170,26 @@ export function parseBranchesForEachRef(stdout: string): BranchRef[] {
 export function parseTagsForEachRef(stdout: string): TagRef[] {
   const tags: TagRef[] = [];
 
-  for (const fields of splitRecordSepRecords(stdout)) {
-    const name = fields[0] ?? '';
-    const objectType = (fields[1] ?? '').trim();
-    const objectName = (fields[2] ?? '').trim();
-    const peeledName = (fields[3] ?? '').trim();
-    const peeledType = (fields[4] ?? '').trim();
-    const tagger = (fields[5] ?? '').trim();
-    const date = (fields[6] ?? '').trim();
-    const subject = (fields[7] ?? '').trim();
-    const body = (fields[8] ?? '').trim();
+  for (const fields of splitNulRecords(stdout, TAG_FIELDS.length)) {
+    const [
+      name = '',
+      objectType = '',
+      objectName = '',
+      peeledName = '',
+      peeledType = '',
+      tagger = '',
+      date = '',
+      rawSubject = '',
+      rawBody = '',
+    ] = fields;
+    const subject = rawSubject.trim();
+    const body = rawBody.trim();
 
     if (name.length === 0 || objectName.length === 0) continue;
 
     const annotated = objectType === 'tag';
     const target = annotated && peeledName.length > 0 ? peeledName : objectName;
-    const targetType = annotated && peeledType.length > 0 ? peeledType : objectType || 'commit';
+    const targetType = annotated && peeledType.length > 0 ? peeledType : objectType;
 
     tags.push({
       name,
@@ -228,11 +260,8 @@ export function parseRemotesConfigZ(
 export function parseStashList(stdout: string): StashRef[] {
   const stashes: StashRef[] = [];
 
-  for (const fields of splitRecordSepRecords(stdout)) {
-    const selector = (fields[0] ?? '').trim();
-    const hash = (fields[1] ?? '').trim();
-    const rawSubject = fields[2] ?? '';
-    const date = (fields[3] ?? '').trim();
+  for (const fields of splitNulRecords(stdout, STASH_FIELDS.length)) {
+    const [selector = '', hash = '', rawSubject = '', date = ''] = fields;
 
     if (selector.length === 0 || hash.length === 0) continue;
 
@@ -256,18 +285,22 @@ export function parseStashList(stdout: string): StashRef[] {
   return stashes;
 }
 
-/** Parses `git reflog` output formatted with `REFLOG_FORMAT`. */
-export function parseReflogOutput(stdout: string): ReflogEntry[] {
+/**
+ * Parses `git reflog --date=iso-strict` output formatted with `REFLOG_FORMAT`.
+ * Each entry's date comes from its date-form selector, and its `<ref>@{n}`
+ * selector is numbered from `firstIndex`, the `--skip` count of the page.
+ */
+export function parseReflogOutput(stdout: string, firstIndex: number): ReflogEntry[] {
   const entries: ReflogEntry[] = [];
 
-  for (const fields of splitRecordSepRecords(stdout)) {
-    const selector = (fields[0] ?? '').trim();
-    const hash = (fields[1] ?? '').trim();
-    const shortHash = (fields[2] ?? '').trim() || hash.slice(0, 7);
-    const rawSubject = fields[3] ?? '';
-    const date = (fields[5] ?? '').trim();
+  for (const [i, fields] of splitNulRecords(stdout, REFLOG_FIELDS.length).entries()) {
+    const [datedSelector = '', hash = '', shortHash = '', rawSubject = ''] = fields;
+    // A ref name cannot contain `@{`, so the last one opens the date.
+    const at = datedSelector.lastIndexOf('@{');
 
-    if (selector.length === 0 || hash.length === 0) continue;
+    if (at === -1 || hash.length === 0) continue;
+    const selector = `${datedSelector.slice(0, at)}@{${firstIndex + i}}`;
+    const date = datedSelector.slice(at + 2, -1);
 
     const colonIdx = rawSubject.indexOf(':');
     const action = colonIdx === -1 ? rawSubject.trim() : rawSubject.slice(0, colonIdx).trim();
@@ -379,61 +412,34 @@ export function parseWorktreeListPorcelain(
 const RECOVERY_REF_NAME_RE =
   /^refs\/git-mcp-server\/recovery\/(\d+)-([a-z0-9_]+)-(files|tip|stash|tag)-([0-9a-f]+)$/;
 
-/** Parsed metadata encoded in a recovery ref name. */
-export interface ParsedRecoveryRefName {
-  epochMs: number;
-  kind: RecoveryKind;
-  shortHash: string;
-  tool: string;
-}
-
-/**
- * Parses `refs/git-mcp-server/recovery/<epoch-ms>-<tool>-<kind>-<shortHash>`
- * into its structured fields, or `null` if the ref name does not match.
- */
-export function parseRecoveryRefName(refName: string): ParsedRecoveryRefName | null {
-  const match = RECOVERY_REF_NAME_RE.exec(refName);
-  if (!match?.[1] || !match[2] || !match[3] || !match[4]) {
-    return null;
-  }
-
-  const epochMs = Number.parseInt(match[1], 10);
-  if (!Number.isFinite(epochMs)) return null;
-
-  return {
-    epochMs,
-    tool: match[2],
-    kind: match[3] as RecoveryKind,
-    shortHash: match[4],
-  };
-}
-
 /**
  * Parses `for-each-ref` output formatted with `RECOVERY_FOR_EACH_REF_FORMAT`,
- * returning entries sorted newest first by embedded epoch timestamp.
+ * reading `<epoch-ms>-<tool>-<kind>-<shortHash>` from each ref name, and
+ * returns the entries newest first.
  */
 export function parseRecoveryRefs(stdout: string, filterTool?: string): RecoveryRef[] {
   const parsed: Array<{ epochMs: number; entry: RecoveryRef }> = [];
 
-  for (const fields of splitRecordSepRecords(stdout)) {
-    const ref = (fields[0] ?? '').trim();
-    const hash = (fields[1] ?? '').trim();
-    const subject = (fields[2] ?? '').trim();
+  for (const [ref = '', hash = '', subject = ''] of splitNulRecords(
+    stdout,
+    RECOVERY_FIELDS.length,
+  )) {
+    const match = RECOVERY_REF_NAME_RE.exec(ref);
+    if (match === null || hash.length === 0) continue;
+    const [, epoch = '', tool = '', kind = ''] = match;
+    if (filterTool !== undefined && tool !== filterTool) continue;
 
-    if (ref.length === 0 || hash.length === 0) continue;
-    const meta = parseRecoveryRefName(ref);
-    if (!meta) continue;
-    if (filterTool !== undefined && meta.tool !== filterTool) continue;
-
+    const epochMs = Number.parseInt(epoch, 10);
     parsed.push({
-      epochMs: meta.epochMs,
+      epochMs,
       entry: {
         ref,
         hash,
-        date: new Date(meta.epochMs).toISOString(),
-        tool: meta.tool,
-        kind: meta.kind,
-        subject,
+        date: new Date(epochMs).toISOString(),
+        tool,
+        // The ref-name pattern admits only the four recovery kinds.
+        kind: kind as RecoveryKind,
+        subject: subject.trim(),
       },
     });
   }

@@ -9,7 +9,6 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -20,16 +19,14 @@ import {
   matchesProtectedBranch,
   resetServerConfig,
 } from '@/config/server-config.js';
-import { safePathSchema } from '@/mcp-server/tools/schemas/common.js';
+import { safePathSchema } from '@/mcp-server/tools/schemas/input-schemas.js';
 import { initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
-import { cleanRepository } from '@/services/git/operations/local-write-ops.js';
-import {
-  fetchRemote,
-  manageWorktree,
-  pullRemote,
-  pushRemote,
-} from '@/services/git/operations/remote-ops.js';
-import { rebaseOperation } from '@/services/git/operations/sequencer-ops.js';
+import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
+import { fetchRemote } from '@/services/git/operations/remote/fetch-remote.js';
+import { manageWorktree } from '@/services/git/operations/remote/manage-worktree.js';
+import { pullRemote } from '@/services/git/operations/remote/pull-remote.js';
+import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
+import { rebaseOperation } from '@/services/git/operations/sequencer/rebase-operation.js';
 import type { ResolvedRepo } from '@/services/git/types.js';
 import {
   assertRepoFilePathsInsideBaseDir,
@@ -43,23 +40,13 @@ import {
   createTempGitRepo,
   runGitSync,
   type TempGitRepo,
+  toResolvedRepo,
 } from '../helpers/git-test-repo.js';
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
 
 describe('Security hardening regressions (Batch 1)', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetWorkingDirectory();
     resetGitRunner();

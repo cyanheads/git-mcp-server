@@ -1,7 +1,8 @@
 /**
  * @fileoverview Pure parsers for `git diff --numstat -z -M`,
- * `git diff --name-status -z -M`, generated lock-file exclusion, and
- * file-boundary-preserving unified patch budgeting.
+ * `git diff --name-status -z -M`, `git show --format=` separator stripping,
+ * generated lock-file exclusion, and file-boundary-preserving patch budgeting
+ * (unified and combined diffs).
  * @module services/git/parsers/diff
  */
 
@@ -10,7 +11,7 @@ import type { DiffFileStat, DiffTotals, FileChangeKind } from '../types.js';
 import { unescapeGitCQuotedPath } from './clean.js';
 
 /** Lock files excluded from unified patches by default (`excludeGenerated: true`). */
-export const GENERATED_LOCK_FILES: ReadonlySet<string> = new Set([
+const GENERATED_LOCK_FILES: ReadonlySet<string> = new Set([
   'package-lock.json',
   'yarn.lock',
   'pnpm-lock.yaml',
@@ -32,8 +33,16 @@ export const GENERATED_LOCK_FILES: ReadonlySet<string> = new Set([
 
 /** Returns true when the file's basename is in the generated lock-file set. */
 export function isGeneratedLockFile(filePath: string): boolean {
-  const normalized = filePath.replaceAll('\\', '/');
-  return GENERATED_LOCK_FILES.has(path.posix.basename(normalized));
+  return GENERATED_LOCK_FILES.has(path.posix.basename(filePath));
+}
+
+/**
+ * Strips the leading blank line(s) that `git show --format=` emits before its
+ * diff output (stat, name-status, or patch), so the diff parsers see the first
+ * record at offset 0.
+ */
+export function stripLeadingNewlines(text: string): string {
+  return text.replace(/^\r?\n+/, '');
 }
 
 /** Parsed entry from `git diff --numstat -z`. */
@@ -225,61 +234,71 @@ export function mergeDiffStats(
 }
 
 /**
+ * File-block header lines in a unified patch: `diff --git` for ordinary diffs,
+ * and `diff --cc` / `diff --combined` for an unmerged path in a conflicted
+ * working tree or a merge commit's combined diff.
+ */
+const DIFF_BLOCK_START_RE = /^diff --(?:git|cc|combined) /gm;
+const COMBINED_DIFF_HEADER_RE = /^diff --(?:cc|combined) (.+)$/;
+const RENAME_OR_COPY_TO_RE = /^(?:rename|copy) to (.+)$/;
+
+/** Unquotes a git-quoted patch path and drops its `a/` or `b/` side prefix. */
+function sidePath(quoted: string, prefix: 'a/' | 'b/'): string {
+  const unquoted = unescapeGitCQuotedPath(quoted);
+  return unquoted.startsWith(prefix) ? unquoted.slice(prefix.length) : unquoted;
+}
+
+/**
+ * Reads the path from a `--- a/P` or `+++ b/P` line, or `undefined` for
+ * `/dev/null`. git ends the line with a tab when P holds a space.
+ */
+function fileLinePath(line: string, prefix: 'a/' | 'b/'): string | undefined {
+  const raw = line.slice(4).replace(/\t$/, '');
+  return raw === '/dev/null' ? undefined : sidePath(raw, prefix);
+}
+
+/**
  * Extracts the canonical repository-relative file path from a single file's
- * unified diff block starting with `diff --git `.
+ * unified or combined diff block.
  */
 function extractPathFromDiffBlock(block: string): string | undefined {
   const lines = block.split('\n');
   let minusPath: string | undefined;
   let plusPath: string | undefined;
-  let renameTo: string | undefined;
+  let destination: string | undefined;
 
   for (const line of lines) {
-    if (line.startsWith('@@ ')) break;
-    if (line.startsWith('rename to ')) {
-      renameTo = unescapeGitCQuotedPath(line.slice('rename to '.length));
+    // `@@` for a unified hunk, `@@@` (one more per parent) for a combined one.
+    if (line.startsWith('@@')) break;
+    const renamed = RENAME_OR_COPY_TO_RE.exec(line)?.[1];
+    if (renamed !== undefined) {
+      destination = unescapeGitCQuotedPath(renamed);
     } else if (line.startsWith('+++ ')) {
-      const raw = line.slice(4);
-      if (raw !== '/dev/null') {
-        const unquoted = unescapeGitCQuotedPath(raw);
-        plusPath = unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted;
-      }
+      plusPath = fileLinePath(line, 'b/');
     } else if (line.startsWith('--- ')) {
-      const raw = line.slice(4);
-      if (raw !== '/dev/null') {
-        const unquoted = unescapeGitCQuotedPath(raw);
-        minusPath = unquoted.startsWith('a/') ? unquoted.slice(2) : unquoted;
-      }
+      minusPath = fileLinePath(line, 'a/');
     }
   }
 
-  if (renameTo) return renameTo;
+  if (destination) return destination;
   if (plusPath) return plusPath;
   if (minusPath) return minusPath;
 
-  // Fallback for binary or mode-only diffs without `---`/`+++` headers.
-  const firstLine = lines[0] ?? '';
-  if (!firstLine.startsWith('diff --git ')) return undefined;
-  const headerRest = firstLine.slice('diff --git '.length);
-
-  // Handle quoted `diff --git "a/..." "b/..."` headers.
-  const quotedMatch = /^"([^"]+)"\s+"([^"]+)"$/.exec(headerRest);
-  if (quotedMatch?.[2] !== undefined) {
-    const unquoted = unescapeGitCQuotedPath(`"${quotedMatch[2]}"`);
-    return unquoted.startsWith('b/') ? unquoted.slice(2) : unquoted;
-  }
-
-  const bMarker = headerRest.lastIndexOf(' b/');
-  if (bMarker !== -1) {
-    return headerRest.slice(bMarker + 3);
-  }
-  return undefined;
+  // Binary and mode-only blocks carry no `---`/`+++` lines; read the header.
+  const header = lines[0] ?? '';
+  const combinedPath = COMBINED_DIFF_HEADER_RE.exec(header)?.[1];
+  if (combinedPath !== undefined) return unescapeGitCQuotedPath(combinedPath);
+  if (!header.startsWith('diff --git ')) return undefined;
+  // With no rename or copy line both sides name one path, quoted alike:
+  // `a/P b/P`, so the new side is the second half (P may itself hold " b/").
+  const sides = header.slice('diff --git '.length);
+  return sidePath(sides.slice((sides.length + 1) / 2), 'b/');
 }
 
 /**
- * Splits a raw unified diff on `diff --git ` file boundaries without cutting
- * mid-hunk. Drops generated lock files when `excludeGenerated` is true, then
- * admits whole file blocks up to `maxBytes` (UTF-8 bytes).
+ * Splits a raw patch on its file-block headers without cutting mid-hunk. Drops
+ * generated lock files when `excludeGenerated` is true, then admits whole file
+ * blocks up to `maxBytes` (UTF-8 bytes).
  */
 export function splitAndBudgetPatch(
   rawPatch: string,
@@ -293,13 +312,7 @@ export function splitAndBudgetPatch(
     return { patch: '', excludedFiles: [], truncatedFiles: [] };
   }
 
-  const blocks: string[] = [];
-  const boundaryRe = /^diff --git /gm;
-  const starts: number[] = [];
-
-  for (let match = boundaryRe.exec(rawPatch); match !== null; match = boundaryRe.exec(rawPatch)) {
-    starts.push(match.index);
-  }
+  const starts = Array.from(rawPatch.matchAll(DIFF_BLOCK_START_RE), (match) => match.index);
 
   if (starts.length === 0) {
     const bytes = Buffer.byteLength(rawPatch, 'utf8');
@@ -309,12 +322,7 @@ export function splitAndBudgetPatch(
     return { patch: '', excludedFiles: [], truncatedFiles: ['<patch>'] };
   }
 
-  for (let i = 0; i < starts.length; i += 1) {
-    const start = starts[i] ?? 0;
-    const end = starts[i + 1] ?? rawPatch.length;
-    blocks.push(rawPatch.slice(start, end));
-  }
-
+  const blocks = starts.map((start, i) => rawPatch.slice(start, starts[i + 1]));
   const keptBlocks: string[] = [];
   const excludedFiles: string[] = [];
   const truncatedFiles: string[] = [];

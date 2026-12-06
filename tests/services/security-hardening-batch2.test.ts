@@ -14,7 +14,6 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -30,40 +29,34 @@ import { gitLogTool } from '@/mcp-server/tools/definitions/git-log.tool.js';
 import { gitReflogTool } from '@/mcp-server/tools/definitions/git-reflog.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
 import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
-import {
-  isValidGitUrl,
-  resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
-} from '@/mcp-server/tools/schemas/common.js';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { resolvedRepoEnrichmentTrailer } from '@/mcp-server/tools/schemas/enrichment.js';
+import { isValidGitUrl } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
   getGitRunner,
   initGitRunner,
   resetGitRunner,
   validateGitArgs,
 } from '@/services/git/git-runner.js';
-import { cleanRepository } from '@/services/git/operations/local-write-ops.js';
-import { blameFile, diffRepository } from '@/services/git/operations/read-ops.js';
-import { pushRemote } from '@/services/git/operations/remote-ops.js';
-import { rebaseOperation } from '@/services/git/operations/sequencer-ops.js';
-import { gatherRepoSnapshot } from '@/services/git/operations/shared-ops.js';
+import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
+import { blameFile } from '@/services/git/operations/read/blame-file.js';
+import { diffRepository } from '@/services/git/operations/read/diff-repository.js';
+import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
+import { gatherRepoSnapshot } from '@/services/git/operations/repo-snapshot.js';
+import { rebaseOperation } from '@/services/git/operations/sequencer/rebase-operation.js';
 import { captureWorkingTreeAndPaths } from '@/services/git/recovery.js';
-import type { ResolvedRepo } from '@/services/git/types.js';
 import {
   assertLocalUrlInsideBaseDir,
   initWorkingDirectory,
   resetWorkingDirectory,
   resolveRepository,
 } from '@/services/git/working-directory.js';
-import { createTempDir, createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
+import {
+  createTempDir,
+  createTempGitRepo,
+  type TempGitRepo,
+  toResolvedRepo,
+} from '../helpers/git-test-repo.js';
 
 function getFormatText(blocks: Array<{ text?: string; type: string }>): string {
   return blocks
@@ -78,8 +71,6 @@ describe('Security hardening regressions (Batch 2)', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetWorkingDirectory();
     resetGitRunner();
@@ -123,7 +114,7 @@ describe('Security hardening regressions (Batch 2)', () => {
       expect(safeCodeSpan('a``b')).toBe('```a``b```');
       expect(safeCodeSpan(' padded ')).toBe('`  padded  `');
       expect(safeCodeSpan('   ')).toBe('`   `');
-      expect(safeCodeSpan('line1\nline2\r\nline3')).toBe('`line1 line2 line3`');
+      expect(safeCodeSpan('line1\nline2\r\nline3')).toBe('`"line1\\nline2\\r\\nline3"`');
       expect(safeCodeSpan('')).toBe('');
     });
 
@@ -201,7 +192,10 @@ describe('Security hardening regressions (Batch 2)', () => {
         source: 'argument',
       });
       expect(rendered).not.toContain('\n');
-      expect(rendered).not.toContain('[link](https://evil.example)');
+      // Inside a code span, Markdown such as the link is inert text.
+      expect(rendered).toBe(
+        '**Repository:** `"/tmp/repo\\n# Injected [link](https://evil.example)"` (argument)',
+      );
     });
 
     it('wraps changelogPath with safeCodeSpan in git_wrapup prompt', async () => {

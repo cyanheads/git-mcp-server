@@ -1,25 +1,34 @@
 /**
  * @fileoverview Pure parser for NUL-delimited `git log` / `git show` commit
  * metadata, signature verification codes, optional per-commit numstat/patch
- * attachments, and opaque base64url pagination cursors.
+ * attachments, per-commit change kinds and SSH signature headers read by
+ * `git show`, and opaque base64url pagination cursors.
  * @module services/git/parsers/log
  */
 
+import { randomBytes } from 'node:crypto';
+import { z } from '@cyanheads/mcp-ts-core';
 import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import type { DiffFileStat, LogCommit, SignatureInfo, SignatureStatus } from '../types.js';
-import { parseNumstatZ } from './diff.js';
+import {
+  mergeDiffStats,
+  type NameStatusEntry,
+  parseNameStatusZ,
+  parseNumstatZ,
+  stripLeadingNewlines,
+} from './diff.js';
 
-/** Default record delimiter prefix for structured `git log` output. */
-export const LOG_RECORD_MARKER = '---GIT-MCP-COMMIT-RECORD---';
-/** Default header-end delimiter separating commit fields from optional stat/patch. */
-export const LOG_HEADER_END_MARKER = '---GIT-MCP-COMMIT-END---';
+/**
+ * Record delimiters for structured `git log` output. Commit text and file paths
+ * are repository content that can hold any byte but NUL, so a fixed marker
+ * could appear inside a record; a per-process random nonce cannot be guessed.
+ */
+const LOG_MARKER_NONCE = randomBytes(8).toString('hex');
+const LOG_RECORD_MARKER = `---GIT-MCP-COMMIT-${LOG_MARKER_NONCE}---`;
+const LOG_HEADER_END_MARKER = `---GIT-MCP-END-${LOG_MARKER_NONCE}---`;
 
 /** Builds a NUL-separated `--format` string for `git log` / `git show`. */
-export function buildLogFormat(
-  options: { includeSignature?: boolean; recordMarker?: string; headerEndMarker?: string } = {},
-): string {
-  const start = options.recordMarker ?? LOG_RECORD_MARKER;
-  const end = options.headerEndMarker ?? LOG_HEADER_END_MARKER;
+export function buildLogFormat(options: { includeSignature?: boolean } = {}): string {
   const baseFields = [
     '%H', // 0: full hash
     '%h', // 1: short hash
@@ -44,14 +53,54 @@ export function buildLogFormat(
     );
   }
 
-  return `${start}%x00${baseFields.join('%x00')}%x00${end}`;
+  return `${LOG_RECORD_MARKER}%x00${baseFields.join('%x00')}%x00${LOG_HEADER_END_MARKER}`;
+}
+
+/** Builds a `--format` string for a `git show` read that needs only each commit's hash ahead of its diff. */
+export function buildCommitHashFormat(): string {
+  return `${LOG_RECORD_MARKER}%x00%H%x00${LOG_HEADER_END_MARKER}`;
+}
+
+/**
+ * Splits output written with `buildLogFormat()` or `buildCommitHashFormat()`
+ * into each commit's header fields and the diff text git printed after them.
+ */
+function splitCommitRecords(stdout: string): Array<{ fields: string[]; tail: string }> {
+  const endToken = `\0${LOG_HEADER_END_MARKER}`;
+  const records: Array<{ fields: string[]; tail: string }> = [];
+  for (const chunk of stdout.split(`${LOG_RECORD_MARKER}\0`).slice(1)) {
+    const endIdx = chunk.indexOf(endToken);
+    if (endIdx === -1) continue;
+    records.push({
+      fields: chunk.slice(0, endIdx).split('\0'),
+      tail: chunk.slice(endIdx + endToken.length),
+    });
+  }
+  return records;
+}
+
+/** Drops the NUL and newline git prints between a record's header and its `-z` diff output. */
+function stripZTailFraming(tail: string): string {
+  return tail.replace(/^[\0\n]+/, '');
+}
+
+/**
+ * Names the signature format from the verifier's output: gpgsm and gpg prefix
+ * their messages with `gpgsm:` / `gpg:`, while ssh-keygen's message names only
+ * the key type, so an SSH signature is known by its `SHA256:` key fingerprint.
+ */
+function signatureFormat(key: string | undefined, detail: string): string | undefined {
+  if (detail.startsWith('gpgsm:')) return 'x509';
+  if (detail.startsWith('gpg:')) return 'openpgp';
+  if (key?.startsWith('SHA256:')) return 'ssh';
+  return undefined;
 }
 
 /**
  * Maps git `%G?` signature code plus optional raw verification detail into a
  * normalized `SignatureInfo` object.
  */
-export function parseGitSignatureInfo(
+function parseGitSignatureInfo(
   code: string,
   signer?: string,
   key?: string,
@@ -91,102 +140,79 @@ export function parseGitSignatureInfo(
   }
 
   // Detect SSH signature verification with missing `gpg.ssh.allowedSignersFile`.
-  const lowerDetail = detail?.toLowerCase() ?? '';
-  if (
-    lowerDetail.includes('allowedsignersfile') ||
-    lowerDetail.includes('gpg.ssh.allowedsignersfile')
-  ) {
+  if (detail?.toLowerCase().includes('allowedsignersfile')) {
     status = 'no-trust-config';
   }
 
-  let format: string | undefined;
-  if (lowerDetail.includes('ssh') || lowerDetail.includes('openssh')) {
-    format = 'ssh';
-  } else if (lowerDetail.includes('gpg') || lowerDetail.includes('pgp')) {
-    format = 'openpgp';
-  } else if (lowerDetail.includes('x509') || lowerDetail.includes('smime')) {
-    format = 'x509';
-  }
+  const format = signatureFormat(cleanKey, detail ?? '');
 
   return {
     status,
     ...(format !== undefined ? { format } : {}),
     ...(cleanSigner ? { signer: cleanSigner } : {}),
     ...(cleanKey ? { key: cleanKey } : {}),
-    ...(detail
-      ? { detail }
-      : status === 'no-trust-config'
-        ? {
-            detail:
-              'SSH signature could not be verified because gpg.ssh.allowedSignersFile is not configured.',
-          }
-        : {}),
+    ...(detail ? { detail } : {}),
   };
 }
 
-/** Parses standard (non-`-z`) `--numstat` lines attached to a commit record. */
-function parsePlainNumstatLines(tail: string): DiffFileStat[] {
-  const stats: DiffFileStat[] = [];
-  for (const line of tail.split(/\r?\n/)) {
-    if (line.length === 0) continue;
-    const firstTab = line.indexOf('\t');
-    if (firstTab === -1) continue;
-    const secondTab = line.indexOf('\t', firstTab + 1);
-    if (secondTab === -1) continue;
+/**
+ * Returns `no-trust-config` for a signature that reads `unsigned` when `stderr`
+ * carries git's missing-`gpg.ssh.allowedSignersFile` error. git checks an SSH
+ * signature only when that file is set; without it `%G?` reads `N`, as for an
+ * unsigned commit, and the cause appears only on stderr.
+ */
+export function applySshTrustConfigError(signature: SignatureInfo, stderr: string): SignatureInfo {
+  if (signature.status !== 'unsigned') return signature;
+  const error = stderr
+    .split('\n')
+    .find((line) => line.toLowerCase().includes('allowedsignersfile'));
+  return error === undefined
+    ? signature
+    : { status: 'no-trust-config', format: 'ssh', detail: error.trim() };
+}
 
-    const insRaw = line.slice(0, firstTab).trim();
-    const delRaw = line.slice(firstTab + 1, secondTab).trim();
-    const filePath = line.slice(secondTab + 1).trim();
-    if (filePath.length === 0) continue;
+const SSH_SIGNATURE_HEADER_RE = /^gpgsig(?:-sha256)? -----BEGIN SSH SIGNATURE-----$/m;
 
-    const binary = insRaw === '-' || delRaw === '-';
-    stats.push({
-      path: filePath,
-      change: 'modified',
-      insertions: binary ? 0 : Number.parseInt(insRaw, 10) || 0,
-      deletions: binary ? 0 : Number.parseInt(delRaw, 10) || 0,
-      binary,
-    });
+/** Reads the hashes of commits carrying an SSH signature header from `git show -s --format=raw` output. */
+export function parseSshSignedCommits(stdout: string): Set<string> {
+  const signed = new Set<string>();
+  // Message lines are indented, so `commit <sha>` at a line start opens each record.
+  for (const record of stdout.split(/^commit (?=[0-9a-f]{40})/m)) {
+    const headerEnd = record.indexOf('\n\n');
+    if (SSH_SIGNATURE_HEADER_RE.test(headerEnd === -1 ? record : record.slice(0, headerEnd))) {
+      signed.add(record.slice(0, record.indexOf('\n')));
+    }
   }
-  return stats;
+  return signed;
+}
+
+/** Parses `git show --name-status -z --format=<buildCommitHashFormat()>` output into each commit's change kinds by hash. */
+export function parseNameStatusByCommit(stdout: string): Map<string, NameStatusEntry[]> {
+  return new Map(
+    splitCommitRecords(stdout).map(({ fields, tail }) => [
+      fields[0] ?? '',
+      parseNameStatusZ(stripZTailFraming(tail)),
+    ]),
+  );
 }
 
 /**
  * Parses `git log` output generated with `buildLogFormat()`. Supports
- * `summary`, `stat` (`--numstat` or `--numstat -z`), and `patch` (`-p`) modes.
+ * `summary`, `stat` (`--numstat -z`), and `patch` (`-p`) modes. Numstat names
+ * no change kind, so stat entries read `modified` unless renamed;
+ * `parseNameStatusByCommit` supplies the kinds.
  */
 export function parseLogOutput(
   stdout: string,
   options: {
     detail?: 'summary' | 'stat' | 'patch';
     includeSignature?: boolean;
-    nullTerminatedNumstat?: boolean;
-    recordMarker?: string;
-    headerEndMarker?: string;
   } = {},
 ): LogCommit[] {
-  const startMarker = options.recordMarker ?? LOG_RECORD_MARKER;
-  const endMarker = options.headerEndMarker ?? LOG_HEADER_END_MARKER;
   const detail = options.detail ?? 'summary';
-
-  if (stdout.length === 0) return [];
-
-  const prefix = `${startMarker}\0`;
-  const parts = stdout.split(prefix);
   const commits: LogCommit[] = [];
 
-  for (let i = 1; i < parts.length; i += 1) {
-    const chunk = parts[i];
-    if (chunk === undefined || chunk.length === 0) continue;
-
-    const endToken = `\0${endMarker}`;
-    const endIdx = chunk.indexOf(endToken);
-    if (endIdx === -1) continue;
-
-    const headerPart = chunk.slice(0, endIdx);
-    const tailPart = chunk.slice(endIdx + endToken.length);
-    const fields = headerPart.split('\0');
-
+  for (const { fields, tail: tailPart } of splitCommitRecords(stdout)) {
     const hash = fields[0] ?? '';
     if (hash.length === 0) continue;
 
@@ -224,28 +250,11 @@ export function parseLogOutput(
     let patch: string | undefined;
 
     if (detail === 'stat') {
-      const cleanedTail = tailPart.replace(/^\r?\n+/, '').replace(/\0+$/, '');
-      if (cleanedTail.length > 0) {
-        if (options.nullTerminatedNumstat) {
-          stat = parseNumstatZ(cleanedTail).map((s) => ({
-            path: s.path,
-            ...(s.from !== undefined ? { from: s.from } : {}),
-            change: s.from !== undefined ? 'renamed' : 'modified',
-            insertions: s.insertions,
-            deletions: s.deletions,
-            binary: s.binary,
-          }));
-        } else {
-          stat = parsePlainNumstatLines(cleanedTail);
-        }
-      } else {
-        stat = [];
-      }
+      stat = mergeDiffStats(parseNumstatZ(stripZTailFraming(tailPart)), []).files;
     } else if (detail === 'patch') {
-      const cleanedTail = tailPart.replace(/^\r?\n+/, '').trimEnd();
-      if (cleanedTail.length > 0) {
-        patch = cleanedTail;
-      }
+      // git frames a patch with leading newlines only; its trailing bytes are patch content.
+      const cleanedTail = stripLeadingNewlines(tailPart);
+      if (cleanedTail.length > 0) patch = cleanedTail;
     }
 
     commits.push({
@@ -268,44 +277,25 @@ export function parseLogOutput(
   return commits;
 }
 
-const HEX_SHA_RE = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const OffsetCursorSchema = z.object({ offset: z.number().int().min(0) });
+const ShaSchema = z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/);
+const LogCursorSchema = OffsetCursorSchema.extend({
+  tip: ShaSchema,
+  /** A range's resolved left side and operator, so later pages hold both ends still. */
+  base: z.object({ sha: ShaSchema, op: z.enum(['..', '...']) }).optional(),
+});
 
 /** Decoded `git_log` pagination cursor payload. */
-export interface LogCursor {
-  offset: number;
-  tip: string;
-}
-
-/** Encodes a `{ tip, offset }` log cursor as opaque base64url JSON. */
-export function encodeLogCursor(tip: string, offset: number): string {
-  return Buffer.from(JSON.stringify({ tip, offset }), 'utf8').toString('base64url');
-}
+export type LogCursor = z.infer<typeof LogCursorSchema>;
 
 /**
- * Strictly decodes and validates a `git_log` base64url cursor.
+ * Decodes an opaque base64url JSON cursor against `schema`.
  *
- * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on malformed payload.
+ * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on a malformed payload.
  */
-export function decodeLogCursor(cursor: string): LogCursor {
+function decodeCursor<T>(cursor: string, schema: z.ZodType<T>): T {
   try {
-    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
-    const parsed: unknown = JSON.parse(decoded);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new Error('Cursor payload is not an object');
-    }
-    const record = parsed as Record<string, unknown>;
-    const tip = record.tip;
-    const offset = record.offset;
-    if (
-      typeof tip !== 'string' ||
-      !HEX_SHA_RE.test(tip) ||
-      typeof offset !== 'number' ||
-      !Number.isInteger(offset) ||
-      offset < 0
-    ) {
-      throw new Error('Cursor fields failed validation');
-    }
-    return { tip, offset };
+    return schema.parse(JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')));
   } catch (error) {
     throw validationError(
       'Invalid pagination cursor.',
@@ -313,6 +303,20 @@ export function decodeLogCursor(cursor: string): LogCursor {
       { cause: error },
     );
   }
+}
+
+/** Encodes a log cursor as opaque base64url JSON. */
+export function encodeLogCursor(cursor: LogCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+/**
+ * Strictly decodes and validates a `git_log` base64url cursor.
+ *
+ * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on a malformed payload.
+ */
+export function decodeLogCursor(cursor: string): LogCursor {
+  return decodeCursor(cursor, LogCursorSchema);
 }
 
 /** Encodes a simple numeric pagination offset as an opaque base64url cursor. */
@@ -323,25 +327,8 @@ export function encodeOffsetCursor(offset: number): string {
 /**
  * Strictly decodes an opaque base64url offset cursor.
  *
- * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on malformed payload.
+ * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on a malformed payload.
  */
 export function decodeOffsetCursor(cursor: string): number {
-  try {
-    const decoded = Buffer.from(cursor, 'base64url').toString('utf8');
-    const parsed: unknown = JSON.parse(decoded);
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-      throw new Error('Cursor payload is not an object');
-    }
-    const offset = (parsed as Record<string, unknown>).offset;
-    if (typeof offset !== 'number' || !Number.isInteger(offset) || offset < 0) {
-      throw new Error('Cursor offset must be a non-negative integer');
-    }
-    return offset;
-  } catch (error) {
-    throw validationError(
-      'Invalid pagination cursor.',
-      { reason: 'invalid_cursor' },
-      { cause: error },
-    );
-  }
+  return decodeCursor(cursor, OffsetCursorSchema).offset;
 }

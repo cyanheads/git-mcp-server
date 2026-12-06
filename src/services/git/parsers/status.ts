@@ -1,12 +1,14 @@
 /**
- * @fileoverview Parser for `git status --porcelain=v2 --branch -z` and
- * in-progress sequencer marker detection (`MERGE_HEAD`, `rebase-merge/`,
- * `rebase-apply/`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`).
+ * @fileoverview Parser for `git status --porcelain=v2 --branch -z`, the
+ * git-dir marker file reader, and in-progress sequencer marker detection
+ * (`MERGE_HEAD`, `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD`,
+ * `REVERT_HEAD`, `sequencer/todo`).
  * @module services/git/parsers/status
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { pathExists } from '../path-exists.js';
 import type {
   ConflictEntry,
   ConflictKind,
@@ -106,33 +108,18 @@ export function parseStatusPorcelainV2(
       continue;
     }
 
-    if (token.startsWith('1 ')) {
+    const ordinary = token.startsWith('1 ');
+    if (ordinary || token.startsWith('2 ')) {
       // 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
-      const { fields, rest: filePath } = sliceAfterFields(token, 8);
-      const xy = fields[1];
-      if (!xy || xy.length < 2 || filePath.length === 0) continue;
-      const x = xy[0] ?? '.';
-      const y = xy[1] ?? '.';
-      const stagedChange = CHANGE_CHAR_MAP.get(x);
-      if (stagedChange) {
-        staged.push({ path: filePath, change: stagedChange });
-      }
-      const unstagedChange = CHANGE_CHAR_MAP.get(y);
-      if (unstagedChange) {
-        unstaged.push({ path: filePath, change: unstagedChange });
-      }
-      continue;
-    }
-
-    if (token.startsWith('2 ')) {
       // 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>\0
-      const { fields, rest: filePath } = sliceAfterFields(token, 9);
-      const origPath = tokens[i + 1];
-      i += 1;
-      const xy = fields[1];
-      if (!xy || xy.length < 2 || filePath.length === 0) continue;
-      const x = xy[0] ?? '.';
-      const y = xy[1] ?? '.';
+      const { fields, rest: filePath } = sliceAfterFields(token, ordinary ? 8 : 9);
+      let origPath: string | undefined;
+      if (!ordinary) {
+        i += 1;
+        origPath = tokens[i];
+      }
+      if (filePath.length === 0) continue;
+      const [x = '', y = ''] = fields[1] ?? '';
       const stagedChange = CHANGE_CHAR_MAP.get(x);
       if (stagedChange) {
         staged.push({
@@ -192,87 +179,73 @@ export function parseStatusPorcelainV2(
   };
 }
 
-/** Reads a small marker file trimmed, returning `undefined` when absent. */
-async function readTrimmedFile(filePath: string): Promise<string | undefined> {
+/**
+ * Reads a marker file inside `gitDir` (`sequencer/todo`, `rebase-merge/onto`,
+ * …) trimmed, returning `null` when it is absent or empty.
+ */
+export async function readGitDirMarker(
+  gitDir: string,
+  relativePath: string,
+): Promise<string | null> {
   try {
-    const content = await fs.readFile(filePath, 'utf8');
-    const trimmed = content.trim();
-    return trimmed.length > 0 ? trimmed : undefined;
+    const trimmed = (await fs.readFile(path.join(gitDir, relativePath), 'utf8')).trim();
+    return trimmed.length > 0 ? trimmed : null;
   } catch {
-    return undefined;
-  }
-}
-
-/** Checks whether a filesystem path exists. */
-async function pathExists(filePath: string): Promise<boolean> {
-  try {
-    await fs.access(filePath);
-    return true;
-  } catch {
-    return false;
+    return null;
   }
 }
 
 /** Parses a positive integer from a git sequencer step file. */
-function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
-  if (raw === undefined) return undefined;
+function parseOptionalPositiveInt(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
 }
 
 /**
  * Inspects git-dir marker files (`rebase-merge/`, `rebase-apply/`,
- * `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`) to detect an active
- * multi-step sequencer operation.
+ * `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, `sequencer/todo`) to detect
+ * an active multi-step sequencer operation.
  */
 export async function detectInProgressOperation(
   gitDir: string,
 ): Promise<InProgressOperation | undefined> {
-  const rebaseMergeDir = path.join(gitDir, 'rebase-merge');
-  if (await pathExists(rebaseMergeDir)) {
-    const [msgnum, end, onto] = await Promise.all([
-      readTrimmedFile(path.join(rebaseMergeDir, 'msgnum')),
-      readTrimmedFile(path.join(rebaseMergeDir, 'end')),
-      readTrimmedFile(path.join(rebaseMergeDir, 'onto')),
+  // `rebase-merge/` numbers its steps in `msgnum`/`end`; the apply backend's `rebase-apply/` in `next`/`last`.
+  for (const [dirName, stepFile, totalFile] of [
+    ['rebase-merge', 'msgnum', 'end'],
+    ['rebase-apply', 'next', 'last'],
+  ] as const) {
+    if (!(await pathExists(path.join(gitDir, dirName)))) continue;
+    const [rawStep, rawTotal, onto] = await Promise.all([
+      readGitDirMarker(gitDir, `${dirName}/${stepFile}`),
+      readGitDirMarker(gitDir, `${dirName}/${totalFile}`),
+      readGitDirMarker(gitDir, `${dirName}/onto`),
     ]);
-    const step = parseOptionalPositiveInt(msgnum);
-    const total = parseOptionalPositiveInt(end);
+    const step = parseOptionalPositiveInt(rawStep);
+    const total = parseOptionalPositiveInt(rawTotal);
     return {
       kind: 'rebase',
       ...(step !== undefined ? { step } : {}),
       ...(total !== undefined ? { total } : {}),
-      ...(onto !== undefined ? { onto } : {}),
+      ...(onto !== null ? { onto } : {}),
     };
   }
 
-  const rebaseApplyDir = path.join(gitDir, 'rebase-apply');
-  if (await pathExists(rebaseApplyDir)) {
-    const [next, last, onto] = await Promise.all([
-      readTrimmedFile(path.join(rebaseApplyDir, 'next')),
-      readTrimmedFile(path.join(rebaseApplyDir, 'last')),
-      readTrimmedFile(path.join(rebaseApplyDir, 'onto')),
-    ]);
-    const step = parseOptionalPositiveInt(next);
-    const total = parseOptionalPositiveInt(last);
-    return {
-      kind: 'rebase',
-      ...(step !== undefined ? { step } : {}),
-      ...(total !== undefined ? { total } : {}),
-      ...(onto !== undefined ? { onto } : {}),
-    };
+  for (const [marker, kind] of [
+    ['MERGE_HEAD', 'merge'],
+    ['CHERRY_PICK_HEAD', 'cherry-pick'],
+    ['REVERT_HEAD', 'revert'],
+  ] as const) {
+    if (await pathExists(path.join(gitDir, marker))) return { kind };
   }
 
-  if (await pathExists(path.join(gitDir, 'MERGE_HEAD'))) {
-    return { kind: 'merge' };
-  }
-
-  if (await pathExists(path.join(gitDir, 'CHERRY_PICK_HEAD'))) {
-    return { kind: 'cherry-pick' };
-  }
-
-  if (await pathExists(path.join(gitDir, 'REVERT_HEAD'))) {
-    return { kind: 'revert' };
-  }
-
+  /**
+   * A multi-commit cherry-pick or revert can stop with only `sequencer/` left
+   * (a `noCommit` conflict, an empty commit, a merge without a mainline). git
+   * still counts it as in progress and names it by the first todo command.
+   */
+  const command = (await readGitDirMarker(gitDir, 'sequencer/todo'))?.split(/\s/, 1)[0];
+  if (command === 'pick') return { kind: 'cherry-pick' };
+  if (command === 'revert') return { kind: 'revert' };
   return undefined;
 }

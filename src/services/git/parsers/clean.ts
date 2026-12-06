@@ -6,83 +6,38 @@
 
 import type { CleanResult } from '../types.js';
 
+/** Byte values of git's named C escapes. */
+const C_ESCAPE_BYTES: ReadonlyMap<string, number> = new Map([
+  ['a', 0x07],
+  ['b', 0x08],
+  ['f', 0x0c],
+  ['n', 0x0a],
+  ['r', 0x0d],
+  ['t', 0x09],
+  ['v', 0x0b],
+  ['"', 0x22],
+  ['\\', 0x5c],
+]);
+
 /**
- * Unescapes a git C-quoted path (wrapped in double quotes when containing
- * non-ASCII bytes, tabs, quotes, or backslashes). Decodes octal `\NNN` byte
- * sequences as UTF-8. Unquoted inputs are returned unchanged.
+ * Unescapes a git C-quoted path (wrapped in double quotes when it holds control
+ * characters, quotes, backslashes, or, under `core.quotePath`, non-ASCII
+ * bytes). Octal `\NNN` escapes are bytes, decoded together as UTF-8 with the
+ * text around them. Unquoted inputs are returned unchanged.
  */
 export function unescapeGitCQuotedPath(raw: string): string {
   if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
     return raw;
   }
-
-  const inner = raw.slice(1, -1);
-  const bytes: number[] = [];
-  let i = 0;
-
-  while (i < inner.length) {
-    const ch = inner[i];
-    if (ch === '\\' && i + 1 < inner.length) {
-      const next = inner[i + 1];
-      if (next !== undefined && next >= '0' && next <= '7') {
-        const oct = inner.slice(i + 1, i + 4);
-        if (/^[0-7]{3}$/.test(oct)) {
-          bytes.push(Number.parseInt(oct, 8));
-          i += 4;
-          continue;
-        }
-      }
-
-      switch (next) {
-        case 'a':
-          bytes.push(0x07);
-          i += 2;
-          continue;
-        case 'b':
-          bytes.push(0x08);
-          i += 2;
-          continue;
-        case 'f':
-          bytes.push(0x0c);
-          i += 2;
-          continue;
-        case 'n':
-          bytes.push(0x0a);
-          i += 2;
-          continue;
-        case 'r':
-          bytes.push(0x0d);
-          i += 2;
-          continue;
-        case 't':
-          bytes.push(0x09);
-          i += 2;
-          continue;
-        case 'v':
-          bytes.push(0x0b);
-          i += 2;
-          continue;
-        case '"':
-          bytes.push(0x22);
-          i += 2;
-          continue;
-        case '\\':
-          bytes.push(0x5c);
-          i += 2;
-          continue;
-        default:
-          break;
-      }
-    }
-
-    const encoded = Buffer.from(ch ?? '', 'utf8');
-    for (const byte of encoded) {
-      bytes.push(byte);
-    }
-    i += 1;
-  }
-
-  return Buffer.from(bytes).toString('utf8');
+  // Splitting on a pattern with one capture group alternates literal text
+  // (even indexes) with escape bodies (odd indexes).
+  const parts = raw.slice(1, -1).split(/\\([0-7]{3}|[abfnrtv"\\])/);
+  const chunks = parts.map((part, i) =>
+    i % 2 === 0
+      ? Buffer.from(part, 'utf8')
+      : Buffer.of(C_ESCAPE_BYTES.get(part) ?? Number.parseInt(part, 8)),
+  );
+  return Buffer.concat(chunks).toString('utf8');
 }
 
 const WOULD_REMOVE_PREFIX = 'Would remove ';

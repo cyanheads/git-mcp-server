@@ -11,7 +11,10 @@ import { validateDefinitions, validateSkillTree } from '@cyanheads/mcp-ts-core/l
 import { describe, expect, it } from 'vitest';
 import { allPromptDefinitions } from '@/mcp-server/prompts/definitions/index.js';
 import { allResourceDefinitions } from '@/mcp-server/resources/definitions/index.js';
-import { ALL_TOOL_NAMES, allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+import { getToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
+
+const allToolDefinitions = getToolDefinitions(false);
+const ALL_TOOL_NAMES = allToolDefinitions.map((t) => t.name);
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 

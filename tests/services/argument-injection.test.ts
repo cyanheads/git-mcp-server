@@ -7,7 +7,6 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
@@ -19,40 +18,25 @@ import { gitCleanTool } from '@/mcp-server/tools/definitions/git-clean.tool.js';
 import { gitCloneTool } from '@/mcp-server/tools/definitions/git-clone.tool.js';
 import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
 import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
+import { gitUrlSchema, isValidGitUrl } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
-  gitUrlSchema,
-  isValidGitUrl,
   safeBranchOrTagNameSchema,
   safePathSchema,
   safeRefSchema,
   safeRemoteNameSchema,
-} from '@/mcp-server/tools/schemas/common.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
 import { initGitRunner, resetGitRunner, validateGitArgs } from '@/services/git/git-runner.js';
-import {
-  cleanRepository,
-  restorePaths,
-  stageChanges,
-} from '@/services/git/operations/local-write-ops.js';
-import { blameFile } from '@/services/git/operations/read-ops.js';
-import type { ResolvedRepo } from '@/services/git/types.js';
+import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
+import { restorePaths } from '@/services/git/operations/local-write/restore-paths.js';
+import { stageChanges } from '@/services/git/operations/local-write/stage-changes.js';
+import { blameFile } from '@/services/git/operations/read/blame-file.js';
 import { initWorkingDirectory, resetWorkingDirectory } from '@/services/git/working-directory.js';
-import { createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
+import { createTempGitRepo, type TempGitRepo, toResolvedRepo } from '../helpers/git-test-repo.js';
 
 describe('Argument safety and option delimiter handling', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetWorkingDirectory();
     resetGitRunner();
@@ -143,6 +127,21 @@ describe('Argument safety and option delimiter handling', () => {
   });
 
   describe('Layer 2: validateGitArgs per-subcommand allow-list rejections', () => {
+    const disallowed = {
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'disallowed_git_flag' },
+    };
+
+    /** Returns the error validateGitArgs throws for `argv`, or undefined when it accepts. */
+    function rejectionOf(argv: readonly string[]): unknown {
+      try {
+        validateGitArgs(argv);
+        return undefined;
+      } catch (error) {
+        return error;
+      }
+    }
+
     it('rejects forbidden flags across subcommands and top-level positions', () => {
       const forbiddenInvocations: ReadonlyArray<readonly string[]> = [
         ['clone', '--upload-pack=evil', 'https://example.com/repo.git', '/tmp/dest'],
@@ -165,15 +164,7 @@ describe('Argument safety and option delimiter handling', () => {
       ];
 
       for (const argv of forbiddenInvocations) {
-        try {
-          validateGitArgs(argv);
-          throw new Error(`Expected validateGitArgs to reject: ${argv.join(' ')}`);
-        } catch (error) {
-          expect(error).toMatchObject({
-            code: JsonRpcErrorCode.ValidationError,
-            data: { reason: 'disallowed_git_flag' },
-          });
-        }
+        expect(rejectionOf(argv), argv.join(' ')).toMatchObject(disallowed);
       }
     });
 
@@ -184,7 +175,31 @@ describe('Argument safety and option delimiter handling', () => {
         ['clean', '-n', '--end-of-options', '--', 'temp.txt'],
         ['blame', '--porcelain', '--end-of-options', 'HEAD', '--', 'README.md'],
       ]) {
-        expect(() => validateGitArgs(argv)).toThrow();
+        expect(rejectionOf(argv), argv.join(' ')).toMatchObject({
+          ...disallowed,
+          data: { ...disallowed.data, flag: '--end-of-options' },
+        });
+      }
+    });
+
+    it('passes the server-supplied value after -m / -F unchecked and checks every other flag value', () => {
+      // Messages and temp-file paths may begin with "-"; they travel as the next argv entry.
+      for (const argv of [
+        ['stash', 'push', '-m', '--looks-like-a-flag'],
+        ['tag', '-a', '-m', '-leading dash', '--end-of-options', 'v1.0.0'],
+        ['commit', '-F', '-message-file', '--'],
+        ['commit-tree', 'tree', '-p', 'parent', '-m', '-x'],
+      ]) {
+        expect(rejectionOf(argv), argv.join(' ')).toBeUndefined();
+      }
+
+      for (const argv of [
+        ['log', '-n', '--exec=sh'],
+        ['rebase', '--onto', '--upload-pack=x'],
+        ['blame', '-L', '--reverse'],
+        ['worktree', 'add', '-b', '--detach-me'],
+      ]) {
+        expect(rejectionOf(argv), argv.join(' ')).toMatchObject(disallowed);
       }
     });
   });

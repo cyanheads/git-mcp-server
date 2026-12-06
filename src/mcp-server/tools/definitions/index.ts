@@ -1,5 +1,5 @@
 /**
- * @fileoverview Barrel export collecting all 30 MCP tool definitions for
+ * @fileoverview Tool registry: builds the 30 MCP tool definitions for
  * `git-mcp-server` with `GIT_READ_ONLY` gating (`disabledTool()`).
  * @module mcp-server/tools/definitions
  */
@@ -91,9 +91,3 @@ export function getToolDefinitions(readOnly = isReadOnlyMode()): AnyToolDefiniti
 
   return [...readTools, ...writeTools];
 }
-
-/** All 30 tool definitions for the current environment. */
-export const allToolDefinitions: AnyToolDefinition[] = getToolDefinitions();
-
-/** Canonical list of all 30 registered tool names. */
-export const ALL_TOOL_NAMES: readonly string[] = allToolDefinitions.map((t) => t.name);

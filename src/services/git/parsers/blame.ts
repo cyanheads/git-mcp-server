@@ -16,21 +16,11 @@ export function formatUnixTimestampWithTz(epochSeconds: number, tz: string): str
     return new Date(epochSeconds * 1000).toISOString();
   }
 
-  const sign = tzMatch[1] === '-' ? -1 : 1;
-  const hours = Number.parseInt(tzMatch[2] ?? '0', 10);
-  const minutes = Number.parseInt(tzMatch[3] ?? '0', 10);
-  const offsetMinutes = sign * (hours * 60 + minutes);
-  const shifted = new Date((epochSeconds + offsetMinutes * 60) * 1000);
-
-  const yyyy = shifted.getUTCFullYear().toString().padStart(4, '0');
-  const mm = (shifted.getUTCMonth() + 1).toString().padStart(2, '0');
-  const dd = shifted.getUTCDate().toString().padStart(2, '0');
-  const hh = shifted.getUTCHours().toString().padStart(2, '0');
-  const min = shifted.getUTCMinutes().toString().padStart(2, '0');
-  const ss = shifted.getUTCSeconds().toString().padStart(2, '0');
-  const tzFormatted = `${tzMatch[1]}${tzMatch[2]}:${tzMatch[3]}`;
-
-  return `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}${tzFormatted}`;
+  const [, sign = '+', hours = '00', minutes = '00'] = tzMatch;
+  const offsetSeconds = (sign === '-' ? -1 : 1) * (Number(hours) * 3600 + Number(minutes) * 60);
+  // The wall-clock time in that zone is the UTC time shifted by its offset.
+  const local = new Date((epochSeconds + offsetSeconds) * 1000).toISOString().slice(0, 19);
+  return `${local}${sign}${hours}:${minutes}`;
 }
 
 interface MutableCommitMeta {
@@ -47,7 +37,8 @@ interface MutableCommitMeta {
  * per-line attribution records.
  */
 export function parseBlamePorcelain(stdout: string): BlameResult {
-  const rawLines = stdout.split(/\r?\n/);
+  // Header lines end in `\n`; a content line keeps the file's own bytes, a CRLF file's `\r` included.
+  const rawLines = stdout.split('\n');
   const commitMap = new Map<string, MutableCommitMeta>();
   const lines: BlameLine[] = [];
 
