@@ -24,7 +24,12 @@ import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js
 import { gitTagTool } from '@/mcp-server/tools/definitions/git-tag.tool.js';
 import { initGitRunner } from '@/services/git/git-runner.js';
 import { resetWorkingDirectory } from '@/services/git/working-directory.js';
-import { createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
+import {
+  createTempDir,
+  createTempGitRepo,
+  runGitSync,
+  type TempGitRepo,
+} from '../helpers/git-test-repo.js';
 
 type ContractResult = Awaited<ReturnType<typeof runToolContract>>;
 
@@ -71,6 +76,22 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
     await repo.cleanup();
   });
 
+  /**
+   * Leaves `s.txt` conflicted by a `git stash pop`, with nothing in progress,
+   * and a branch `other` holding two commits (n1.txt, n2.txt) that apply cleanly.
+   */
+  async function popConflictingStash(): Promise<void> {
+    await repo.commitFile('s.txt', 'v0\n', 'feat: s');
+    repo.git(['checkout', '-b', 'other']);
+    await repo.commitFile('n1.txt', 'n1\n', 'feat: n1');
+    await repo.commitFile('n2.txt', 'n2\n', 'feat: n2');
+    repo.git(['checkout', 'main']);
+    await repo.writeFile('s.txt', 'stashed\n');
+    repo.git(['stash']);
+    await repo.commitFile('s.txt', 'main\n', 'feat: main s');
+    expect(() => repo.git(['stash', 'pop'])).toThrow();
+  }
+
   // ==========================================================================
   // 1. git_switch
   // ==========================================================================
@@ -94,7 +115,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
         created: true,
       });
       expect(getText(createRes.content)).toContain('feature/from-c1');
-      expect(getText(createRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(createRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Switch back to main
       const switchRes = await runToolContract(gitSwitchTool, {
@@ -141,6 +162,131 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(badCombo.isError).toBe(true);
       expect(getErrorData(badCombo).data?.reason).toBe('invalid_combination');
+    });
+
+    it('captures an ignored file that a switch away from an unborn branch overwrites', async () => {
+      await repo.commitFile('.env', 'COMMITTED=1\n', 'feat: commit .env');
+      repo.git(['switch', '--orphan', 'fresh']);
+      await fs.writeFile(path.join(repo.dir, '.git', 'info', 'exclude'), '.env\n');
+      await repo.writeFile('.env', 'LOCAL_SECRET=1\n');
+
+      const res = await runToolContract(gitSwitchTool, { path: repo.dir, target: 'main' });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res) as {
+        branch: string;
+        previousBranch?: string;
+        recovery?: Array<{ hash: string; kind: string; paths?: string[] }>;
+      };
+      expect(sc.branch).toBe('main');
+      expect(sc.previousBranch).toBe('fresh');
+      expect(await fs.readFile(path.join(repo.dir, '.env'), 'utf8')).toBe('COMMITTED=1\n');
+      expect(sc.recovery).toHaveLength(1);
+      expect(sc.recovery?.[0]).toMatchObject({ kind: 'files', paths: ['.env'] });
+      expect(repo.git(['show', `${sc.recovery?.[0]?.hash}:.env`])).toBe('LOCAL_SECRET=1\n');
+    });
+
+    it('maps a blocked branch name and a non-branch target to declared reasons', async () => {
+      repo.git(['branch', 'feature']);
+      const blocked = await runToolContract(gitSwitchTool, {
+        path: repo.dir,
+        target: 'feature/x',
+        create: true,
+      });
+      expect(blocked.isError).toBe(true);
+      expect(getErrorData(blocked).code).toBe(JsonRpcErrorCode.Conflict);
+      expect(getErrorData(blocked).data).toMatchObject({
+        reason: 'branch_exists',
+        branch: 'feature/x',
+      });
+
+      repo.git(['tag', 'v1.0.0']);
+      const tagTarget = await runToolContract(gitSwitchTool, { path: repo.dir, target: 'v1.0.0' });
+      expect(tagTarget.isError).toBe(true);
+      expect(getErrorData(tagTarget).code).toBe(JsonRpcErrorCode.NotFound);
+      expect(getErrorData(tagTarget).data?.reason).toBe('branch_not_found');
+      expect(getErrorData(tagTarget).data?.recovery).toEqual({
+        hint: "List branches with git_list_refs { kind: 'branches', scope: 'all' }; pass create: true for a new branch, or detach: true for a tag or commit.",
+      });
+    });
+
+    it('maps a target checked out in another worktree to branch_checked_out', async () => {
+      const wtParent = await createTempDir('git-mcp-switch-wt-');
+      try {
+        const wt = path.join(wtParent.dir, 'side');
+        repo.git(['worktree', 'add', '-b', 'side', wt]);
+
+        const res = await runToolContract(gitSwitchTool, { path: wt, target: 'main' });
+        expect(res.isError).toBe(true);
+        const err = getErrorData(res);
+        expect(err.code).toBe(JsonRpcErrorCode.Conflict);
+        expect(err.data).toMatchObject({ reason: 'branch_checked_out', branch: 'main' });
+        expect(err.data?.recovery).toEqual({
+          hint: "Work in the worktree that has data.branch checked out (git_list_refs { kind: 'worktrees' } lists it), or here pass detach: true, or create: true with startPoint set to data.branch for a separate branch.",
+        });
+        expect(err.message).toContain('Branch "main" is already checked out in another worktree');
+        expect(runGitSync(wt, ['branch', '--show-current']).trim()).toBe('side');
+
+        // Both in-place moves the hint names succeed.
+        const detached = await runToolContract(gitSwitchTool, {
+          path: wt,
+          target: 'main',
+          detach: true,
+        });
+        expect(getStructured(detached)).toMatchObject({ branch: null });
+        const separate = await runToolContract(gitSwitchTool, {
+          path: wt,
+          target: 'main-copy',
+          create: true,
+          startPoint: 'main',
+        });
+        expect(getStructured(separate)).toMatchObject({ branch: 'main-copy', created: true });
+      } finally {
+        await wtParent.cleanup();
+      }
+    });
+
+    it('names a missing startPoint or detach target as ref_not_found, not the branch', async () => {
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+
+      const fromMissing = await runToolContract(gitSwitchTool, {
+        path: repo.dir,
+        target: 'topic',
+        create: true,
+        startPoint: 'no-such-ref',
+      });
+      expect(getErrorData(fromMissing)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', ref: 'no-such-ref' },
+      });
+      expect(getErrorData(fromMissing).message).toContain('"no-such-ref"');
+      expect(repo.git(['branch', '--list', 'topic']).trim()).toBe('');
+
+      const detachMissing = await runToolContract(gitSwitchTool, {
+        path: repo.dir,
+        target: 'no-such-ref',
+        detach: true,
+      });
+      expect(getErrorData(detachMissing)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', ref: 'no-such-ref' },
+      });
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+    });
+
+    it('reports an unborn HEAD as (unborn) after creating a branch before the first commit', async () => {
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      try {
+        const res = await runToolContract(gitSwitchTool, {
+          path: unborn.dir,
+          target: 'topic',
+          create: true,
+        });
+        expect(res.isError).not.toBe(true);
+        expect(getStructured(res)).toMatchObject({ branch: 'topic', head: '', created: true });
+        expect(getText(res.content)).toContain('Switched to `topic` ((unborn))');
+      } finally {
+        await unborn.cleanup();
+      }
     });
   });
 
@@ -216,7 +362,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
         }>) ?? [];
       expect(delRecovery[0]).toMatchObject({ kind: 'tip', hash: unmergedSha });
       expect(repo.git(['rev-parse', delRecovery[0]!.ref]).trim()).toBe(unmergedSha);
-      expect(getText(delForce.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(delForce.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Deleting currently checked-out branch -> branch_checked_out
       const delCurrent = await runToolContract(gitBranchTool, {
@@ -226,6 +372,77 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(delCurrent.isError).toBe(true);
       expect(getErrorData(delCurrent).data?.reason).toBe('branch_checked_out');
+    });
+
+    it('maps blocked names and force-overwriting the checked-out branch to declared reasons', async () => {
+      repo.git(['branch', 'feature']);
+      const blockedCreate = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'feature/x',
+      });
+      expect(getErrorData(blockedCreate).code).toBe(JsonRpcErrorCode.Conflict);
+      expect(getErrorData(blockedCreate).data).toMatchObject({
+        reason: 'branch_exists',
+        branch: 'feature/x',
+      });
+
+      repo.git(['branch', 'topic']);
+      const blockedRename = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'rename',
+        name: 'topic',
+        newName: 'feature/y',
+      });
+      expect(getErrorData(blockedRename).data).toMatchObject({
+        reason: 'branch_exists',
+        branch: 'feature/y',
+      });
+
+      const c2 = await repo.commitFile('two.txt', '2\n', 'feat: two');
+      const forceCurrent = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'main',
+        startPoint: 'feature',
+        force: true,
+      });
+      expect(getErrorData(forceCurrent).code).toBe(JsonRpcErrorCode.Conflict);
+      expect(getErrorData(forceCurrent).data).toMatchObject({
+        reason: 'branch_checked_out',
+        branch: 'main',
+      });
+      expect(repo.git(['rev-parse', 'main']).trim()).toBe(c2);
+    });
+
+    it('creates a branch at startPoint and refuses an unborn HEAD before pinning anything', async () => {
+      const c1 = await repo.commitFile('one.txt', '1\n', 'feat: one');
+      await repo.commitFile('two.txt', '2\n', 'feat: two');
+      const created = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'from-c1',
+        startPoint: c1,
+      });
+      expect(getStructured(created)).toMatchObject({
+        mode: 'create',
+        branch: { name: 'from-c1', head: c1 },
+      });
+      expect(repo.git(['rev-parse', 'from-c1']).trim()).toBe(c1);
+
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      try {
+        const res = await runToolContract(gitBranchTool, {
+          path: unborn.dir,
+          mode: 'create',
+          name: 'topic',
+        });
+        expect(getErrorData(res).code).toBe(JsonRpcErrorCode.NotFound);
+        expect(getErrorData(res).data).toMatchObject({ reason: 'branch_not_found', ref: 'HEAD' });
+        expect(unborn.git(['for-each-ref', 'refs/'])).toBe('');
+      } finally {
+        await unborn.cleanup();
+      }
     });
   });
 
@@ -285,7 +502,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       const overwriteSc = getStructured(overwrite);
       expect(overwriteSc.previousTarget).toBeTruthy();
       expect((overwriteSc.recovery as Array<{ kind: string }> | undefined)?.[0]?.kind).toBe('tag');
-      expect(getText(overwrite.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(overwrite.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Delete tag with recovery
       const del = await runToolContract(gitTagTool, {
@@ -306,6 +523,48 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(missing.isError).toBe(true);
       expect(getErrorData(missing).data?.reason).toBe('tag_not_found');
+    });
+
+    it('reads back the peeled target and tag shape, and maps a blocked tag name to tag_exists', async () => {
+      const c1 = await repo.commitFile('t1.txt', '1\n', 'feat: t1');
+      const c2 = await repo.commitFile('t2.txt', '2\n', 'feat: t2');
+      repo.git(['tag', '-a', '-m', 'Release 1.0.0', 'v1.0.0', c1]);
+      const oldTagObject = repo.git(['rev-parse', 'refs/tags/v1.0.0']).trim();
+
+      const overwrite = await runToolContract(gitTagTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'v1.0.0',
+        target: c2,
+        force: true,
+      });
+      expect(getStructured(overwrite)).toMatchObject({
+        tag: { name: 'v1.0.0', target: c2, annotated: false, signed: false },
+        previousTarget: oldTagObject,
+        recovery: [{ kind: 'tag', hash: oldTagObject }],
+      });
+
+      repo.git(['tag', '-a', '-m', 'Release 2.0.0', 'v2.0.0', c2]);
+      const v2TagObject = repo.git(['rev-parse', 'refs/tags/v2.0.0']).trim();
+      const del = await runToolContract(gitTagTool, {
+        path: repo.dir,
+        mode: 'delete',
+        name: 'v2.0.0',
+      });
+      expect(getStructured(del)).toMatchObject({
+        tag: { name: 'v2.0.0', annotated: true, signed: false },
+        previousTarget: v2TagObject,
+        recovery: [{ kind: 'tag', hash: v2TagObject }],
+      });
+
+      repo.git(['tag', 'v2']);
+      const blocked = await runToolContract(gitTagTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'v2/rc1',
+      });
+      expect(getErrorData(blocked).code).toBe(JsonRpcErrorCode.Conflict);
+      expect(getErrorData(blocked).data).toMatchObject({ reason: 'tag_exists', tag: 'v2/rc1' });
     });
   });
 
@@ -448,7 +707,199 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(contRes.isError).not.toBe(true);
       expect(getStructured(contRes).result).toBe('continued');
-      expect(getText(contRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(contRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
+    });
+
+    /** Commits `base.txt` on main and on a `side` branch so merging `side` conflicts. */
+    async function createConflictingSide(): Promise<void> {
+      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('base.txt', 'from side\n', 'feat: side');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('base.txt', 'from main\n', 'feat: main');
+    }
+
+    it('pre-fills the post-preview merge with every start field the preview was called with', async () => {
+      repo.git(['checkout', '-b', 'topic']);
+      await repo.commitFile('topic.txt', 'topic\n', 'feat: topic');
+      repo.git(['checkout', 'main']);
+
+      const preview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'topic',
+        preview: true,
+        fastForward: 'never',
+        message: 'merge: topic without fast-forward',
+      });
+      const suggestions = getStructured(preview).nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions).toHaveLength(1);
+      expect(suggestions[0]?.toolName).toBe('git_merge');
+      expect(suggestions[0]?.args).toEqual({
+        path: repo.dir,
+        ref: 'topic',
+        fastForward: 'never',
+        message: 'merge: topic without fast-forward',
+      });
+
+      const merged = await runToolContract(gitMergeTool, suggestions[0]?.args ?? {});
+      expect(getStructured(merged).result).toBe('merged');
+      expect(repo.git(['log', '-1', '--format=%s']).trim()).toBe(
+        'merge: topic without fast-forward',
+      );
+    });
+
+    it('captures an ignored file that a merge into an unborn branch overwrites', async () => {
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      try {
+        await unborn.commitFile('.env', 'COMMITTED=1\n', 'feat: commit .env');
+        unborn.git(['branch', 'incoming']);
+        unborn.git(['update-ref', '-d', 'refs/heads/main']);
+        unborn.git(['rm', '--cached', '--quiet', '.env']);
+        await unborn.writeFile('.git/info/exclude', '.env\n');
+        await unborn.writeFile('.env', 'LOCAL_SECRET=1\n');
+
+        const res = await runToolContract(gitMergeTool, { path: unborn.dir, ref: 'incoming' });
+        expect(res.isError).not.toBe(true);
+        expect(await fs.readFile(path.join(unborn.dir, '.env'), 'utf8')).toBe('COMMITTED=1\n');
+        const recovery = getStructured(res).recovery as
+          | Array<{ kind: string; paths?: string[]; ref: string }>
+          | undefined;
+        expect(recovery?.[0]).toMatchObject({ kind: 'files', paths: ['.env'] });
+        expect(unborn.git(['show', `${recovery?.[0]?.ref}:.env`])).toBe('LOCAL_SECRET=1\n');
+      } finally {
+        await unborn.cleanup();
+      }
+    });
+
+    it('reports up-to-date for a squash of a ref already merged into HEAD', async () => {
+      repo.git(['checkout', '-b', 'merged-topic']);
+      await repo.commitFile('m.txt', 'm\n', 'feat: m');
+      repo.git(['checkout', 'main']);
+      repo.git(['merge', '--no-ff', '--no-gpg-sign', '-m', 'merge: merged-topic', 'merged-topic']);
+
+      const res = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'merged-topic',
+        squash: true,
+      });
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res).result).toBe('up-to-date');
+    });
+
+    it('suggests committing or resetting a conflicted squash, which leaves no merge to continue', async () => {
+      await createConflictingSide();
+
+      const res = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'side',
+        squash: true,
+      });
+      const sc = getStructured(res);
+      expect(sc.result).toBe('conflicts');
+      const suggestions = sc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions.map((s) => s.toolName)).toEqual([
+        'git_diff',
+        'git_add',
+        'git_commit',
+        'git_reset',
+      ]);
+      expect(suggestions[3]?.args).toEqual({ path: repo.dir, mode: 'merge' });
+
+      const cont = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'continue' });
+      expect(getErrorData(cont).data?.reason).toBe('no_operation_in_progress');
+    });
+
+    it('drops the commented conflict list from the merge commit message on continue', async () => {
+      await createConflictingSide();
+      const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'side' });
+      expect(getStructured(start).result).toBe('conflicts');
+      await repo.writeFile('base.txt', 'resolved\n');
+      repo.git(['add', 'base.txt']);
+
+      const cont = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'continue' });
+      expect(getStructured(cont).result).toBe('continued');
+      expect(repo.git(['log', '-1', '--format=%B'])).toBe("Merge branch 'side'\n\n");
+    });
+
+    it('captures an ignored file recreated at a path the conflicted merge renamed away before abort', async () => {
+      await repo.commitFile('P.txt', 'tracked\n', 'feat: P');
+      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+      repo.git(['checkout', '-b', 'renamer']);
+      repo.git(['mv', 'P.txt', 'Q.txt']);
+      await repo.commitFile('base.txt', 'from renamer\n', 'feat: rename P and edit base');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('base.txt', 'from main\n', 'feat: main');
+
+      const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'renamer' });
+      expect(getStructured(start).result).toBe('conflicts');
+      await repo.writeFile('.git/info/exclude', 'P.txt\n');
+      await repo.writeFile('P.txt', 'local work\n');
+
+      const abort = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'abort' });
+      expect(getStructured(abort).result).toBe('aborted');
+      // `git merge --abort` restores HEAD's P.txt over the ignored file.
+      expect(await fs.readFile(path.join(repo.dir, 'P.txt'), 'utf8')).toBe('tracked\n');
+      const recovery = getStructured(abort).recovery as Array<{ paths?: string[]; ref: string }>;
+      expect(recovery[0]?.paths).toEqual(['P.txt']);
+      expect(repo.git(['show', `${recovery[0]?.ref}:P.txt`])).toBe('local work\n');
+    });
+
+    it('refuses to start over conflicts a stash pop left in the index', async () => {
+      await popConflictingStash();
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+
+      const res = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'other' });
+      expect(getErrorData(res)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'unresolved_conflicts', paths: ['s.txt'] },
+      });
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+      await expect(fs.stat(path.join(repo.dir, '.git', 'MERGE_HEAD'))).rejects.toThrow();
+    });
+
+    it('maps a hook rejecting the merge commit to hook_rejected on start and continue, leaving the merge to conclude', async () => {
+      repo.git(['checkout', '-b', 'topic']);
+      await repo.commitFile('t.txt', 't\n', 'feat: t');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('m.txt', 'm\n', 'feat: m');
+      await fs.writeFile(
+        path.join(repo.dir, '.git', 'hooks', 'commit-msg'),
+        '#!/bin/sh\ngrep -q "^JIRA-" "$1" || { echo "message must start with JIRA-" >&2; exit 1; }\n',
+        { mode: 0o755 },
+      );
+
+      const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'topic' });
+      expect(getErrorData(start)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'hook_rejected',
+          hookOutput: expect.stringContaining('message must start with JIRA-'),
+          recovery: { hint: expect.stringContaining('git_commit') },
+        },
+      });
+      expect(repo.git(['rev-parse', '-q', '--verify', 'MERGE_HEAD']).trim()).toBe(
+        repo.git(['rev-parse', 'topic']).trim(),
+      );
+
+      // `git commit` reruns commit-msg on the unchanged MERGE_MSG.
+      const cont = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'continue' });
+      expect(getErrorData(cont)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'hook_rejected', hookOutput: 'message must start with JIRA-' },
+      });
+
+      const committed = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        message: 'JIRA-1 merge topic',
+      });
+      expect(committed.isError).not.toBe(true);
+      expect(repo.git(['log', '-1', '--format=%P']).trim().split(' ')).toHaveLength(2);
     });
   });
 
@@ -558,7 +1009,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
         .split('\n');
       expect(autoSubjects).toEqual(['feat: unrelated commit', 'feat: auto target']);
       expect(await fs.readFile(path.join(repo.dir, 'auto.txt'), 'utf8')).toBe('v2\n');
-      expect(getText(autoRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(autoRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
     });
 
     it('handles rebase conflicts with continue, skip, and abort', async () => {
@@ -599,20 +1050,158 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
         mode: 'skip',
       });
       expect(skipped.isError).not.toBe(true);
-      const skippedResult = getStructured(skipped).result;
-      // Skipping commit 1 may conflict on commit 2 or finish if commit 2 applies cleanly.
-      if (skippedResult === 'conflicts') {
-        await repo.writeFile('shared.txt', 'resolved final\n');
-        await runToolContract(gitAddTool, { path: repo.dir, paths: ['shared.txt'] });
-        const cont = await runToolContract(gitRebaseTool, {
+      // Commit 2 rewrites the same line main changed, so it conflicts once commit 1 is skipped.
+      expect(getStructured(skipped)).toMatchObject({
+        result: 'conflicts',
+        step: { current: 2, total: 2 },
+        conflicts: [{ path: 'shared.txt' }],
+      });
+      await repo.writeFile('shared.txt', 'resolved final\n');
+      await runToolContract(gitAddTool, { path: repo.dir, paths: ['shared.txt'] });
+      const cont = await runToolContract(gitRebaseTool, {
+        path: repo.dir,
+        mode: 'continue',
+      });
+      expect(cont.isError).not.toBe(true);
+      expect(getStructured(cont)).toMatchObject({ result: 'continued', rewritten: 1 });
+      expect(repo.git(['log', '-1', '--format=%s']).trim()).toBe('feat: branch 2');
+    });
+
+    it('captures a partial conflict resolution before skip discards it', async () => {
+      await repo.commitFile('shared.txt', 'v0\n', 'feat: v0');
+      repo.git(['checkout', '-b', 'rb-skip']);
+      await repo.commitFile('shared.txt', 'branch change\n', 'feat: branch');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('shared.txt', 'main change\n', 'feat: main');
+      repo.git(['checkout', 'rb-skip']);
+
+      const start = await runToolContract(gitRebaseTool, { path: repo.dir, upstream: 'main' });
+      expect(getStructured(start).result).toBe('conflicts');
+      await repo.writeFile('shared.txt', 'half-resolved work\n');
+
+      const skipped = await runToolContract(gitRebaseTool, { path: repo.dir, mode: 'skip' });
+      const sc = getStructured(skipped);
+      expect(sc.result).toBe('skipped');
+      expect(await fs.readFile(path.join(repo.dir, 'shared.txt'), 'utf8')).toBe('main change\n');
+      const recovery = sc.recovery as Array<{ kind: string; ref: string }> | undefined;
+      expect(recovery?.[0]?.kind).toBe('files');
+      expect(repo.git(['show', `${recovery?.[0]?.ref}:shared.txt`])).toBe('half-resolved work\n');
+    });
+
+    it('stops with result empty when a planned commit becomes empty, then skips it and keeps later rewords', async () => {
+      repo.git(['checkout', '-b', 'rb-empty']);
+      const t1 = await repo.commitFile('a.txt', 'line1\n', 'feat: t1 already upstream');
+      const t2 = await repo.commitFile('b.txt', 'b\n', 'feat: t2');
+      const t3 = await repo.commitFile('c.txt', 'c\n', 'feat: t3');
+      repo.git(['checkout', 'main']);
+      // Upstream carries t1's change in a larger commit, so t1 is no patch-id match and replays empty.
+      await repo.writeFile('o.txt', 'other\n');
+      repo.git(['add', 'o.txt']);
+      await repo.commitFile('a.txt', 'line1\n', 'feat: main lands line1 with other');
+      repo.git(['checkout', 'rb-empty']);
+
+      const start = await runToolContract(gitRebaseTool, {
+        path: repo.dir,
+        upstream: 'main',
+        plan: [
+          { action: 'pick', commit: t1 },
+          { action: 'pick', commit: t2 },
+          { action: 'reword', commit: t3, message: 'feat: t3 reworded' },
+        ],
+      });
+      expect(start.isError).not.toBe(true);
+      const startSc = getStructured(start);
+      expect(startSc.result).toBe('empty');
+      expect(startSc.step).toEqual({ current: 1, total: 4 });
+      expect(
+        (startSc.nextToolSuggestions as Array<{ args: { mode?: string }; toolName: string }>).map(
+          (s) => `${s.toolName}:${s.args.mode}`,
+        ),
+      ).toEqual(['git_rebase:skip', 'git_rebase:abort']);
+
+      const skipped = await runToolContract(gitRebaseTool, { path: repo.dir, mode: 'skip' });
+      expect(getStructured(skipped).result).toBe('skipped');
+      expect(repo.git(['log', '--format=%s', 'main..HEAD']).trim().split('\n')).toEqual([
+        'feat: t3 reworded',
+        'feat: t2',
+      ]);
+    });
+
+    it('refuses to start over conflicts a stash pop left in the index', async () => {
+      await popConflictingStash();
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+
+      const res = await runToolContract(gitRebaseTool, { path: repo.dir, upstream: 'other' });
+      expect(getErrorData(res)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'unresolved_conflicts', paths: ['s.txt'] },
+      });
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+      await expect(fs.stat(path.join(repo.dir, '.git', 'rebase-merge'))).rejects.toThrow();
+    });
+
+    describe('a planned reword whose commit stops on a conflict', () => {
+      let mainTip: string;
+      let branchTip: string;
+      let plan: Array<{ action: 'pick' | 'reword'; commit: string; message?: string }>;
+
+      beforeEach(async () => {
+        await repo.commitFile('shared.txt', 'v0\n', 'feat: v0');
+        repo.git(['checkout', '-b', 'rb-reword']);
+        const t1 = await repo.commitFile('shared.txt', 'branch\n', 'feat: t1');
+        const t2 = await repo.commitFile('b.txt', 'b\n', 'feat: t2');
+        const t3 = await repo.commitFile('c.txt', 'c\n', 'feat: t3');
+        branchTip = t3;
+        repo.git(['checkout', 'main']);
+        mainTip = await repo.commitFile('shared.txt', 'main\n', 'feat: main');
+        repo.git(['checkout', 'rb-reword']);
+        plan = [
+          { action: 'reword', commit: t1, message: 'feat: t1 reworded' },
+          { action: 'pick', commit: t2 },
+          { action: 'reword', commit: t3, message: 'feat: t3 reworded' },
+        ];
+        const start = await runToolContract(gitRebaseTool, {
           path: repo.dir,
-          mode: 'continue',
+          upstream: 'main',
+          plan,
         });
-        expect(cont.isError).not.toBe(true);
-        expect(getStructured(cont).result).toBe('continued');
-      } else {
-        expect(skippedResult).toBe('skipped');
-      }
+        expect(getStructured(start)).toMatchObject({ result: 'conflicts', step: { current: 1 } });
+      });
+
+      it('leaves the previous commit untouched when the stopped commit is skipped', async () => {
+        const skipped = await runToolContract(gitRebaseTool, { path: repo.dir, mode: 'skip' });
+        expect(getStructured(skipped).result).toBe('skipped');
+        expect(repo.git(['log', '--format=%s', 'main..HEAD']).trim().split('\n')).toEqual([
+          'feat: t3 reworded',
+          'feat: t2',
+        ]);
+        expect(repo.git(['rev-parse', 'HEAD~2']).trim()).toBe(mainTip);
+      });
+
+      it('rewords it on continue only when the resolution leaves something to commit', async () => {
+        // Resolved to upstream's content, the commit has nothing left and git drops it.
+        await repo.writeFile('shared.txt', 'main\n');
+        await runToolContract(gitAddTool, { path: repo.dir, paths: ['shared.txt'] });
+        const dropped = await runToolContract(gitRebaseTool, { path: repo.dir, mode: 'continue' });
+        expect(getStructured(dropped).result).toBe('continued');
+        expect(repo.git(['log', '--format=%s', 'main..HEAD']).trim().split('\n')).toEqual([
+          'feat: t3 reworded',
+          'feat: t2',
+        ]);
+        expect(repo.git(['rev-parse', 'HEAD~2']).trim()).toBe(mainTip);
+
+        repo.git(['reset', '--hard', branchTip]);
+        await runToolContract(gitRebaseTool, { path: repo.dir, upstream: 'main', plan });
+        await repo.writeFile('shared.txt', 'resolved\n');
+        await runToolContract(gitAddTool, { path: repo.dir, paths: ['shared.txt'] });
+        const kept = await runToolContract(gitRebaseTool, { path: repo.dir, mode: 'continue' });
+        expect(getStructured(kept).result).toBe('continued');
+        expect(repo.git(['log', '--format=%s', 'main..HEAD']).trim().split('\n')).toEqual([
+          'feat: t3 reworded',
+          'feat: t2',
+          'feat: t1 reworded',
+        ]);
+      });
     });
   });
 
@@ -620,6 +1209,29 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
   // 6. git_cherry_pick & git_revert
   // ==========================================================================
   describe('git_cherry_pick and git_revert', () => {
+    type Created = Array<{ hash: string; source: string }>;
+    const createdOf = (result: ContractResult): Created => getStructured(result).created as Created;
+    const subjectOf = (sha: string): string => repo.git(['log', '-1', '--format=%s', sha]).trim();
+
+    /**
+     * Builds `side` with s1 (edits a.txt), s2 (adds s2.txt), s3 (edits b.txt),
+     * and s4 (adds s4.txt), then edits a.txt and b.txt on `main`, so replaying
+     * `main..side` onto `main` stops on s1 and again on s3.
+     */
+    async function buildConflictingSide(): Promise<[string, string, string, string]> {
+      await repo.commitFile('a.txt', 'a base\n', 'feat: a');
+      await repo.commitFile('b.txt', 'b base\n', 'feat: b');
+      repo.git(['checkout', '-b', 'side']);
+      const s1 = await repo.commitFile('a.txt', 'a side\n', 'feat: s1');
+      const s2 = await repo.commitFile('s2.txt', 's2\n', 'feat: s2');
+      const s3 = await repo.commitFile('b.txt', 'b side\n', 'feat: s3');
+      const s4 = await repo.commitFile('s4.txt', 's4\n', 'feat: s4');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('a.txt', 'a main\n', 'feat: main a');
+      await repo.commitFile('b.txt', 'b main\n', 'feat: main b');
+      return [s1, s2, s3, s4];
+    }
+
     it('supports apply, noCommit, merge commit mainline_required + mainline: 1, empty suggesting skip, and conflict continue/abort', async () => {
       await repo.commitFile('doc.txt', 'initial\n', 'feat: initial doc');
 
@@ -638,7 +1250,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       const cpApplySc = getStructured(cpApply);
       expect(cpApplySc.result).toBe('applied');
       expect(((cpApplySc.created as unknown[]) ?? []).length).toBe(1);
-      expect(getText(cpApply.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(cpApply.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // 2) Cherry-pick same commit again -> empty result suggesting skip
       const cpEmpty = await runToolContract(gitCherryPickTool, {
@@ -749,7 +1361,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(revCont.isError).not.toBe(true);
       expect(getStructured(revCont).result).toBe('continued');
-      expect(getText(revCont.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(revCont.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Revert with noCommit: true on a clean commit
       const cleanCommit = await repo.commitFile('clean-rev.txt', 'temp\n', 'feat: clean rev');
@@ -763,6 +1375,322 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       const revNcSc = getStructured(revNc);
       expect(revNcSc.result).toBe('applied');
       expect(revNcSc.head).toBe(headBeforeRevNc);
+    });
+
+    it("maps created commits to their sources in git's replay order", async () => {
+      const base = repo.git(['rev-parse', 'HEAD']).trim();
+      const c1 = await repo.commitFile('r1.txt', '1\n', 'feat: r1');
+      const c2 = await repo.commitFile('r2.txt', '2\n', 'feat: r2');
+      const c3 = await repo.commitFile('r3.txt', '3\n', 'feat: r3');
+
+      // A revert range reverts newest first.
+      const reverted = await runToolContract(gitRevertTool, {
+        path: repo.dir,
+        commits: [`${c1}..${c3}`],
+      });
+      expect(getStructured(reverted).result).toBe('applied');
+      expect(createdOf(reverted).map((c) => c.source)).toEqual([c3, c2]);
+      expect(createdOf(reverted).map((c) => subjectOf(c.hash))).toEqual([
+        'Revert "feat: r3"',
+        'Revert "feat: r2"',
+      ]);
+
+      // A single entry beside a range is walked with it (c2 comes in through c3), not applied
+      // first. Same-second commits make git's date order arbitrary, so pair by subject.
+      repo.git(['checkout', '-b', 'pick-target', base]);
+      const picked = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: [c3, `${base}..${c1}`],
+      });
+      expect(getStructured(picked).result).toBe('applied');
+      const pickedCreated = createdOf(picked);
+      expect(pickedCreated.map((c) => c.source).toSorted()).toEqual([c1, c2, c3].toSorted());
+      expect(pickedCreated.map((c) => subjectOf(c.hash))).toEqual(
+        pickedCreated.map((c) => subjectOf(c.source)),
+      );
+    });
+
+    it('captures an ignored file that a mainline cherry-pick of a merge overwrites', async () => {
+      repo.git(['checkout', '-b', 'merge-src']);
+      await repo.commitFile('m.txt', 'merged content\n', 'feat: m.txt');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('x.txt', 'x\n', 'feat: x');
+      repo.git(['merge', '--no-ff', '--no-gpg-sign', 'merge-src', '-m', 'merge: merge-src']);
+      const mergeSha = repo.git(['rev-parse', 'HEAD']).trim();
+
+      repo.git(['checkout', '-b', 'cp-target', 'main~1']);
+      await repo.commitFile('.gitignore', 'm.txt\n', 'chore: ignore m.txt');
+      await repo.writeFile('m.txt', 'precious ignored content\n');
+
+      const res = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: [mergeSha],
+        mainline: 1,
+      });
+      const sc = getStructured(res);
+      expect(sc.result).toBe('applied');
+      expect(await fs.readFile(path.join(repo.dir, 'm.txt'), 'utf8')).toBe('merged content\n');
+      const recovery = (sc.recovery as Array<{ paths?: string[]; ref: string }> | undefined) ?? [];
+      expect(recovery[0]?.paths).toEqual(['m.txt']);
+      expect(repo.git(['show', `${recovery[0]?.ref}:m.txt`])).toBe('precious ignored content\n');
+
+      // A mainline the commit lacks (merge-src's tip has one parent) is a mainline error.
+      const tooHigh = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: ['merge-src'],
+        mainline: 2,
+      });
+      expect(tooHigh.isError).toBe(true);
+      expect(getErrorData(tooHigh).data?.reason).toBe('mainline_required');
+    });
+
+    it('maps a multi-commit continue to its sources, including commits created before a later conflict', async () => {
+      const [s1, s2, s3, s4] = await buildConflictingSide();
+      const start = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: ['main..side'],
+      });
+      expect(getStructured(start).result).toBe('conflicts');
+
+      await repo.writeFile('a.txt', 'a resolved\n');
+      await runToolContract(gitAddTool, { path: repo.dir, paths: ['a.txt'] });
+      const toS3 = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'continue' });
+      expect(getStructured(toS3).result).toBe('conflicts');
+      expect(createdOf(toS3).map((c) => c.source)).toEqual([s1, s2]);
+
+      await repo.writeFile('b.txt', 'b resolved\n');
+      await runToolContract(gitAddTool, { path: repo.dir, paths: ['b.txt'] });
+      const done = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'continue' });
+      expect(getStructured(done).result).toBe('continued');
+      expect(createdOf(done)).toEqual([
+        { source: s3, hash: repo.git(['rev-parse', 'HEAD~1']).trim() },
+        { source: s4, hash: repo.git(['rev-parse', 'HEAD']).trim() },
+      ]);
+    });
+
+    it('pins a partial conflict resolution before skip discards it, and maps the commits skip replays', async () => {
+      const [, s2, , s4] = await buildConflictingSide();
+      await runToolContract(gitCherryPickTool, { path: repo.dir, commits: ['main..side'] });
+      await repo.writeFile('a.txt', 'partial resolution\n');
+
+      const toS3 = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'skip' });
+      const toS3Sc = getStructured(toS3);
+      expect(toS3Sc.result).toBe('conflicts');
+      expect(createdOf(toS3).map((c) => c.source)).toEqual([s2]);
+      const recovery = (toS3Sc.recovery as Array<{ ref: string }> | undefined) ?? [];
+      expect(repo.git(['show', `${recovery[0]?.ref}:a.txt`])).toBe('partial resolution\n');
+
+      const done = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'skip' });
+      expect(getStructured(done).result).toBe('skipped');
+      expect(createdOf(done).map((c) => c.source)).toEqual([s4]);
+    });
+
+    it('suggests no continue, skip, or abort when git leaves nothing in progress', async () => {
+      const [s1] = await buildConflictingSide();
+      const noCommit = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: [s1],
+        noCommit: true,
+      });
+      const noCommitSc = getStructured(noCommit);
+      expect(noCommitSc.result).toBe('conflicts');
+      const suggestions = noCommitSc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions.some((s) => s.toolName === 'git_cherry_pick')).toBe(false);
+      expect(suggestions).toContainEqual(
+        expect.objectContaining({ toolName: 'git_reset', args: { path: repo.dir, mode: 'merge' } }),
+      );
+      repo.git(['reset', '--merge']);
+
+      const target = await repo.commitFile('e.txt', 'e\n', 'feat: e');
+      repo.git(['revert', '--no-edit', target]);
+      const empty = await runToolContract(gitRevertTool, { path: repo.dir, commits: [target] });
+      expect(getStructured(empty)).toMatchObject({ result: 'empty', nextToolSuggestions: [] });
+      await expect(fs.stat(path.join(repo.dir, '.git', 'REVERT_HEAD'))).rejects.toThrow();
+    });
+
+    it('continues and skips unsigned under GIT_SIGN_COMMITS=false when repository config signs with a broken key', async () => {
+      const [s1, , , s4] = await buildConflictingSide();
+      repo.git(['config', 'commit.gpgSign', 'true']);
+      repo.git(['config', 'gpg.format', 'openpgp']);
+      repo.git(['config', 'gpg.program', 'false']);
+
+      await runToolContract(gitCherryPickTool, { path: repo.dir, commits: [s1] });
+      await repo.writeFile('a.txt', 'a resolved\n');
+      await runToolContract(gitAddTool, { path: repo.dir, paths: ['a.txt'] });
+      const continued = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        mode: 'continue',
+      });
+      expect(continued.isError).not.toBe(true);
+      expect(getStructured(continued)).toMatchObject({ result: 'continued', signed: false });
+      expect(createdOf(continued).map((c) => c.source)).toEqual([s1]);
+
+      // s2 applies, s3 conflicts; the skip replays s4 in a later git process.
+      await runToolContract(gitCherryPickTool, { path: repo.dir, commits: [`${s1}..side`] });
+      const skipped = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'skip' });
+      expect(skipped.isError).not.toBe(true);
+      expect(getStructured(skipped)).toMatchObject({ result: 'skipped', signed: false });
+      expect(createdOf(skipped).map((c) => c.source)).toEqual([s4]);
+    });
+
+    it('falls back to unsigned when a multi-commit revert fails to sign under GIT_SIGN_COMMITS=true', async () => {
+      vi.stubEnv('GIT_SIGN_COMMITS', 'true');
+      resetServerConfig();
+      const c1 = await repo.commitFile('f1.txt', '1\n', 'feat: f1');
+      await repo.commitFile('f2.txt', '2\n', 'feat: f2');
+      const c3 = await repo.commitFile('f3.txt', '3\n', 'feat: f3');
+      repo.git(['config', 'gpg.format', 'openpgp']);
+      repo.git(['config', 'gpg.program', 'false']);
+
+      const res = await runToolContract(gitRevertTool, {
+        path: repo.dir,
+        commits: [`${c1}..${c3}`],
+      });
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res)).toMatchObject({ result: 'applied', signed: false });
+      expect(getStructured(res).signingWarning).toEqual(expect.stringContaining('unsigned'));
+      expect(createdOf(res).map((c) => subjectOf(c.hash))).toEqual([
+        'Revert "feat: f3"',
+        'Revert "feat: f2"',
+      ]);
+      await expect(fs.stat(path.join(repo.dir, '.git', 'sequencer'))).rejects.toThrow();
+    });
+
+    it('refuses to start over conflicts a stash pop left in the index, leaving no sequencer behind', async () => {
+      await popConflictingStash();
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+      const refused = {
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'unresolved_conflicts', paths: ['s.txt'] },
+      };
+
+      const picked = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: ['other~1', 'other'],
+      });
+      expect(getErrorData(picked)).toMatchObject(refused);
+      await expect(fs.stat(path.join(repo.dir, '.git', 'sequencer'))).rejects.toThrow();
+
+      const reverted = await runToolContract(gitRevertTool, { path: repo.dir, commits: [head] });
+      expect(getErrorData(reverted)).toMatchObject(refused);
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+    });
+
+    it('names the abort a multi-commit start needs after stopping at a merge without mainline', async () => {
+      const base = repo.git(['rev-parse', 'HEAD']).trim();
+      repo.git(['checkout', '-b', 'side']);
+      const s1 = await repo.commitFile('s1.txt', 's1\n', 'feat: s1');
+      repo.git(['checkout', '-b', 'merge-src', base]);
+      await repo.commitFile('m.txt', 'm\n', 'feat: m');
+      repo.git(['checkout', 'side']);
+      repo.git(['merge', '--no-ff', '--no-gpg-sign', '-m', 'merge: merge-src', 'merge-src']);
+      const mergeSha = repo.git(['rev-parse', 'HEAD']).trim();
+      const s2 = await repo.commitFile('s2.txt', 's2\n', 'feat: s2');
+      repo.git(['checkout', '-b', 'target', base]);
+      const commits = [s1, mergeSha, s2];
+
+      const stopped = await runToolContract(gitCherryPickTool, { path: repo.dir, commits });
+      expect(getErrorData(stopped).data?.reason).toBe('mainline_required');
+      expect(getErrorData(stopped).message).toContain("git_cherry_pick { mode: 'abort' }");
+      expect(subjectOf('HEAD')).toBe('feat: s1');
+
+      const aborted = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'abort' });
+      expect(getStructured(aborted)).toMatchObject({ result: 'aborted', head: base });
+
+      const retried = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits,
+        mainline: 1,
+      });
+      expect(getStructured(retried).result).toBe('applied');
+      expect(createdOf(retried).map((c) => c.source)).toEqual(commits);
+    });
+  });
+
+  // ==========================================================================
+  // 7. Sequencer-only state (no CHERRY_PICK_HEAD / REVERT_HEAD)
+  // ==========================================================================
+  describe('sequencer-only cherry-pick and revert stops', () => {
+    /** Cherry-picks `side~1` (conflicts on a.txt) and `side` (adds b.txt) with noCommit. */
+    async function pickConflictingNoCommitSequence(): Promise<ContractResult> {
+      await repo.commitFile('a.txt', 'base\n', 'feat: a');
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('a.txt', 'side\n', 'feat: side a');
+      await repo.commitFile('b.txt', 'b\n', 'feat: side b');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('a.txt', 'main\n', 'feat: main a');
+      return await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: ['side~1', 'side'],
+        noCommit: true,
+      });
+    }
+
+    it('suggests committing a conflicted noCommit sequence before continuing it, and that path finishes it', async () => {
+      const picked = await pickConflictingNoCommitSequence();
+      expect(getStructured(picked).result).toBe('conflicts');
+      const suggestions = getStructured(picked).nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions.map((s) => s.toolName)).toEqual([
+        'git_diff',
+        'git_add',
+        'git_commit',
+        'git_cherry_pick',
+      ]);
+      expect(suggestions[3]?.args).toEqual({ path: repo.dir, mode: 'abort' });
+
+      await repo.writeFile('a.txt', 'resolved\n');
+      await runToolContract(gitAddTool, { path: repo.dir, paths: ['a.txt'] });
+      const committed = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        message: 'feat: side a, resolved',
+      });
+      expect(committed.isError).not.toBe(true);
+      const continued = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        mode: 'continue',
+      });
+      expect(getStructured(continued).result).toBe('continued');
+      expect(repo.git(['diff', '--cached', '--name-only']).trim()).toBe('b.txt');
+    });
+
+    it('aborts a conflicting noCommit sequence and skips an empty stop in a revert sequence', async () => {
+      const picked = await pickConflictingNoCommitSequence();
+      expect(getStructured(picked).result).toBe('conflicts');
+      expect(getStructured(picked).nextToolSuggestions).toContainEqual(
+        expect.objectContaining({
+          toolName: 'git_cherry_pick',
+          args: { path: repo.dir, mode: 'abort' },
+        }),
+      );
+      const aborted = await runToolContract(gitCherryPickTool, { path: repo.dir, mode: 'abort' });
+      expect(getStructured(aborted).result).toBe('aborted');
+      expect(repo.git(['status', '--porcelain'])).toBe('');
+
+      const addC = await repo.commitFile('c.txt', 'c\n', 'feat: c');
+      const addD = await repo.commitFile('d.txt', 'd\n', 'feat: d');
+      repo.git(['rm', '-q', 'c.txt']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'chore: drop c']);
+
+      const reverted = await runToolContract(gitRevertTool, {
+        path: repo.dir,
+        commits: [addC, addD],
+      });
+      expect(getStructured(reverted)).toMatchObject({
+        result: 'empty',
+        nextToolSuggestions: [
+          { toolName: 'git_revert', args: { path: repo.dir, mode: 'skip' } },
+          { toolName: 'git_revert', args: { path: repo.dir, mode: 'abort' } },
+        ],
+      });
+      const skipped = await runToolContract(gitRevertTool, { path: repo.dir, mode: 'skip' });
+      expect(getStructured(skipped)).toMatchObject({ result: 'skipped' });
+      expect(repo.git(['log', '-1', '--format=%s']).trim()).toBe('Revert "feat: d"');
     });
   });
 });

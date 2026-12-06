@@ -7,21 +7,24 @@
 
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { rebaseOperation } from '@/services/git/operations/sequencer-ops.js';
+import { rebaseOperation } from '@/services/git/operations/sequencer/rebase-operation.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderHeadTransition, renderSigningLines } from '../format/commits.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderConflicts } from '../format/repository-state.js';
 import {
-  ConflictEntrySchema,
-  inlineSafe,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
   nonNegativeIntSchema,
   optionalNonBlank,
   positiveIntSchema,
-  RecoveryEntrySchema,
-  ResolvedRepoEnrichmentSchema,
-  resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { ConflictEntrySchema, RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 const RebasePlanEntrySchema = z
   .object({
@@ -85,8 +88,10 @@ export const gitRebaseTool = tool('git_rebase', {
   }),
   output: z.object({
     result: z
-      .enum(['rebased', 'up-to-date', 'conflicts', 'continued', 'skipped', 'aborted'])
-      .describe('Outcome of the rebase operation.'),
+      .enum(['rebased', 'up-to-date', 'conflicts', 'empty', 'continued', 'skipped', 'aborted'])
+      .describe(
+        'Outcome of the rebase operation. `conflicts` and `empty` leave the rebase stopped: `empty` means a replayed commit (`plan` or `autosquash` only) became empty because upstream already has its change.',
+      ),
     head: z.string().describe('Full commit SHA of HEAD after the operation.'),
     previousHead: z
       .string()
@@ -98,7 +103,7 @@ export const gitRebaseTool = tool('git_rebase', {
         total: positiveIntSchema().describe('Total steps in the rebase todo.'),
       })
       .optional()
-      .describe('Active rebase progress when stopped on conflicts.'),
+      .describe('Active rebase progress when stopped on conflicts or an empty commit.'),
     conflicts: z
       .array(ConflictEntrySchema)
       .optional()
@@ -115,10 +120,10 @@ export const gitRebaseTool = tool('git_rebase', {
       .array(RecoveryEntrySchema)
       .optional()
       .describe(
-        'Pinned recovery references (pre-rebase tip, at-risk files, or aborted conflict resolutions).',
+        'Pinned recovery references (pre-rebase tip, at-risk files, or conflict resolutions discarded by abort or skip).',
       ),
     nextToolSuggestions: nextToolSuggestionsSchema.describe(
-      'Pre-filled follow-up tool calls when stopped on conflicts.',
+      'Pre-filled follow-up tool calls when stopped on conflicts or an empty commit.',
     ),
   }),
   enrichment: {
@@ -173,13 +178,13 @@ export const gitRebaseTool = tool('git_rebase', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Capturing the pre-rebase tip or abort state failed before mutating.',
+      when: 'Capturing the pre-rebase tip, or the work an abort or skip discards, failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
       thrownBy: 'service',
@@ -245,8 +250,9 @@ export const gitRebaseTool = tool('git_rebase', {
     {
       reason: 'unresolved_conflicts',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Mode continue was called while conflicted files remain unstaged.',
-      recovery: 'Resolve the listed files, stage them with git_add, then continue the rebase.',
+      when: 'Mode continue was called while conflicted files remain unstaged, or mode start found conflicts an earlier operation left in the index (such as a conflicted stash pop).',
+      recovery:
+        'Resolve the files in data.paths (git_status lists them) and stage them with git_add, then retry the same call.',
       thrownBy: 'service',
     },
     {
@@ -285,43 +291,15 @@ export const gitRebaseTool = tool('git_rebase', {
   },
   format(result) {
     const lines: string[] = [
-      `Rebase (${result.result}): ${safeCodeSpan(result.previousHead || '(unborn)')} -> ${safeCodeSpan(result.head || '(unborn)')} | Rewritten: ${result.rewritten}`,
+      `Rebase (${result.result}): ${renderHeadTransition(result.previousHead, result.head)}`,
+      result.step !== undefined
+        ? `**Rewritten:** ${result.rewritten} | **Step:** ${result.step.current}/${result.step.total}`
+        : `**Rewritten:** ${result.rewritten}`,
+      ...renderSigningLines(result),
+      ...renderConflicts(result.conflicts),
+      ...renderRecoveryCaptures(result.recovery),
+      ...renderNextToolSuggestions(result.nextToolSuggestions),
     ];
-    if (result.step !== undefined) {
-      lines.push(`Step: ${result.step.current}/${result.step.total}`);
-    }
-    if (result.signed !== undefined) {
-      lines.push(`Signed: ${String(result.signed)}`);
-    }
-    if (result.signingWarning !== undefined) {
-      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
-    }
-    if (result.conflicts !== undefined && result.conflicts.length > 0) {
-      lines.push(`Conflicts (${result.conflicts.length}):`);
-      for (const c of result.conflicts) {
-        lines.push(`- ${safeCodeSpan(c.kind)} ${inlineSafe(c.path)}`);
-      }
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('Next steps:');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

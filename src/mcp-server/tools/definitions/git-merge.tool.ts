@@ -7,19 +7,20 @@
 
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { mergeOperation } from '@/services/git/operations/sequencer-ops.js';
+import { mergeOperation } from '@/services/git/operations/sequencer/merge-operation.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderHeadTransition, renderSigningLines } from '../format/commits.js';
+import { renderFileStatList } from '../format/diff-file-stats.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderConflicts } from '../format/repository-state.js';
 import {
-  DiffFileStatSchema,
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import { DiffFileStatSchema, RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 const MergeConflictSchema = z
   .object({
@@ -66,7 +67,7 @@ export const gitMergeTool = tool('git_merge', {
       .boolean()
       .optional()
       .describe(
-        'For `mode: "start"`, report merge conflicts without modifying the index, working tree, or HEAD (requires git >= 2.38).',
+        'For `mode: "start"`, report merge conflicts without modifying the index, working tree, or HEAD (requires git >= 2.38). The preview uses git\'s default merge strategy: `strategy` and `strategyOption` are not applied to it.',
       ),
     fastForward: z
       .enum(['allow', 'only', 'never'])
@@ -191,7 +192,7 @@ export const gitMergeTool = tool('git_merge', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -242,14 +243,24 @@ export const gitMergeTool = tool('git_merge', {
       reason: 'no_operation_in_progress',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Mode continue or abort was called with no merge in progress.',
-      recovery: 'Nothing to continue or abort; inspect repository state with git_status.',
+      recovery:
+        "Nothing to continue or abort; inspect repository state with git_status. A conflicted squash merge records no merge: commit it with git_commit or back it out with git_reset { mode: 'merge' }.",
       thrownBy: 'service',
     },
     {
       reason: 'unresolved_conflicts',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Mode continue was called while conflicted files remain unstaged.',
-      recovery: 'Resolve the listed files, stage them with git_add, then continue the merge.',
+      when: 'Mode continue was called while conflicted files remain unstaged, or mode start found conflicts an earlier operation left in the index (such as a conflicted stash pop).',
+      recovery:
+        'Resolve the files in data.paths (git_status lists them) and stage them with git_add, then retry the same call.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress.',
+      recovery:
+        "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
       thrownBy: 'service',
     },
     {
@@ -297,59 +308,21 @@ export const gitMergeTool = tool('git_merge', {
   },
   format(result) {
     const lines: string[] = [
-      `Merge (${result.result}): ${safeCodeSpan(result.previousHead || '(unborn)')} -> ${safeCodeSpan(result.head || '(unborn)')}`,
+      `Merge (${result.result}): ${renderHeadTransition(result.previousHead, result.head)}`,
     ];
     if (result.mergeCommit !== undefined) {
-      lines.push(`Merge commit: ${safeCodeSpan(result.mergeCommit)}`);
+      lines.push(`**Merge commit:** ${safeCodeSpan(result.mergeCommit)}`);
     }
     if (result.wouldConflict !== undefined) {
-      lines.push(`Would conflict: ${String(result.wouldConflict)}`);
+      lines.push(`**Would conflict:** ${result.wouldConflict}`);
     }
-    if (result.signed !== undefined) {
-      lines.push(`Signed: ${String(result.signed)}`);
-    }
-    if (result.signingWarning !== undefined) {
-      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
-    }
-    if (result.files !== undefined && result.files.length > 0) {
-      lines.push(`Files (${result.files.length}):`);
-      for (const file of result.files) {
-        const fromPart = file.from !== undefined ? ` (from ${inlineSafe(file.from)})` : '';
-        const flags: string[] = [`binary=${String(file.binary)}`];
-        if (file.excluded !== undefined) flags.push(`excluded=${String(file.excluded)}`);
-        if (file.truncated !== undefined) flags.push(`truncated=${String(file.truncated)}`);
-        lines.push(
-          `- ${safeCodeSpan(file.change)} ${inlineSafe(file.path)}${fromPart} (+${file.insertions}/-${file.deletions}, ${flags.join(', ')})`,
-        );
-      }
-    }
-    if (result.conflicts !== undefined && result.conflicts.length > 0) {
-      lines.push(`Conflicts (${result.conflicts.length}):`);
-      for (const c of result.conflicts) {
-        const kindPart = c.kind !== undefined ? `${safeCodeSpan(c.kind)} ` : '';
-        lines.push(`- ${kindPart}${inlineSafe(c.path)}`);
-      }
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('Next steps:');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
+    lines.push(
+      ...renderSigningLines(result),
+      ...renderFileStatList(result.files),
+      ...renderConflicts(result.conflicts),
+      ...renderRecoveryCaptures(result.recovery),
+      ...renderNextToolSuggestions(result.nextToolSuggestions),
+    );
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

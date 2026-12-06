@@ -7,24 +7,31 @@
 
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { revertOperation } from '@/services/git/operations/sequencer-ops.js';
+import { revertOperation } from '@/services/git/operations/sequencer/commit-replay.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
 import {
-  ConflictEntrySchema,
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
-  RecoveryEntrySchema,
+  renderCreatedCommits,
+  renderHeadTransition,
+  renderSigningLines,
+} from '../format/commits.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderConflicts } from '../format/repository-state.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { ConflictEntrySchema, RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 const CreatedRevertMapSchema = z
   .object({
-    source: z.string().describe('Original reverted commit SHA or ref.'),
+    source: z.string().describe('Full SHA of the original commit this one reverts.'),
     hash: z.string().describe('Newly created revert commit SHA on HEAD.'),
   })
   .describe('Mapping from reverted source commit to created revert commit.');
@@ -54,7 +61,7 @@ export const gitRevertTool = tool('git_revert', {
       .min(1)
       .optional()
       .describe(
-        'Commits or commit ranges (for example `HEAD~3..HEAD`) to revert in order. Required for `mode: "start"`.',
+        'Commits or commit ranges (for example `HEAD~3..HEAD`). Single commits revert in the order given; once any entry is a range, git walks all entries together and reverts them newest first. Required for `mode: "start"`.',
       ),
     mainline: positiveIntSchema()
       .optional()
@@ -100,7 +107,9 @@ export const gitRevertTool = tool('git_revert', {
     recovery: z
       .array(RecoveryEntrySchema)
       .optional()
-      .describe('Pinned recovery references for at-risk files or aborted conflict resolutions.'),
+      .describe(
+        'Pinned recovery references for at-risk files, or for the work an abort or skip discarded.',
+      ),
     nextToolSuggestions: nextToolSuggestionsSchema.describe(
       'Pre-filled follow-up tool calls when stopped on conflicts or an empty revert.',
     ),
@@ -157,13 +166,13 @@ export const gitRevertTool = tool('git_revert', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
-      when: 'Capturing at-risk files or abort conflict resolutions failed before mutating.',
+      when: 'Capturing at-risk files, or the work an abort or skip discards, failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
       thrownBy: 'service',
@@ -214,15 +223,17 @@ export const gitRevertTool = tool('git_revert', {
     {
       reason: 'unresolved_conflicts',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Mode continue was called while conflicted files remain unstaged.',
-      recovery: 'Resolve the listed files, stage them with git_add, then continue the revert.',
+      when: 'Mode continue was called while conflicted files remain unstaged, or mode start found conflicts an earlier operation left in the index (such as a conflicted stash pop).',
+      recovery:
+        'Resolve the files in data.paths (git_status lists them) and stage them with git_add, then retry the same call.',
       thrownBy: 'service',
     },
     {
       reason: 'mainline_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A merge commit was passed without specifying mainline parent number.',
-      recovery: 'Pass mainline: 1 to use the first parent (the branch merged into).',
+      when: 'A merge commit was passed without mainline, or mainline names a parent the commit lacks. A multi-commit start stops at the merge and stays in progress.',
+      recovery:
+        'Pass mainline: 1 to use the first parent (the branch merged into). If git_status shows the revert still in progress, call mode abort first.',
       thrownBy: 'service',
     },
     {
@@ -253,46 +264,13 @@ export const gitRevertTool = tool('git_revert', {
   },
   format(result) {
     const lines: string[] = [
-      `Revert (${result.result}): ${safeCodeSpan(result.previousHead || '(unborn)')} -> ${safeCodeSpan(result.head || '(unborn)')}`,
+      `Revert (${result.result}): ${renderHeadTransition(result.previousHead, result.head)}`,
+      ...renderSigningLines(result),
+      ...renderCreatedCommits(result.created),
+      ...renderConflicts(result.conflicts),
+      ...renderRecoveryCaptures(result.recovery),
+      ...renderNextToolSuggestions(result.nextToolSuggestions),
     ];
-    if (result.signed !== undefined) {
-      lines.push(`Signed: ${String(result.signed)}`);
-    }
-    if (result.signingWarning !== undefined) {
-      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
-    }
-    if (result.created.length > 0) {
-      lines.push(`Created (${result.created.length}):`);
-      for (const item of result.created) {
-        lines.push(`- ${safeCodeSpan(item.source)} -> ${safeCodeSpan(item.hash)}`);
-      }
-    }
-    if (result.conflicts !== undefined && result.conflicts.length > 0) {
-      lines.push(`Conflicts (${result.conflicts.length}):`);
-      for (const c of result.conflicts) {
-        lines.push(`- ${safeCodeSpan(c.kind)} ${inlineSafe(c.path)}`);
-      }
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('Next steps:');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });
