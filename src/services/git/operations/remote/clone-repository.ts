@@ -1,7 +1,8 @@
 /**
  * @fileoverview `git_clone` domain operation: clones into a missing or empty
  * destination with `GIT_BASE_DIR` containment on both the destination and
- * local source URLs, optionally activating the clone as the session working
+ * local source URLs and embedded-repository refusal on a local source and a
+ * bare destination, optionally activating the clone as the session working
  * directory.
  * @module services/git/operations/remote/clone-repository
  */
@@ -14,7 +15,9 @@ import { getServerConfig } from '@/config/server-config.js';
 import { classifyGitStderr, getGitRunner, redactCredentials } from '../../git-runner.js';
 import type { RepoSnapshot } from '../../types.js';
 import {
+  assertBareTargetOutsideWorkingTrees,
   assertLocalUrlInsideBaseDir,
+  assertLocalUrlNotEmbedded,
   assertPathInsideBaseDir,
   hasSessionStorage,
   setSessionWorkingDir,
@@ -50,15 +53,17 @@ export interface CloneRepositoryResult {
 
 /**
  * Clones a repository from `url` into `path`, enforcing `GIT_BASE_DIR`
- * containment on both destination and local source URLs, verifying the
- * destination is missing or empty, and optionally activating it as the
- * session working directory.
+ * containment on both destination and local source URLs, refusing an embedded
+ * repository as the source and a bare destination inside a working tree,
+ * verifying the destination is missing or empty, and optionally activating it
+ * as the session working directory.
  */
 export async function cloneRepository(
   input: CloneRepositoryInput,
   ctx: Context,
 ): Promise<CloneRepositoryResult> {
   await assertLocalUrlInsideBaseDir(input.url);
+  await assertLocalUrlNotEmbedded(input.url);
 
   const { baseDir } = getServerConfig();
   if (!path.isAbsolute(input.path) && baseDir === undefined) {
@@ -88,6 +93,7 @@ export async function cloneRepository(
   }
 
   const isBare = Boolean(input.bare || input.mirror);
+  if (isBare) await assertBareTargetOutsideWorkingTrees(destination);
   const cloneArgs: string[] = ['clone'];
   if (input.branch !== undefined) {
     cloneArgs.push('--branch', input.branch);

@@ -150,6 +150,14 @@ export const gitStatusTool = tool('git_status', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'git status output exceeded the server output buffer limit.',

@@ -777,6 +777,29 @@ describe('Local write tools (real git)', () => {
       );
       expect(unbornRepo.git(['status', '--porcelain'])).toBe('?? untracked.txt\n');
     });
+
+    it('names a local_changes_conflict recovery that works on a branch with no commits yet', async () => {
+      const unbornRepo = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unbornRepo.cleanup);
+      await unbornRepo.writeFile('f.txt', 'staged\n');
+      unbornRepo.git(['add', 'f.txt']);
+      await unbornRepo.writeFile('f.txt', 'staged, then modified\n');
+
+      const merge = await runToolContract(gitResetTool, { path: unbornRepo.dir, mode: 'merge' });
+      expect(getErrorData(merge)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: {
+          reason: 'local_changes_conflict',
+          recovery: {
+            hint: "Reset with mode: 'hard' instead (local changes are captured first), or, on a branch with commits, stash them with git_stash { mode: 'push' } and reset again.",
+          },
+        },
+      });
+
+      const hard = await runToolContract(gitResetTool, { path: unbornRepo.dir, mode: 'hard' });
+      expect(hard.isError).not.toBe(true);
+      expect(unbornRepo.git(['status', '--porcelain'])).toBe('');
+    });
   });
 
   // ==========================================================================

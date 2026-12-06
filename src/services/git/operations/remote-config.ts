@@ -1,7 +1,8 @@
 /**
  * @fileoverview Configured-remote reads: one `git config -z --get-regexp
- * '^remote\.'` call yields both the credential-redacted remote listing and the
- * raw (unredacted) config that `GIT_BASE_DIR` containment checks need.
+ * '^(remote|url)\.'` call yields both the credential-redacted remote listing
+ * and the raw (unredacted) config, URL rewrites included, that `GIT_BASE_DIR`
+ * containment checks need.
  * @module services/git/operations/remote-config
  */
 
@@ -13,19 +14,20 @@ import type { RemoteRef } from '../types.js';
 /** Configured remotes from a single remote-config read. */
 export interface RemoteConfig {
   /**
-   * Raw NUL-delimited `remote.*` config entries with unredacted URLs (`''` when
-   * no remote is configured). Input to containment checks only; never surface it.
+   * Raw NUL-delimited `remote.*` and `url.*` (insteadOf rewrite) config entries
+   * with unredacted URLs (`''` when none is configured). Input to containment
+   * checks only; never surface it.
    */
   raw: string;
   /** Configured remotes with credential-redacted URLs, safe to return. */
   remotes: RemoteRef[];
 }
 
-/** Reads every `remote.*` config entry once, returning the raw entries and the redacted listing. */
+/** Reads every `remote.*` and `url.*` config entry once, returning the raw entries and the redacted listing. */
 export async function readRemoteConfig(root: string, ctx: Context): Promise<RemoteConfig> {
   const runner = getGitRunner();
   const res = await runner.exec(
-    ['config', '-z', '--get-regexp', '^remote\\.'],
+    ['config', '-z', '--get-regexp', '^(remote|url)\\.'],
     { cwd: root, allowNonZeroExit: [1] },
     ctx,
   );

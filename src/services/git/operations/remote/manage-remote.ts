@@ -1,7 +1,8 @@
 /**
  * @fileoverview `git_remote` domain operation: add, remove, rename, or update
- * the URL of a configured remote, with `GIT_BASE_DIR` containment on local
- * URLs and credential redaction on returned URLs.
+ * the URL of a configured remote, with `GIT_BASE_DIR` containment and
+ * embedded-repository refusal on local URLs, and credential redaction on
+ * returned URLs.
  * @module services/git/operations/remote/manage-remote
  */
 
@@ -9,7 +10,11 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { conflict, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner, redactCredentials, withRepoWriteLock } from '../../git-runner.js';
 import type { RemoteRef } from '../../types.js';
-import { assertLocalUrlInsideBaseDir, resolveRepository } from '../../working-directory.js';
+import {
+  assertLocalUrlInsideBaseDir,
+  assertLocalUrlNotEmbedded,
+  resolveRepository,
+} from '../../working-directory.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { listConfiguredRemotes } from '../remote-config.js';
 
@@ -75,6 +80,7 @@ export async function manageRemote(
 
   if ((input.mode === 'add' || input.mode === 'set-url') && input.url !== undefined) {
     await assertLocalUrlInsideBaseDir(input.url);
+    await assertLocalUrlNotEmbedded(input.url);
   }
 
   const repo = await resolveRepository(ctx, input.path);

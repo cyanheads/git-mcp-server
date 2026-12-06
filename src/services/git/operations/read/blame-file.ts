@@ -12,6 +12,7 @@ import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { getGitRunner } from '../../git-runner.js';
 import { parseBlamePorcelain } from '../../parsers/blame.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { BlameResult, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { requireRefSha } from '../ref-resolution.js';
@@ -84,6 +85,7 @@ export async function blameFile(
     }
     fileContent = catRes.stdout;
   } else {
+    assertWorkingTree(repo, 'Blame without a revision');
     const lsRes = await runner.exec(
       ['ls-files', '--error-unmatch', '--', filePath],
       { cwd: repo.root, allowNonZeroExit: [1] },

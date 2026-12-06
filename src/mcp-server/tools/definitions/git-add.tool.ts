@@ -122,6 +122,22 @@ export const gitAddTool = tool('git_add', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree or index to stage into.',
+      recovery:
+        "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'outside_repository',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A paths entry resolves outside the repository.',

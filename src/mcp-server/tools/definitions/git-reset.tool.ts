@@ -115,6 +115,14 @@ export const gitResetTool = tool('git_reset', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
@@ -143,7 +151,7 @@ export const gitResetTool = tool('git_reset', {
       code: JsonRpcErrorCode.Conflict,
       when: 'Reset mode keep or merge would overwrite local changes.',
       recovery:
-        "Stash local changes with git_stash { mode: 'push' } or use mode: 'hard' (changes are captured first).",
+        "Reset with mode: 'hard' instead (local changes are captured first), or, on a branch with commits, stash them with git_stash { mode: 'push' } and reset again.",
       thrownBy: 'service',
     },
     {

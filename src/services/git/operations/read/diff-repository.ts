@@ -17,6 +17,7 @@ import {
   parseNumstatZ,
   splitAndBudgetPatch,
 } from '../../parsers/diff.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { DiffFileStat, DiffResult, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
@@ -82,6 +83,8 @@ export async function diffRepository(
       reason: 'head_requires_base',
     });
   }
+  // Every comparison but base..head reads the working tree or the index.
+  if (head === undefined) assertWorkingTree(repo, 'A working-tree or index diff');
 
   if (paths && paths.length > 0) {
     await assertRepoFilePathsInsideBaseDir(repo.root, paths, ctx);
@@ -177,7 +180,7 @@ export async function diffRepository(
   // Untracked files (working-tree comparisons only, never mutating the index).
   let untrackedProcessed = 0;
   let untrackedOverCap = 0;
-  if (includeUntracked && isWorkingTreeComparison && !repo.bare) {
+  if (includeUntracked && isWorkingTreeComparison) {
     const lsRes = await runner.exec(
       ['ls-files', '-o', '--exclude-standard', '-z', ...pathArgs],
       { cwd: repo.root },

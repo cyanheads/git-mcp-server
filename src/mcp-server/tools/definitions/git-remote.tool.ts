@@ -148,9 +148,17 @@ export const gitRemoteTool = tool('git_remote', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The repository path, or the local remote URL, names a git directory inside the working tree of another repository.',
+      recovery:
+        'Point the remote at a repository outside every other working tree, such as the containing repository in data.containingRepository.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_url',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'With GIT_BASE_DIR set, a file:// remote URL has no local path to check, as when it names a host other than localhost.',
+      when: 'With GIT_BASE_DIR set, a local remote URL has no single path to check: a file:// URL naming a host other than localhost or carrying a raw ? or #, or a path git reads as a bracketed host.',
       recovery: 'Pass the URL as an absolute path or a file:/// URL with no host.',
       thrownBy: 'service',
     },

@@ -1,12 +1,14 @@
 /**
  * @fileoverview Repository working-directory resolution (4-step chain:
  * `argument` → `session` → `client-root` → `launch-directory`), repository root
- * normalization, `GIT_BASE_DIR` realpath containment, and transport-aware
+ * normalization, `GIT_BASE_DIR` realpath containment, embedded-repository
+ * refusal for resolved repositories and local URLs, and transport-aware
  * session repository persistence.
  * @module services/git/working-directory
  */
 
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type Context, inputRequired } from '@cyanheads/mcp-ts-core';
@@ -20,6 +22,12 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { getLaunchCwd, getServerConfig } from '@/config/server-config.js';
 import { getGitRunner, redactCredentials } from './git-runner.js';
+import {
+  findContainingRepository,
+  findImplicitGitDir,
+  isGitDirectory,
+  readPrefix,
+} from './repository-layout.js';
 import type { ResolvedRepo } from './types.js';
 
 const WORKING_DIR_STATE_PREFIX = 'workingDir/';
@@ -72,7 +80,8 @@ type WorkingDirErrorReason =
   | 'ambiguous_working_directory'
   | 'path_not_found'
   | 'not_a_repository'
-  | 'outside_base_dir';
+  | 'outside_base_dir'
+  | 'embedded_repository';
 
 /** Repository location as normalized by git, before the resolution source is attached. */
 type RepoLocation = Omit<ResolvedRepo, 'source'>;
@@ -118,6 +127,10 @@ function dynamicWorkingDirRecovery(
         ? `Use a path inside GIT_BASE_DIR${baseNote}; call git_set_working_dir with a repository under it.`
         : `Pass path with an absolute path inside GIT_BASE_DIR${baseNote}.`;
     }
+    case 'embedded_repository':
+      return sessionAvailable
+        ? 'Call git_set_working_dir with the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.'
+        : 'Pass path naming the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.';
   }
 }
 
@@ -133,10 +146,33 @@ function recoveryData(
 }
 
 /**
+ * `Forbidden` (`reason: 'embedded_repository'`): `gitDir` sits inside the
+ * working tree of `containingRepository`. Without `ctx`, the calling tool's
+ * declared recovery (which names its own input) reaches the caller.
+ */
+function embeddedRepository(
+  message: string,
+  gitDir: string,
+  containingRepository: string,
+  ctx?: Context,
+): McpError {
+  return forbidden(message, {
+    reason: 'embedded_repository',
+    gitDir,
+    containingRepository,
+    ...recoveryData(ctx, 'embedded_repository'),
+  });
+}
+
+/**
  * Resolves `targetPath` via `fs.realpath`, following symlinks and Windows
  * junctions. If the target does not exist yet (e.g., `git_clone`, `git_init`,
  * `git_worktree add`), resolves its nearest existing ancestor and appends the
  * remaining normalized segments.
+ *
+ * `..` collapses lexically first, as git normalizes a pathspec; callers hand
+ * git the returned path, never the one they passed. A path git receives as
+ * written goes through {@link resolvePhysicalPath} instead.
  */
 export async function resolveRealPathNearestAncestor(targetPath: string): Promise<string> {
   const absolute = path.resolve(targetPath);
@@ -224,8 +260,134 @@ export async function assertRepoFilePathsInsideBaseDir(
   }
 }
 
+/**
+ * Resolves `absolutePath` the way the kernel does when git opens it as
+ * written: each component is resolved through symlinks before a following `..`
+ * applies, so `<symlink>/..` names the parent of the symlink's target.
+ * `path.resolve` and WHATWG URL parsing collapse `..` as text first. At the
+ * first component that does not resolve, the rest is appended and collapsed
+ * as text; git cannot open the path through that component either.
+ */
+async function resolvePhysicalPath(absolutePath: string): Promise<string> {
+  const { root } = path.parse(absolutePath);
+  const separators = process.platform === 'win32' ? /[\\/]+/ : /\/+/;
+  const segments = absolutePath
+    .slice(root.length)
+    .split(separators)
+    .filter((segment) => segment !== '' && segment !== '.');
+
+  let current = await fs.realpath(root);
+  for (const [index, segment] of segments.entries()) {
+    if (segment === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, segment);
+    try {
+      current = await fs.realpath(next);
+    } catch {
+      return path.join(next, ...segments.slice(index + 1));
+    }
+  }
+  return current;
+}
+
+const FILE_URL_RE = /^file:\/\//i;
 const REMOTE_SCHEME_RE = /^(?:https?|ssh|git):\/\//i;
 const SCP_STYLE_RE = /^(?:[^@\s/:]+@)?[a-zA-Z0-9._-]+:/;
+
+/** True for a URL git reaches over the network: a remote scheme, or scp-style `host:path`. */
+function isNetworkUrl(url: string): boolean {
+  return (
+    REMOTE_SCHEME_RE.test(url) ||
+    // A Windows drive path (`C:\...`, `C:/...`) is local, not scp-style `host:path`.
+    (!/^[a-zA-Z]:[\\/]/.test(url) && SCP_STYLE_RE.test(url))
+  );
+}
+
+/**
+ * Suffixes git appends, in order, when opening a local repository path:
+ * `enter_repo()` (upload-pack and receive-pack, so fetch, pull, push, and
+ * `file://` clones) and `get_repo_path()` (local-path clones, which also take
+ * a bundle). Whichever candidate exists, and any gitfile one of them is, can
+ * be what git opens, so every candidate is checked.
+ */
+const LOCAL_REPO_SUFFIXES = ['', '/.git', '.git/.git', '.git', '.bundle'] as const;
+
+/** Bytes of a candidate gitfile read: past any `PATH_MAX`, so a longer `gitdir:` target cannot open. */
+const GITFILE_READ_BYTES = 64 * 1024;
+
+/** Every path git may open for the local repository path `absolutePath`, suffixes applied. */
+function localRepoCandidates(absolutePath: string): Set<string> {
+  // enter_repo() strips trailing slashes before appending a suffix; get_repo_path() does not.
+  const stripped = absolutePath.replace(/[\\/]+$/, '') || absolutePath;
+  return new Set(
+    [stripped, absolutePath].flatMap((repoPath) =>
+      LOCAL_REPO_SUFFIXES.map((suffix) => `${repoPath}${suffix}`),
+    ),
+  );
+}
+
+/** `ValidationError` (`invalid_url`): the local URL names no single path git would open as written. */
+function invalidLocalUrl(url: string, problem: string, cause?: unknown): McpError {
+  return validationError(
+    `Local URL "${redactCredentials(url)}" ${problem}`,
+    { reason: 'invalid_url' },
+    cause === undefined ? undefined : { cause },
+  );
+}
+
+/**
+ * The path git opens for a `file://` URL: git percent-decodes the whole URL,
+ * then takes everything from the first `/` after `file://` (connect.c
+ * `parse_connect_url()`). `fileURLToPath` instead drops a `?` query and `#`
+ * fragment and collapses `..`, naming a different directory than git opens.
+ */
+function fileUrlLocalPath(url: string): string {
+  if (/[?#]/.test(url)) {
+    throw invalidLocalUrl(
+      url,
+      'contains a raw "?" or "#", which git reads as part of the path but a URL reader does not; percent-encode it as %3F or %23, or pass an absolute path.',
+    );
+  }
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(url.slice('file://'.length));
+  } catch (error) {
+    throw invalidLocalUrl(url, 'has malformed percent-encoding.', error);
+  }
+  // git leaves `%00` encoded, so a decoded NUL would name a path git never opens.
+  if (decoded.includes('\0')) {
+    throw invalidLocalUrl(url, 'percent-encodes a NUL byte.');
+  }
+  const slash = decoded.indexOf('/');
+  const host = slash === -1 ? decoded : decoded.slice(0, slash);
+  if (slash === -1 || (host !== '' && host.toLowerCase() !== 'localhost')) {
+    throw invalidLocalUrl(
+      url,
+      'has no local path to check against GIT_BASE_DIR; a file:// URL may name no host but localhost.',
+    );
+  }
+  const localPath = decoded.slice(slash);
+  // `file:///C:/repo` names `C:/repo` on Windows.
+  return process.platform === 'win32' && /^\/[a-zA-Z]:/.test(localPath)
+    ? localPath.slice(1)
+    : localPath;
+}
+
+/** The `gitdir:` target of a gitfile at `realPath`, or undefined when it is not one. */
+async function readGitfileTarget(realPath: string): Promise<string | undefined> {
+  const stat = await fs.stat(realPath).catch(() => null);
+  if (!stat?.isFile()) return undefined;
+  const content = await readPrefix(realPath, GITFILE_READ_BYTES);
+  if (content === null || !content.startsWith('gitdir: ')) return undefined;
+  // git strips trailing CR/LF, then reads a C string: it ends at a NUL; embedded newlines stay.
+  const [target = ''] = content
+    .slice(8)
+    .replace(/[\r\n]+$/, '')
+    .split('\0', 1);
+  return target;
+}
 
 /**
  * Enforces `GIT_BASE_DIR` containment on local URLs (`file://...` or local
@@ -233,44 +395,185 @@ const SCP_STYLE_RE = /^(?:[^@\s/:]+@)?[a-zA-Z0-9._-]+:/;
  * `git_pull`, or `git_push`. Network URLs (`https://`, `http://`, `ssh://`,
  * `git://`, scp-style `user@host:path`) pass through unchanged.
  *
+ * git receives the URL as written, so the check judges the path git opens:
+ * parsed as git parses it, resolved as the kernel resolves it, and including
+ * the suffixed repository paths and gitfile targets git tries. A URL git would
+ * read differently than written is refused rather than rewritten.
+ *
  * Attaches no recovery hint, so each tool's declared `outside_base_dir`
  * recovery (which names its URL input) reaches the caller.
  *
  * @throws {McpError} `Forbidden` (`reason: 'outside_base_dir'`) on escape;
- * `ValidationError` (`reason: 'invalid_url'`) for a `file://` URL with no local
- * path, such as one naming a host other than localhost.
+ * `ValidationError` (`reason: 'invalid_url'`) for a URL with no single local
+ * path to check: a `file://` URL naming a host other than localhost or
+ * carrying a raw `?`/`#` or bad percent-encoding, or a path git reads as a
+ * bracketed host or `~` home directory.
  */
 export async function assertLocalUrlInsideBaseDir(url: string, baseCwd?: string): Promise<void> {
-  if (getServerConfig().baseDir === undefined) return;
+  const baseDir = getServerConfig().baseDir;
+  if (baseDir === undefined) return;
 
-  if (/^file:\/\//i.test(url)) {
-    let localPath: string;
-    try {
-      localPath = fileURLToPath(url);
-    } catch (error) {
-      throw validationError(
-        `File URL "${redactCredentials(url)}" has no local path to check against GIT_BASE_DIR.`,
-        { reason: 'invalid_url' },
-        { cause: error },
+  let localPath: string;
+  if (FILE_URL_RE.test(url)) {
+    localPath = fileUrlLocalPath(url);
+  } else if (isNetworkUrl(url)) {
+    return;
+  } else {
+    localPath = url;
+  }
+
+  // git reads a leading `[host]` or a `user@[host]` before the path (connect.c `host_end()`).
+  if (localPath.startsWith('[') || localPath.includes('@[')) {
+    throw invalidLocalUrl(
+      url,
+      'contains "[" where git reads a bracketed host, so git would not open the path as written.',
+    );
+  }
+  // upload-pack and receive-pack expand a leading `~` to a home directory.
+  if (localPath.startsWith('~')) {
+    throw invalidLocalUrl(url, 'starts with "~", which git expands to a home directory.');
+  }
+  // U+FFFD stands in for bytes that were not UTF-8 (remote config is read as UTF-8), which git keeps.
+  if (localPath.includes('\uFFFD')) {
+    throw invalidLocalUrl(
+      url,
+      'is not valid UTF-8, so the path checked may not be the one git opens.',
+    );
+  }
+
+  // Joined as text: path.resolve would collapse `..` before symlinks are followed.
+  const absolutePath = path.isAbsolute(localPath)
+    ? localPath
+    : `${baseCwd ?? process.cwd()}${path.sep}${localPath}`;
+  const candidates = localRepoCandidates(absolutePath);
+
+  const escapes = () =>
+    forbidden(`Local URL "${redactCredentials(url)}" resolves outside GIT_BASE_DIR.`, {
+      reason: 'outside_base_dir',
+      baseDir,
+    });
+  for (const candidate of candidates) {
+    const resolved = await resolvePhysicalPath(candidate);
+    if (!isPathInsideDir(resolved, baseDir)) throw escapes();
+
+    const gitdir = await readGitfileTarget(resolved);
+    if (gitdir === undefined) continue;
+    if (gitdir.includes('\uFFFD')) {
+      throw invalidLocalUrl(url, 'names a gitfile that is not valid UTF-8.');
+    }
+    // A relative target is relative to the gitfile's directory as git named it.
+    const target = path.isAbsolute(gitdir)
+      ? gitdir
+      : `${path.dirname(candidate)}${path.sep}${gitdir}`;
+    if (!isPathInsideDir(await resolvePhysicalPath(target), baseDir)) throw escapes();
+  }
+}
+
+/** git's `url_decode()`: each `%XX` except `%00` becomes its byte; anything else stays as written. */
+function percentDecodeAsGit(text: string): string {
+  const raw = Buffer.from(text, 'utf8');
+  const bytes: number[] = [];
+  for (let i = 0; i < raw.length; i += 1) {
+    const hex = raw.subarray(i + 1, i + 3).toString('latin1');
+    if (raw[i] === 0x25 && /^[0-9a-fA-F]{2}$/.test(hex) && hex !== '00') {
+      bytes.push(Number.parseInt(hex, 16));
+      i += 2;
+    } else {
+      bytes.push(raw[i] as number);
+    }
+  }
+  return Buffer.from(bytes).toString('utf8');
+}
+
+/**
+ * Absolute repository paths git may open for a local URL, before suffixes:
+ * the path as git reads it (a `file://` URL percent-decoded from the first `/`,
+ * whatever host it names), plus the home directory upload-pack and
+ * receive-pack substitute for a leading `~`. Undefined for a network URL.
+ */
+function localUrlRepoPaths(url: string, baseCwd: string): string[] | undefined {
+  let localPath: string;
+  if (FILE_URL_RE.test(url)) {
+    const decoded = percentDecodeAsGit(url.slice('file://'.length));
+    const slash = decoded.indexOf('/');
+    if (slash === -1) return [];
+    localPath = decoded.slice(slash);
+    if (process.platform === 'win32' && /^\/[a-zA-Z]:/.test(localPath)) {
+      localPath = localPath.slice(1);
+    }
+  } else if (isNetworkUrl(url)) {
+    return undefined;
+  } else {
+    localPath = url;
+  }
+  const paths = /^~(?:$|[\\/])/.test(localPath)
+    ? [localPath, `${os.homedir()}${localPath.slice(1)}`]
+    : [localPath];
+  // Joined as text: path.resolve would collapse `..` before symlinks are followed.
+  return paths.map((p) => (path.isAbsolute(p) ? p : `${baseCwd}${path.sep}${p}`));
+}
+
+/**
+ * Refuses a local clone source or remote URL that names an embedded
+ * repository: a git directory inside another repository's working tree, such
+ * as a bare layout a clone delivered as plain files. git would open it with its
+ * own config and hooks, and an `objects/info/alternates` or `commondir` file
+ * there can reach objects and refs elsewhere on disk. Applies with or without
+ * `GIT_BASE_DIR`; network URLs pass. Every path git may open is checked: each
+ * suffixed candidate, and the target of a gitfile among them.
+ *
+ * Attaches no recovery hint, so each tool's declared `embedded_repository`
+ * recovery (which names its URL input) reaches the caller.
+ *
+ * @throws {McpError} `Forbidden` (`reason: 'embedded_repository'`).
+ */
+export async function assertLocalUrlNotEmbedded(url: string, baseCwd?: string): Promise<void> {
+  const repoPaths = localUrlRepoPaths(url, baseCwd ?? process.cwd());
+  if (repoPaths === undefined) return;
+
+  for (const candidate of new Set(repoPaths.flatMap((p) => [...localRepoCandidates(p)]))) {
+    const resolved = await resolvePhysicalPath(candidate);
+    let gitDir: string | undefined;
+    if (await isGitDirectory(resolved)) {
+      gitDir = resolved;
+    } else {
+      const target = await readGitfileTarget(resolved);
+      if (target === undefined) continue;
+      // A relative target is relative to the gitfile's directory as git named it.
+      const targetPath = await resolvePhysicalPath(
+        path.isAbsolute(target) ? target : `${path.dirname(candidate)}${path.sep}${target}`,
+      );
+      if (!(await isGitDirectory(targetPath))) continue;
+      gitDir = targetPath;
+    }
+
+    const containingRepository = await findContainingRepository(gitDir);
+    if (containingRepository !== null) {
+      throw embeddedRepository(
+        `Local URL "${redactCredentials(url)}" names "${gitDir}", a git directory inside the working tree of "${containingRepository}"; git would apply its config and hooks, so it is refused.`,
+        gitDir,
+        containingRepository,
       );
     }
-    await assertPathInsideBaseDir(localPath);
-    return;
   }
+}
 
-  if (REMOTE_SCHEME_RE.test(url)) {
-    return;
+/**
+ * Asserts that a bare repository created at `target` (a real path, existing or
+ * not) would sit in no other repository's working tree, where the server
+ * would refuse to open it afterwards.
+ *
+ * @throws {McpError} `Forbidden` (`reason: 'embedded_repository'`).
+ */
+export async function assertBareTargetOutsideWorkingTrees(target: string): Promise<void> {
+  const containingRepository = await findContainingRepository(target);
+  if (containingRepository !== null) {
+    throw embeddedRepository(
+      `A bare repository at "${target}" would sit inside the working tree of "${containingRepository}", where the server never opens a repository.`,
+      target,
+      containingRepository,
+    );
   }
-
-  // Distinguish Windows drive letter paths (`C:\...`, `C:/...`) from scp-style `host:path`.
-  const isWindowsDrive = /^[a-zA-Z]:[\\/]/.test(url);
-  if (!isWindowsDrive && SCP_STYLE_RE.test(url)) {
-    return;
-  }
-
-  const resolvedLocalPath =
-    baseCwd !== undefined && !path.isAbsolute(url) ? path.resolve(baseCwd, url) : url;
-  await assertPathInsideBaseDir(resolvedLocalPath);
 }
 
 /** Reads the session repository pointer for this connection, or `null` if unset. */
@@ -366,26 +669,47 @@ export async function normalizeRepositoryRoot(
  * Asks git which repository contains `realDir`: the git dir as the root of a
  * bare repository, else `--show-toplevel` (the git dir itself when run inside
  * it). Returns null when `realDir` is not inside a repository.
+ *
+ * Before git runs, refuses a git directory that discovery would open as a bare
+ * repository from inside another repository's working tree, since git would
+ * apply its config. One outside every working tree is probed at its own root,
+ * where the runner names it explicitly (`--bare`).
+ *
+ * @throws {McpError} `Forbidden` (`reason: 'embedded_repository'`).
  */
 async function probeRepository(realDir: string, ctx?: Context): Promise<RepoLocation | null> {
+  const implicitGitDir = await findImplicitGitDir(realDir);
+  if (implicitGitDir !== null) {
+    const containingRepository = await findContainingRepository(implicitGitDir);
+    if (containingRepository !== null) {
+      throw embeddedRepository(
+        `"${implicitGitDir}" is a git directory inside the working tree of "${containingRepository}"; its config could name programs for git to run, so it is not opened.`,
+        implicitGitDir,
+        containingRepository,
+        ctx,
+      );
+    }
+  }
+  const probeDir = implicitGitDir ?? realDir;
+
   const runner = getGitRunner();
   const probe = await runner.exec(
     ['rev-parse', '--is-bare-repository', '--git-dir'],
-    { cwd: realDir, allowNonZeroExit: [128] },
+    { cwd: probeDir, allowNonZeroExit: [128] },
     ctx,
   );
   if (probe.exitCode !== 0) return null;
 
   // Split on line terminators only: a path can begin or end with spaces.
   const [isBare, rawGitDir = '.git'] = probe.stdout.split(/\r?\n/).filter(Boolean);
-  const gitDir = await resolveRealPathNearestAncestor(path.resolve(realDir, rawGitDir));
+  const gitDir = await resolveRealPathNearestAncestor(path.resolve(probeDir, rawGitDir));
   if (isBare === 'true') {
     return { root: gitDir, gitDir, bare: true };
   }
 
   const topLevel = await runner.exec(
     ['rev-parse', '--show-toplevel'],
-    { cwd: realDir, allowNonZeroExit: [128] },
+    { cwd: probeDir, allowNonZeroExit: [128] },
     ctx,
   );
   const topLevelPath = topLevel.stdout.replace(/\r?\n$/, '');

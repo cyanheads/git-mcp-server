@@ -84,6 +84,14 @@ export const gitInitTool = tool('git_init', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'bare is true and the target sits inside the working tree of another repository.',
+      recovery:
+        'Choose a path outside every working tree for a bare repository, or omit bare to create a normal one.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'path_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The parent directory of the target path does not exist.',

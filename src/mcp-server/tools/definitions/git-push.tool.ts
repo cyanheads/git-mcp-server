@@ -263,9 +263,17 @@ export const gitPushTool = tool('git_push', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The repository path, or a local URL configured on the target remote, names a git directory inside the working tree of another repository.',
+      recovery:
+        "Re-point the remote with git_remote { mode: 'set-url' } to a repository outside every other working tree, or push to another remote.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_url',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'With GIT_BASE_DIR set, a file:// URL configured on the target remote has no local path to check, as when it names a host other than localhost.',
+      when: 'With GIT_BASE_DIR set, a local URL configured on the target remote has no single path to check: a file:// URL naming a host other than localhost or carrying a raw ? or #, or a path git reads as a bracketed host or ~ home directory.',
       recovery:
         "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host.",
       thrownBy: 'service',

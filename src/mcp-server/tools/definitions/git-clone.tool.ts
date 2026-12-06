@@ -142,9 +142,17 @@ export const gitCloneTool = tool('git_clone', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The local clone source is a git directory inside the working tree of another repository, or bare or mirror would create one there.',
+      recovery:
+        'Clone from a repository outside every other working tree, and choose a bare destination outside them too.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_url',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'With GIT_BASE_DIR set, a file:// source URL has no local path to check, as when it names a host other than localhost.',
+      when: 'With GIT_BASE_DIR set, a local source URL has no single path to check: a file:// URL naming a host other than localhost or carrying a raw ? or #, or a path git reads as a bracketed host.',
       recovery: 'Pass the source as an absolute path or a file:/// URL with no host.',
       thrownBy: 'service',
     },

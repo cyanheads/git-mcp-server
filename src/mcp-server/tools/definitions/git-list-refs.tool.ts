@@ -237,6 +237,14 @@ export const gitListRefsTool = tool('git_list_refs', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'invalid_combination',
       code: JsonRpcErrorCode.ValidationError,
       when: 'One or more supplied fields do not apply to the chosen kind (data.fields).',

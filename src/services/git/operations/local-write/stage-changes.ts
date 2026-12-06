@@ -7,6 +7,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner, redactCredentials, withRepoWriteLock } from '../../git-runner.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { ResolvedRepo, StatusEntry } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -38,6 +39,7 @@ export async function stageChanges(
       reason: 'paths_or_patch_required',
     });
   }
+  assertWorkingTree(repo, 'Staging');
 
   const runner = getGitRunner();
 

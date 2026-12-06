@@ -1,7 +1,8 @@
 /**
  * @fileoverview `git_init` domain operation: initializes (or safely
  * re-initializes) a repository after parent-directory and `GIT_BASE_DIR`
- * containment checks, with an initial-branch fallback for git 2.24–2.27,
+ * containment checks (a bare one only outside every working tree), with an
+ * initial-branch fallback for git 2.24–2.27,
  * optionally activating it as the session working directory.
  * @module services/git/operations/remote/init-repository
  */
@@ -15,6 +16,7 @@ import { getServerConfig } from '@/config/server-config.js';
 import { getGitRunner } from '../../git-runner.js';
 import { pathExists } from '../../path-exists.js';
 import {
+  assertBareTargetOutsideWorkingTrees,
   assertPathInsideBaseDir,
   hasSessionStorage,
   setSessionWorkingDir,
@@ -68,6 +70,7 @@ export async function initRepository(
   const resolvedTarget = await assertPathInsideBaseDir(
     baseDir === undefined ? input.path : path.resolve(baseDir, input.path),
   );
+  if (isBare) await assertBareTargetOutsideWorkingTrees(resolvedTarget);
 
   const targetStat = await statIfPresent(resolvedTarget);
   if (targetStat !== null && !targetStat.isDirectory()) {

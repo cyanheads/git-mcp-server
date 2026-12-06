@@ -1,7 +1,8 @@
 /**
  * @fileoverview Real-git tests for working-directory resolution (4-step chain
  * across stdio, stateful HTTP, sessionless HTTP, client roots, and launch
- * directory) and `GIT_BASE_DIR` realpath containment.
+ * directory) and `GIT_BASE_DIR` realpath containment, including the local
+ * clone sources and remote URLs git opens.
  * @module tests/services/working-directory-and-containment.test
  */
 
@@ -14,6 +15,10 @@ import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/t
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getLaunchCwd, initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
+import { cloneRepository } from '@/services/git/operations/remote/clone-repository.js';
+import { fetchRemote } from '@/services/git/operations/remote/fetch-remote.js';
+import { manageRemote } from '@/services/git/operations/remote/manage-remote.js';
+import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
 import {
   assertLocalUrlInsideBaseDir,
   assertPathInsideBaseDir,
@@ -438,6 +443,229 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
       await expect(normalizeRepositoryRoot(containedSubdir, ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
+      });
+    });
+
+    describe('local clone sources and remote URLs are judged by the path git opens', () => {
+      const forbidden = { code: JsonRpcErrorCode.Forbidden, data: { reason: 'outside_base_dir' } };
+      const invalidUrl = {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_url' },
+      };
+
+      /**
+       * A GIT_BASE_DIR holding `link-out`, a symlink to a sibling outside directory
+       * that holds `src.git` (cloned from `source`) and an empty `push-target.git`.
+       */
+      async function makeEscapeFixture() {
+        const baseDir = await makeDir('git-mcp-base-urlgit-');
+        const outsideDir = await makeDir('git-mcp-outside-urlgit-');
+        const source = await makeRepo({ parentDir: outsideDir, prefix: 'src-' });
+        runGitSync(outsideDir, ['clone', '--bare', source.dir, 'src.git']);
+        runGitSync(outsideDir, ['init', '--bare', '-b', 'main', 'push-target.git']);
+        await fs.symlink(outsideDir, path.join(baseDir, 'link-out'));
+        initServerConfig({ GIT_BASE_DIR: baseDir });
+        return { baseDir, outsideDir, outsideName: path.basename(outsideDir), source };
+      }
+
+      function clone(url: string, dest: string) {
+        return cloneRepository({ url, path: dest, setWorkingDir: false }, createMockContext());
+      }
+
+      it('git_clone refuses a file:// URL whose # or ? git reads as part of the path', async () => {
+        const { baseDir, outsideName } = await makeEscapeFixture();
+
+        for (const [char, dest] of [
+          ['#', 'stolen-hash'],
+          ['?', 'stolen-query'],
+        ] as const) {
+          await fs.mkdir(path.join(baseDir, `evil${char}`));
+          await expect(
+            clone(`file://${baseDir}/evil${char}/../../${outsideName}/src.git`, dest),
+          ).rejects.toMatchObject(invalidUrl);
+          await expect(fs.stat(path.join(baseDir, dest))).rejects.toMatchObject({ code: 'ENOENT' });
+        }
+      });
+
+      it('git_clone refuses a symlink followed by .. that leaves GIT_BASE_DIR, as a path and a file:// URL', async () => {
+        const { baseDir, outsideDir, outsideName } = await makeEscapeFixture();
+        const viaLink = `${baseDir}/link-out/../${outsideName}/src.git`;
+
+        await expect(clone(viaLink, 'stolen-path')).rejects.toMatchObject(forbidden);
+        await expect(clone(`file://${viaLink}`, 'stolen-url')).rejects.toMatchObject(forbidden);
+
+        // Controls refused before this change stay refused.
+        await expect(clone(path.join(outsideDir, 'src.git'), 'ctl-outside')).rejects.toMatchObject(
+          forbidden,
+        );
+        await expect(
+          clone(path.join(baseDir, 'link-out', 'src.git'), 'ctl-link'),
+        ).rejects.toMatchObject(forbidden);
+        expect((await fs.readdir(baseDir)).sort()).toEqual(['link-out']);
+      });
+
+      it('git_clone refuses a bracketed-host form, a repository-name suffix, and a gitfile that reach outside', async () => {
+        const { baseDir, outsideDir, source } = await makeEscapeFixture();
+
+        // git reads `@[...]` as a bracketed host and opens the path after it.
+        await expect(
+          clone(`file://${baseDir}/x@[y]${outsideDir}/src.git`, 'stolen-bracket'),
+        ).rejects.toMatchObject(invalidUrl);
+
+        // With `<path>` missing, git opens `<path>.git`.
+        await fs.symlink(path.join(outsideDir, 'src.git'), path.join(baseDir, 'alias.git'));
+        await expect(clone(`${baseDir}/alias`, 'stolen-suffix')).rejects.toMatchObject(forbidden);
+
+        // A gitfile sends git to the repository it names.
+        await fs.mkdir(path.join(baseDir, 'pointer'));
+        await fs.writeFile(
+          path.join(baseDir, 'pointer', '.git'),
+          `gitdir: ${path.join(source.dir, '.git')}\n`,
+        );
+        await expect(clone(`${baseDir}/pointer`, 'stolen-gitfile')).rejects.toMatchObject(
+          forbidden,
+        );
+        await expect(
+          clone(`file://${baseDir}/pointer`, 'stolen-gitfile-url'),
+        ).rejects.toMatchObject(forbidden);
+      });
+
+      it('git_remote add and git_push refuse both forms, and nothing is pushed outside', async () => {
+        const { baseDir, outsideDir, outsideName } = await makeEscapeFixture();
+        await fs.mkdir(path.join(baseDir, 'evil#'));
+        const inside = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+        const ctx = createMockContext();
+        const hashUrl = `file://${baseDir}/evil#/../../${outsideName}/push-target.git`;
+        const linkUrl = `${baseDir}/link-out/../${outsideName}/push-target.git`;
+
+        await expect(
+          manageRemote({ path: inside.dir, mode: 'add', name: 'w1', url: hashUrl }, ctx),
+        ).rejects.toMatchObject(invalidUrl);
+        await expect(
+          manageRemote({ path: inside.dir, mode: 'add', name: 'w2', url: linkUrl }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        expect(inside.git(['remote']).trim()).toBe('');
+
+        // The same URLs configured outside the server are refused at push time.
+        inside.git(['remote', 'add', 'w1', hashUrl]);
+        inside.git(['remote', 'add', 'w2', linkUrl]);
+        await expect(
+          manageRemote({ path: inside.dir, mode: 'set-url', name: 'w1', url: linkUrl }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        await expect(
+          pushRemote({ path: inside.dir, remote: 'w1', branch: 'main' }, ctx),
+        ).rejects.toMatchObject(invalidUrl);
+        await expect(
+          pushRemote({ path: inside.dir, remote: 'w2', branch: 'main' }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        expect(runGitSync(path.join(outsideDir, 'push-target.git'), ['for-each-ref'])).toBe('');
+      });
+
+      it('keeps accepting local URLs inside GIT_BASE_DIR, .. segments that stay inside included', async () => {
+        const { baseDir, source } = await makeEscapeFixture();
+        const sourceHead = source.git(['rev-parse', 'HEAD']).trim();
+        runGitSync(baseDir, ['clone', '--bare', source.dir, 'src-in.git']);
+        await fs.mkdir(path.join(baseDir, 'inner'));
+        await fs.mkdir(path.join(baseDir, 'dir#name'));
+        runGitSync(baseDir, ['clone', '--bare', source.dir, path.join('dir#name', 'src.git')]);
+
+        for (const [url, dest] of [
+          [`${baseDir}/inner/../src-in.git`, 'clone-path'],
+          [`file://${baseDir}/inner/../src-in.git`, 'clone-file-url'],
+          [`${baseDir}/dir#name/src.git`, 'clone-hash-path'],
+          [`file://${baseDir}/dir%23name/src.git`, 'clone-encoded-hash'],
+        ] as const) {
+          const result = await clone(url, dest);
+          expect(result.root).toBe(path.join(baseDir, dest));
+          expect(result.head).toBe(sourceHead);
+        }
+
+        runGitSync(baseDir, ['init', '--bare', '-b', 'main', 'push-in.git']);
+        const inside = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+        const ctx = createMockContext();
+        await manageRemote(
+          { path: inside.dir, mode: 'add', name: 'in', url: `${baseDir}/inner/../push-in.git` },
+          ctx,
+        );
+        await pushRemote({ path: inside.dir, remote: 'in', branch: 'main' }, ctx);
+        expect(runGitSync(path.join(baseDir, 'push-in.git'), ['rev-parse', 'main']).trim()).toBe(
+          inside.git(['rev-parse', 'HEAD']).trim(),
+        );
+      });
+
+      it('git_fetch and git_push check the URL a url.<base>.insteadOf rewrite produces', async () => {
+        const { baseDir, outsideDir } = await makeEscapeFixture();
+        const inside = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+        const ctx = createMockContext();
+        const outsideTarget = path.join(outsideDir, 'push-target.git');
+
+        // Configured outside the server: an in-base URL that git rewrites to an outside repository.
+        inside.git(['remote', 'add', 'r', `${baseDir}/alias-target.git`]);
+        inside.git(['config', `url.${outsideTarget}.insteadOf`, `${baseDir}/alias-target.git`]);
+        await expect(
+          pushRemote({ path: inside.dir, remote: 'r', branch: 'main' }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        await expect(fetchRemote({ path: inside.dir, remote: 'r' }, ctx)).rejects.toMatchObject(
+          forbidden,
+        );
+
+        // pushInsteadOf, and an empty prefix, which matches every URL.
+        inside.git(['config', '--unset', `url.${outsideTarget}.insteadOf`]);
+        inside.git(['remote', 'add', 'net', 'https://example.invalid/repo.git']);
+        inside.git(['config', `url.${outsideDir}/.pushInsteadOf`, 'https://example.invalid/']);
+        await expect(
+          pushRemote({ path: inside.dir, remote: 'net', branch: 'main' }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        inside.git(['config', '--unset', `url.${outsideDir}/.pushInsteadOf`]);
+        inside.git(['config', `url.${outsideTarget}.insteadOf`, '']);
+        await expect(
+          pushRemote({ path: inside.dir, remote: 'net', branch: 'main' }, ctx),
+        ).rejects.toMatchObject(forbidden);
+        expect(runGitSync(outsideTarget, ['for-each-ref'])).toBe('');
+
+        // A rewrite that stays inside is followed.
+        inside.git(['config', '--unset', `url.${outsideTarget}.insteadOf`]);
+        runGitSync(baseDir, ['init', '--bare', '-b', 'main', 'push-in.git']);
+        inside.git([
+          'config',
+          `url.${baseDir}/push-in.git.insteadOf`,
+          `${baseDir}/alias-target.git`,
+        ]);
+        await pushRemote({ path: inside.dir, remote: 'r', branch: 'main' }, ctx);
+        expect(runGitSync(path.join(baseDir, 'push-in.git'), ['rev-parse', 'main']).trim()).toBe(
+          inside.git(['rev-parse', 'HEAD']).trim(),
+        );
+      });
+
+      it('refuses configured local remote URLs git reads as a bracketed host or a home directory', async () => {
+        const baseDir = await makeDir('git-mcp-base-urlforms-');
+        const repo = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+        initServerConfig({ GIT_BASE_DIR: baseDir });
+
+        // Relative URLs reach these checks only from remote config set outside the server.
+        for (const url of ['~/repo.git', '~root/repo.git', '[x]/repo.git', `${baseDir}/a@[b]/c`]) {
+          await expect(assertLocalUrlInsideBaseDir(url, repo.dir)).rejects.toMatchObject(
+            invalidUrl,
+          );
+        }
+        for (const url of [`file://${baseDir}/a%00b`, `file://${baseDir}/%zz`]) {
+          await expect(assertLocalUrlInsideBaseDir(url)).rejects.toMatchObject(invalidUrl);
+        }
+        await expect(assertLocalUrlInsideBaseDir('../sibling', repo.dir)).resolves.toBeUndefined();
+      });
+
+      it('reads a gitfile target as git does, ending at a NUL byte', async () => {
+        const { baseDir, source } = await makeEscapeFixture();
+        const outsideGitDir = path.join(source.dir, '.git');
+        // Past the NUL, `..` segments climb back to a path inside the base; git never reads them.
+        const climb = '../'.repeat(outsideGitDir.split('/').length - 1);
+        await fs.writeFile(
+          path.join(baseDir, 'nul-pointer'),
+          `gitdir: ${outsideGitDir}\0/${climb}${baseDir.slice(1)}/x\n`,
+        );
+        await expect(assertLocalUrlInsideBaseDir(`${baseDir}/nul-pointer`)).rejects.toMatchObject(
+          forbidden,
+        );
       });
     });
   });

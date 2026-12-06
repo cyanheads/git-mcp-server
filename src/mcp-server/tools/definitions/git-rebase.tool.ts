@@ -173,6 +173,14 @@ export const gitRebaseTool = tool('git_rebase', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
@@ -208,6 +216,14 @@ export const gitRebaseTool = tool('git_rebase', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The upstream or onto ref did not resolve.',
       recovery: "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'no_commits',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Mode start was called on a branch with no commits yet, so there is nothing to replay.',
+      recovery:
+        'Make a first commit on this branch with git_commit; a branch with no commits has nothing to rebase.',
       thrownBy: 'service',
     },
     {

@@ -175,6 +175,22 @@ export const gitDiffTool = tool('git_diff', {
       thrownBy: 'service',
     },
     {
+      reason: 'embedded_repository',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The path resolves to a bare repository or git directory inside the working tree of another repository, whose config could name programs for git to run.',
+      recovery:
+        'Use the containing repository in data.containingRepository instead, or move the embedded repository outside every working tree.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, and the comparison reads the working tree or the index (no head).',
+      recovery:
+        'Pass both base and head to compare two commits, or pass path naming a non-bare clone or linked worktree of the repository.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'outside_repository',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A paths entry resolves outside the repository.',

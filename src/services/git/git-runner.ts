@@ -1,7 +1,8 @@
 /**
  * @fileoverview Safe `git` child-process execution engine: startup version
  * probe (git >= 2.24), per-subcommand flag allow-list, credential redaction,
- * environment overlay and server-supplied `-c` config, stdout byte cap and
+ * environment overlay and server-supplied `-c` config (`safe.bareRepository=explicit`
+ * on every call, `--bare` for a standalone bare root), stdout byte cap and
  * opt-in prefix reads, process-group SIGTERM/SIGKILL cancellation and timeout
  * handling, per-root in-process write serialization, cross-process lock
  * contention retry, and `LC_ALL=C` stderr classification.
@@ -24,6 +25,7 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { spawn } from 'cross-spawn';
 import { getServerConfig } from '@/config/server-config.js';
+import { isStandaloneGitDirectory } from './repository-layout.js';
 import type { GitRunOptions, GitRunResult, GitVersionInfo } from './types.js';
 
 const MIN_GIT_MAJOR = 2;
@@ -1070,9 +1072,16 @@ export class GitRunner {
     const safeArgs = ensureDiffSafetyFlags(args);
     validateGitArgs(safeArgs);
     const subcommand = safeArgs[0] ?? 'git';
+    /**
+     * `safe.bareRepository=explicit` stops git discovering a bare repository on its
+     * own, so a standalone bare root (or a repository's own `.git`) runs with
+     * `--bare`, which names the working directory as the git directory explicitly.
+     */
+    const globalArgs =
+      options.cwd !== undefined && (await isStandaloneGitDirectory(options.cwd)) ? ['--bare'] : [];
 
     for (let attempt = 0; ; attempt += 1) {
-      const result = await this.spawnOnce(safeArgs, options, ctx);
+      const result = await this.spawnOnce(safeArgs, options, ctx, globalArgs);
       if (result.exitCode === 0) return result;
 
       const heldLock = options.isWrite ? heldLockFile(result.stderr) : undefined;
@@ -1153,11 +1162,16 @@ export class GitRunner {
     return env;
   }
 
-  /** Spawns a single `git` child process with timeout, abort, and buffer enforcement. */
+  /**
+   * Spawns a single `git` child process with timeout, abort, and buffer
+   * enforcement. `globalArgs` go between the server's `-c` config and the
+   * subcommand.
+   */
   private spawnOnce(
     args: readonly string[],
     options: GitRunOptions,
     ctx?: Context,
+    globalArgs: readonly string[] = [],
   ): Promise<GitRunResult> {
     const serverConfig = getServerConfig();
     const timeoutMs = options.timeoutMs ?? serverConfig.maxCommandTimeoutMs;
@@ -1177,13 +1191,19 @@ export class GitRunner {
     if (subcommand === 'log' || subcommand === 'show' || subcommand === 'reflog') {
       configArgs.push('-c', 'log.showSignature=false');
     }
+    /**
+     * git never opens a bare repository it merely discovers: a bare layout committed
+     * inside a working tree would otherwise apply its own config, which can name
+     * programs to run. Last, so no override can relax it; git < 2.38 ignores it.
+     */
+    configArgs.push('-c', 'safe.bareRepository=explicit');
 
     if (ctx?.signal.aborted) {
       return Promise.reject(requestCancelled(`Git ${subcommand} cancelled before launch.`));
     }
 
     return new Promise<GitRunResult>((resolve, reject) => {
-      const child = spawn('git', [...configArgs, ...args], {
+      const child = spawn('git', [...configArgs, ...globalArgs, ...args], {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         env: this.buildEnv(options),
         stdio: ['pipe', 'pipe', 'pipe'],
