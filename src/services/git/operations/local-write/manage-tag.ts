@@ -176,7 +176,12 @@ export async function manageTag(
           if (force) args.push('-f');
 
           if (msgFilePath !== undefined) {
-            if (!signingFlags.includes('-s')) {
+            /**
+             * `-F` alone makes an annotated tag. An explicit `-a` would override
+             * `tag.forceSignAnnotated`, which in turn overrides `--no-sign`, so
+             * `-a` rides only with `--no-sign` to keep that tag unsigned.
+             */
+            if (isExplicitNoSign) {
               args.push('-a');
             }
             args.push(...signingFlags, '-F', msgFilePath);

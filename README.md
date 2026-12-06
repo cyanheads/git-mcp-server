@@ -377,7 +377,7 @@ Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git
 | Variable | Description | Default |
 |:---|:---|:---|
 | `GIT_BASE_DIR` | Confine all git operations and paths inside this directory tree (symlinks resolved via `realpath`; relative paths resolve against the launch directory at startup). | unset |
-| `GIT_SIGN_COMMITS` | Commit and tag signing policy: unset follows git config (`commit.gpgSign`, `tag.gpgSign`, failure throws `signing_failed`); `true` forces signing with unsigned fallback (`signingWarning`); `false` disables signing. | unset |
+| `GIT_SIGN_COMMITS` | Commit and tag signing policy: unset follows git config (`commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, failure throws `signing_failed`); `true` forces signing with unsigned fallback (`signingWarning`); `false` disables signing. | unset |
 | `GIT_AUTHOR_NAME` | Override git author name. Aliases: `GIT_USERNAME`, `GIT_USER`. Falls back to git config. | git config |
 | `GIT_AUTHOR_EMAIL` | Override git author email. Aliases: `GIT_EMAIL`, `GIT_USER_EMAIL`. Falls back to git config. | git config |
 | `GIT_COMMITTER_NAME` | Override git committer name. Falls back to `GIT_USERNAME` / `GIT_USER`, then git config (`GIT_AUTHOR_NAME` does not fill committer). | git config |

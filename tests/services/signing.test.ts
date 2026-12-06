@@ -647,4 +647,77 @@ describe('SSH signing matrix across all commit/tag-creating operations', () => {
       expect(hasCommitGpgSig(rebasePair.local, pullRebase.head ?? '')).toBe(false);
     });
   });
+
+  describe('tag.forceSignAnnotated (git config signs annotated tags only)', () => {
+    async function makeForceSignAnnotatedRepo(keyPath: string): Promise<TempGitRepo> {
+      const repo = await makeRepo();
+      configureSshSigning(repo, keyPath, { commitSign: false, tagSign: false });
+      repo.git(['config', 'tag.forceSignAnnotated', 'true']);
+      return repo;
+    }
+
+    it('signs an annotated tag and leaves a lightweight tag lightweight when GIT_SIGN_COMMITS is unset', async () => {
+      initServerConfig({});
+      const ctx = createMockContext();
+      const repo = await makeForceSignAnnotatedRepo(sshKeyPath);
+      const resolved = toResolvedRepo(repo);
+
+      const annotated = await manageTag(
+        resolved,
+        { mode: 'create', name: 'v1.0.0', message: 'Release' },
+        ctx,
+      );
+      expect(annotated.tag).toMatchObject({ annotated: true, signed: true });
+      expect(annotated.signingWarning).toBeUndefined();
+      expect(hasTagSshSig(repo, 'v1.0.0')).toBe(true);
+
+      const lightweight = await manageTag(resolved, { mode: 'create', name: 'v1-light' }, ctx);
+      expect(lightweight.tag).toMatchObject({ annotated: false, signed: false });
+    });
+
+    it('throws signing_failed when the setting asks for a signature the key cannot make, with GIT_SIGN_COMMITS unset', async () => {
+      initServerConfig({});
+      const repo = await makeForceSignAnnotatedRepo(brokenKeyPath);
+
+      await expect(
+        manageTag(
+          toResolvedRepo(repo),
+          { mode: 'create', name: 'v-fail', message: 'should fail' },
+          createMockContext(),
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ConfigurationError,
+        data: { reason: 'signing_failed' },
+      });
+      expect(repo.git(['tag', '--list'])).toBe('');
+    });
+
+    it('creates an unsigned annotated tag when GIT_SIGN_COMMITS=false', async () => {
+      initServerConfig({ GIT_SIGN_COMMITS: 'false' });
+      const repo = await makeForceSignAnnotatedRepo(sshKeyPath);
+
+      const res = await manageTag(
+        toResolvedRepo(repo),
+        { mode: 'create', name: 'v-unsigned', message: 'Unsigned' },
+        createMockContext(),
+      );
+      expect(res.tag).toMatchObject({ annotated: true, signed: false });
+      expect(res.signingWarning).toBeUndefined();
+      expect(hasTagSshSig(repo, 'v-unsigned')).toBe(false);
+    });
+
+    it('falls back to an unsigned annotated tag when GIT_SIGN_COMMITS=true and signing fails', async () => {
+      initServerConfig({ GIT_SIGN_COMMITS: 'true' });
+      const repo = await makeForceSignAnnotatedRepo(brokenKeyPath);
+
+      const res = await manageTag(
+        toResolvedRepo(repo),
+        { mode: 'create', name: 'v-fallback', message: 'Fallback' },
+        createMockContext(),
+      );
+      expect(res.tag).toMatchObject({ annotated: true, signed: false });
+      expect(res.signingWarning).toBeTruthy();
+      expect(hasTagSshSig(repo, 'v-fallback')).toBe(false);
+    });
+  });
 });

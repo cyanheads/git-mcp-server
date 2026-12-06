@@ -35,7 +35,8 @@ const SIGNATURE_HEADER_RE = /^gpgsig(?:-sha256)? /m;
 
 /**
  * Selects signing flags according to `GIT_SIGN_COMMITS`:
- * - unset: pass no flags — git config (`commit.gpgSign`, `tag.gpgSign`) decides
+ * - unset: pass no flags — git config (`commit.gpgSign`, `tag.gpgSign`,
+ *   `tag.forceSignAnnotated`) decides
  * - `true`: force signing (`--gpg-sign` / `-s`) with unsigned fallback on failure
  * - `false`: disable signing (`--no-gpg-sign` / `--no-sign`)
  */
