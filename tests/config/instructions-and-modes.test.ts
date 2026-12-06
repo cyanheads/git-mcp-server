@@ -203,7 +203,7 @@ describe('GIT_READ_ONLY tool gating and read-only behavior', () => {
 
     const text = getText(res.content);
     expect(text).toContain('read-only mode');
-    expect(text).toContain(`Repository: ${repo.dir}`);
+    expect(text).toContain(`**Repository:** \`${repo.dir}\``);
   });
 });
 

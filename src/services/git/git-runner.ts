@@ -1,9 +1,10 @@
 /**
  * @fileoverview Safe `git` child-process execution engine: startup version
  * probe (git >= 2.24), per-subcommand flag allow-list, credential redaction,
- * environment overlay, stdout byte cap, process-group SIGTERM/SIGKILL
- * cancellation and timeout handling, per-root in-process write serialization,
- * cross-process lock contention retry, and `LC_ALL=C` stderr classification.
+ * environment overlay and server-supplied `-c` config, stdout byte cap and
+ * opt-in prefix reads, process-group SIGTERM/SIGKILL cancellation and timeout
+ * handling, per-root in-process write serialization, cross-process lock
+ * contention retry, and `LC_ALL=C` stderr classification.
  * @module services/git/git-runner
  */
 
@@ -34,27 +35,42 @@ const READ_KILL_GRACE_MS = 2_000;
 const WRITE_KILL_GRACE_MS = 10_000;
 const LOCK_RETRY_DELAYS_MS = [200, 350, 450] as const;
 
-/** Flags always enforced on diff/patch commands to block external drivers and ANSI escapes. */
-export const DIFF_SAFE_FLAGS = ['--no-ext-diff', '--no-textconv', '--color=never'] as const;
+/**
+ * Flags always enforced on diff/patch commands: no external drivers, no ANSI escapes, and
+ * the `a/` / `b/` header prefixes the patch parser reads, whatever `diff.noprefix` or
+ * `diff.mnemonicPrefix` the user's git config sets.
+ */
+const DIFF_SAFE_FLAGS = [
+  '--no-ext-diff',
+  '--no-textconv',
+  '--color=never',
+  '--src-prefix=a/',
+  '--dst-prefix=b/',
+] as const;
 
 const DIFF_SAFE_SUBCOMMANDS: ReadonlySet<string> = new Set(['diff', 'log', 'show']);
 
 /** Flag rules allowed for a single git subcommand. */
 interface SubcommandFlagPolicy {
   exact: ReadonlySet<string>;
+  /**
+   * Flags whose next argv token is a server-supplied value (a message, a temp-file
+   * path, a mainline number) that is passed through without the flag check, since
+   * a message may legitimately begin with `-`.
+   */
+  opaqueValueFlags?: ReadonlySet<string>;
   prefixes?: readonly string[];
-  valueNextFlags?: ReadonlySet<string>;
 }
 
 function policy(
   exact: readonly string[],
   prefixes?: readonly string[],
-  valueNextFlags?: readonly string[],
+  opaqueValueFlags?: readonly string[],
 ): SubcommandFlagPolicy {
   return {
     exact: new Set(exact),
     ...(prefixes !== undefined ? { prefixes } : {}),
-    ...(valueNextFlags !== undefined ? { valueNextFlags: new Set(valueNextFlags) } : {}),
+    ...(opaqueValueFlags !== undefined ? { opaqueValueFlags: new Set(opaqueValueFlags) } : {}),
   };
 }
 
@@ -67,7 +83,7 @@ function policy(
 export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPolicy>> = {
   add: policy(['-u', '--update', '-f', '--force', '-A', '--all', '--']),
   apply: policy(['--cached', '--check', '--recount', '--unidiff-zero', '--']),
-  blame: policy(['--porcelain', '-w', '-L', '--'], undefined, ['-L']),
+  blame: policy(['--porcelain', '-w', '-L', '--']),
   branch: policy(
     [
       '--force',
@@ -106,7 +122,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--',
     ],
     ['--strategy=', '--strategy-option='],
-    ['-m', '--mainline', '-s', '-X'],
+    ['-m'],
   ),
   clean: policy(['-n', '--dry-run', '-f', '--force', '-d', '-x', '-X', '--']),
   clone: policy(
@@ -121,7 +137,6 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--',
     ],
     ['--depth='],
-    ['--branch', '-b'],
   ),
   commit: policy(
     [
@@ -141,7 +156,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     ['--file=', '--message=', '--fixup=', '--squash=', '--author='],
     ['-F'],
   ),
-  'commit-tree': policy(['-p', '-m', '-F', '--'], undefined, ['-p', '-m', '-F']),
+  'commit-tree': policy(['-p', '-m', '-F', '--'], undefined, ['-m', '-F']),
   config: policy([
     '-z',
     '--get-regexp',
@@ -155,9 +170,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
   ]),
   diff: policy(
     [
-      '--no-ext-diff',
-      '--no-textconv',
-      '--color=never',
+      ...DIFF_SAFE_FLAGS,
       '--numstat',
       '--name-status',
       '--name-only',
@@ -190,12 +203,10 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--count=',
     ],
   ),
-  init: policy(['-b', '--bare', '--quiet', '--'], ['--initial-branch='], ['-b']),
+  init: policy(['-b', '--bare', '--quiet', '--'], ['--initial-branch=']),
   log: policy(
     [
-      '--no-ext-diff',
-      '--no-textconv',
-      '--color=never',
+      ...DIFF_SAFE_FLAGS,
       '-z',
       '--numstat',
       '-p',
@@ -222,7 +233,6 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--since=',
       '--until=',
     ],
-    ['-n'],
   ),
   'ls-files': policy([
     '-o',
@@ -255,7 +265,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--',
     ],
     ['--file=', '--message=', '--strategy=', '--strategy-option='],
-    ['-F', '-s', '-X'],
+    ['-F'],
   ),
   'merge-base': policy(['--is-ancestor', '--end-of-options', '--']),
   'merge-tree': policy(['--write-tree', '--name-only', '-z', '--end-of-options', '--']),
@@ -285,30 +295,25 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     '--end-of-options',
     '--',
   ]),
-  rebase: policy(
-    [
-      '-i',
-      '--interactive',
-      '--onto',
-      '--autosquash',
-      '--no-autosquash',
-      '--rebase-merges',
-      '--continue',
-      '--abort',
-      '--skip',
-      '-S',
-      '--gpg-sign',
-      '--no-gpg-sign',
-      '--end-of-options',
-      '--',
-    ],
-    undefined,
-    ['--onto'],
-  ),
+  rebase: policy([
+    '-i',
+    '--interactive',
+    '--onto',
+    '--autosquash',
+    '--no-autosquash',
+    '--rebase-merges',
+    '--continue',
+    '--abort',
+    '--skip',
+    '-S',
+    '--gpg-sign',
+    '--no-gpg-sign',
+    '--end-of-options',
+    '--',
+  ]),
   reflog: policy(
     ['-z', '-n', '--date=iso-strict', '--end-of-options', '--'],
     ['--format=', '--max-count=', '--skip='],
-    ['-n'],
   ),
   remote: policy(['--push', '--end-of-options', '--']),
   reset: policy([
@@ -339,28 +344,23 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--',
     ],
     ['--max-count='],
-    ['-n'],
   ),
-  'rev-parse': policy(
-    [
-      '--show-toplevel',
-      '--git-dir',
-      '--git-common-dir',
-      '--git-path',
-      '--is-bare-repository',
-      '--is-inside-work-tree',
-      '--verify',
-      '--quiet',
-      '-q',
-      '--abbrev-ref',
-      '--symbolic-full-name',
-      '--short',
-      '--end-of-options',
-      '--',
-    ],
-    undefined,
-    ['--git-path'],
-  ),
+  'rev-parse': policy([
+    '--show-toplevel',
+    '--git-dir',
+    '--git-common-dir',
+    '--git-path',
+    '--is-bare-repository',
+    '--is-inside-work-tree',
+    '--verify',
+    '--quiet',
+    '-q',
+    '--abbrev-ref',
+    '--symbolic-full-name',
+    '--short',
+    '--end-of-options',
+    '--',
+  ]),
   revert: policy(
     [
       '-m',
@@ -380,18 +380,19 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--',
     ],
     ['--strategy=', '--strategy-option='],
-    ['-m', '--mainline', '-s', '-X'],
+    ['-m'],
   ),
   rm: policy(['--cached', '-r', '-f', '--force', '--quiet', '--']),
   show: policy(
     [
-      '--no-ext-diff',
-      '--no-textconv',
-      '--color=never',
+      ...DIFF_SAFE_FLAGS,
       '--numstat',
       '--name-status',
       '-z',
       '-M',
+      // Together, a merge's or stash's diff against its first parent (git < 2.31 needs both).
+      '-m',
+      '--first-parent',
       '-p',
       '--patch',
       '--no-patch',
@@ -455,11 +456,18 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
   'update-ref': policy(['--stdin', '-d', '--no-deref', '--']),
   'verify-commit': policy(['--raw', '--end-of-options', '--']),
   'verify-tag': policy(['--raw', '--end-of-options', '--']),
-  worktree: policy(
-    ['--porcelain', '-z', '-b', '--detach', '--lock', '--force', '-f', '--dry-run', '-n', '--'],
-    undefined,
-    ['-b'],
-  ),
+  worktree: policy([
+    '--porcelain',
+    '-z',
+    '-b',
+    '--detach',
+    '--lock',
+    '--force',
+    '-f',
+    '--dry-run',
+    '-n',
+    '--',
+  ]),
   'write-tree': policy(['--missing-ok']),
 };
 
@@ -516,7 +524,7 @@ export function validateGitArgs(args: readonly string[]): void {
 
   for (let i = 1; i < args.length; i += 1) {
     const token = args[i];
-    if (token === undefined) continue;
+    if (token === undefined || !token.startsWith('-')) continue;
 
     if (token === '--end-of-options' || token === '--') {
       if (!subPolicy.exact.has(token)) {
@@ -528,10 +536,6 @@ export function validateGitArgs(args: readonly string[]): void {
       }
       // Everything after `--end-of-options` or `--` is positional data, not flags.
       return;
-    }
-
-    if (!token.startsWith('-')) {
-      continue;
     }
 
     const isRevParseGitDirQuery = subcommand === 'rev-parse' && token === '--git-dir';
@@ -547,13 +551,7 @@ export function validateGitArgs(args: readonly string[]): void {
       });
     }
 
-    const allowedExact = subPolicy.exact.has(token);
-    const allowedPrefix =
-      subPolicy.prefixes?.some(
-        (prefix) => token.startsWith(prefix) && token.length >= prefix.length,
-      ) ?? false;
-
-    if (!allowedExact && !allowedPrefix) {
+    if (!subPolicy.exact.has(token) && !subPolicy.prefixes?.some((p) => token.startsWith(p))) {
       throw validationError(`Disallowed git flag "${token}" on "git ${subcommand}".`, {
         reason: 'disallowed_git_flag',
         subcommand,
@@ -561,16 +559,13 @@ export function validateGitArgs(args: readonly string[]): void {
       });
     }
 
-    // Only `-F` (server temp file) and `-m` (server-authored message) skip next-token flag check.
-    if (subPolicy.valueNextFlags?.has(token) && (token === '-F' || token === '-m')) {
-      i += 1;
-    }
+    if (subPolicy.opaqueValueFlags?.has(token)) i += 1;
   }
 }
 
 /**
- * Ensures diff/patch subcommands (`diff`, `log`, `show`) always include
- * `--no-ext-diff`, `--no-textconv`, and `--color=never` before any delimiter.
+ * Ensures diff/patch subcommands (`diff`, `log`, `show`) always include every
+ * `DIFF_SAFE_FLAGS` entry before any delimiter.
  */
 function ensureDiffSafetyFlags(args: readonly string[]): string[] {
   const subcommand = args[0];
@@ -667,7 +662,7 @@ export function redactCredentials(text: string): string {
 }
 
 /** Parses `git --version` output and checks the git >= 2.24.0 floor. */
-export function parseGitVersion(raw: string): GitVersionInfo {
+function parseGitVersion(raw: string): GitVersionInfo {
   const trimmed = raw.trim();
   const match = /git version\s+(\d+)\.(\d+)(?:\.(\d+))?/i.exec(trimmed);
   if (!match?.[1] || !match[2]) {
@@ -729,27 +724,31 @@ function extractLocalConflictPaths(stderr: string): string[] {
   return paths;
 }
 
-/** Detects git repository lock contention errors in stderr. */
-export function isGitLockError(stderr: string): boolean {
-  const lower = stderr.toLowerCase();
-  return (
-    lower.includes('index.lock') ||
-    lower.includes('cannot lock ref') ||
-    (lower.includes('unable to create') && lower.includes('.lock') && lower.includes('file exists'))
-  );
-}
-
-/** Extracts the lock file path from git stderr when present. */
-export function extractLockFilePath(stderr: string): string | undefined {
-  const match = /Unable to create '([^']+\.lock)'/i.exec(stderr);
-  return match?.[1];
+/**
+ * Returns the held lock file when stderr reports cross-process lock contention.
+ * git's lockfile API prints `Unable to create '<path>.lock': File exists.` for an
+ * index, ref, or packed-refs lock another process holds, and a config write
+ * (`git remote add`, `set-url`) prints `could not lock config file <path>: File
+ * exists` with the path relative to the repository root. Other `cannot lock ref`
+ * failures (a name blocked by an existing ref, a ref that moved) are not contention.
+ */
+function heldLockFile(stderr: string): string | undefined {
+  const lockFile = /Unable to create '(.+\.lock)': File exists/i.exec(stderr)?.[1];
+  if (lockFile !== undefined) return lockFile;
+  const configFile = /could not lock config file (.+): File exists/i.exec(stderr)?.[1];
+  return configFile !== undefined ? `${configFile}.lock` : undefined;
 }
 
 /** Context passed to `classifyGitStderr` for accurate domain error mapping. */
 export interface ClassifyStderrContext {
   command?: string;
-  cwd?: string;
   exitCode?: number;
+  /**
+   * Reason and name a ref-creating command reports, as `data`, when its name is
+   * taken (`already exists`) or blocked by an existing ref (`'refs/heads/a'
+   * exists; cannot create 'refs/heads/a/b'`).
+   */
+  refExists?: { reason: 'branch_exists'; branch: string } | { reason: 'tag_exists'; tag: string };
 }
 
 /**
@@ -764,18 +763,29 @@ export function classifyGitStderr(
   const lower = stderr.toLowerCase();
   const cmd = context.command ? `git ${context.command}` : 'git';
 
-  // Lock contention
-  if (isGitLockError(stderr)) {
-    const lockFile = extractLockFilePath(stderr);
+  const lockFile = heldLockFile(stderr);
+  if (lockFile !== undefined) {
     return serviceUnavailable(
       `${cmd} failed because the repository lock is held by another git process.`,
-      {
-        reason: 'repository_locked',
-        ...(lockFile !== undefined ? { lockFile } : {}),
-        retryable: true,
-        stderr,
-      },
+      { reason: 'repository_locked', lockFile, retryable: true, stderr },
     );
+  }
+
+  if (
+    context.refExists !== undefined &&
+    (lower.includes('already exists') || lower.includes('exists; cannot create'))
+  ) {
+    return conflict(
+      `${cmd} failed because the name already exists or an existing ref blocks it: ${stderr}`,
+      { ...context.refExists, stderr },
+    );
+  }
+
+  if (lower.includes('you have not concluded your')) {
+    return conflict(`${cmd} cannot run while another operation is unfinished: ${stderr}`, {
+      reason: 'operation_in_progress',
+      stderr,
+    });
   }
 
   // Signing failures
@@ -892,6 +902,21 @@ export function classifyGitStderr(
     });
   }
 
+  if (lower.includes('is outside repository')) {
+    return validationError(`${cmd} was given a path outside the repository: ${stderr}`, {
+      reason: 'outside_repository',
+      stderr,
+    });
+  }
+
+  // An uncompilable --grep (`command line, …`), --author (`header, …`), or -G regex.
+  if (/^fatal: (?:command line|header), '/m.test(stderr) || lower.includes('invalid regex:')) {
+    return validationError(`${cmd} was given an invalid regular expression: ${stderr}`, {
+      reason: 'invalid_pattern',
+      stderr,
+    });
+  }
+
   // Unknown revision / ref not found
   if (
     lower.includes('unknown revision') ||
@@ -899,7 +924,8 @@ export function classifyGitStderr(
     lower.includes('bad revision') ||
     lower.includes('ambiguous argument') ||
     lower.includes('not a valid ref') ||
-    lower.includes("couldn't find remote ref")
+    lower.includes("couldn't find remote ref") ||
+    (lower.includes('src refspec') && lower.includes('does not match any'))
   ) {
     return notFound(`${cmd} reference not found: ${stderr}`, {
       reason: 'ref_not_found',
@@ -908,22 +934,20 @@ export function classifyGitStderr(
   }
 
   // Remote missing
-  if (
-    lower.includes('no such remote') ||
-    (lower.includes('does not appear to be a git repository') && context.command === 'fetch')
-  ) {
+  if (lower.includes('no such remote')) {
     return notFound(`${cmd} remote not found: ${stderr}`, {
       reason: 'remote_not_found',
       stderr,
     });
   }
 
-  // Hook failures
-  if (
-    lower.includes('hook declined') ||
-    lower.includes('pre-commit') ||
-    lower.includes('commit-msg')
-  ) {
+  /**
+   * A failed hook prints only its own output; the one line git adds is this one,
+   * when a pre-merge-commit or commit-msg hook stops `git merge` (merge state is
+   * kept for a commit or abort). A remote hook's refusal arrives through
+   * `push --porcelain`, not here.
+   */
+  if (lower.includes('not committing merge')) {
     return validationError(`${cmd} rejected by hook: ${stderr}`, {
       reason: 'hook_rejected',
       hookOutput: stderr,
@@ -955,7 +979,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
-    timer.unref?.();
+    timer.unref();
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -971,11 +995,7 @@ export async function withRepoWriteLock<T>(root: string, fn: () => Promise<T>): 
   const key = path.resolve(root);
   const previous = repoWriteLocks.get(key) ?? Promise.resolve();
 
-  let releaseCurrent!: () => void;
-  const currentDone = new Promise<void>((resolve) => {
-    releaseCurrent = resolve;
-  });
-
+  const { promise: currentDone, resolve: releaseCurrent } = Promise.withResolvers<void>();
   const tail = previous.then(() => currentDone);
   repoWriteLocks.set(key, tail);
 
@@ -1024,8 +1044,9 @@ export class GitRunner {
   }
 
   /**
-   * Runs a validated `git` command. Retries cross-process lock contention up to
-   * three times (~1s total) on write commands before throwing `repository_locked`.
+   * Runs a validated `git` command. A write that meets a lock another git
+   * process holds retries up to three times (~1s total), whatever
+   * `allowNonZeroExit` permits, before throwing `repository_locked`.
    */
   async exec(
     args: readonly string[],
@@ -1034,55 +1055,34 @@ export class GitRunner {
   ): Promise<GitRunResult> {
     const safeArgs = ensureDiffSafetyFlags(args);
     validateGitArgs(safeArgs);
-
-    const isWrite = options.isWrite ?? false;
     const subcommand = safeArgs[0] ?? 'git';
 
-    if (ctx?.signal.aborted) {
-      throw requestCancelled(`Git ${subcommand} cancelled before launch.`);
-    }
-
-    const maxAttempts = isWrite ? LOCK_RETRY_DELAYS_MS.length + 1 : 1;
-
-    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    for (let attempt = 0; ; attempt += 1) {
       const result = await this.spawnOnce(safeArgs, options, ctx);
-      const allowedExit =
-        result.exitCode === 0 || (options.allowNonZeroExit?.includes(result.exitCode) ?? false);
+      if (result.exitCode === 0) return result;
 
-      if (allowedExit) {
-        return result;
+      const heldLock = options.isWrite ? heldLockFile(result.stderr) : undefined;
+      if (heldLock === undefined) {
+        if (options.allowNonZeroExit?.includes(result.exitCode)) return result;
+        throw classifyGitStderr(result.stderr, { command: subcommand, exitCode: result.exitCode });
       }
 
-      if (isWrite && isGitLockError(result.stderr)) {
-        const delayMs = LOCK_RETRY_DELAYS_MS[attempt];
-        if (delayMs !== undefined) {
-          ctx?.log.debug('Git lock contention detected; retrying', {
-            subcommand,
-            attempt: attempt + 1,
-            delayMs,
-          });
-          await abortableSleep(delayMs, ctx?.signal);
-          continue;
-        }
-
-        const lockFile =
-          extractLockFilePath(result.stderr) ??
-          (options.cwd ? path.join(options.cwd, '.git', 'index.lock') : undefined);
+      const delayMs = LOCK_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined) {
+        // A config lock is printed relative to the repository root git runs in.
+        const lockFile = path.resolve(options.cwd ?? '.', heldLock);
         let lockAgeSeconds: number | undefined;
-        if (lockFile) {
-          try {
-            const stat = await fs.stat(lockFile);
-            lockAgeSeconds = Math.max(0, Math.round((Date.now() - stat.mtimeMs) / 1000));
-          } catch {
-            // Lock may have cleared between failure and stat.
-          }
+        try {
+          const stat = await fs.stat(lockFile);
+          lockAgeSeconds = Math.max(0, Math.round((Date.now() - stat.mtimeMs) / 1000));
+        } catch {
+          // Lock may have cleared between failure and stat.
         }
-
         throw serviceUnavailable(
-          `git ${subcommand} could not acquire repository lock after ${maxAttempts} attempts.`,
+          `git ${subcommand} could not acquire repository lock after ${attempt + 1} attempts.`,
           {
             reason: 'repository_locked',
-            ...(lockFile !== undefined ? { lockFile } : {}),
+            lockFile,
             ...(lockAgeSeconds !== undefined ? { lockAgeSeconds } : {}),
             retryable: true,
             stderr: redactCredentials(result.stderr.trim()),
@@ -1090,14 +1090,13 @@ export class GitRunner {
         );
       }
 
-      throw classifyGitStderr(result.stderr, {
-        command: subcommand,
-        ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
-        exitCode: result.exitCode,
+      ctx?.log.debug('Git lock contention detected; retrying', {
+        subcommand,
+        attempt: attempt + 1,
+        delayMs,
       });
+      await abortableSleep(delayMs, ctx?.signal);
     }
-
-    throw internalError(`git ${subcommand} failed unexpectedly.`);
   }
 
   /** Builds the sanitized environment overlay for a single git subprocess. */
@@ -1148,13 +1147,29 @@ export class GitRunner {
   ): Promise<GitRunResult> {
     const serverConfig = getServerConfig();
     const timeoutMs = options.timeoutMs ?? serverConfig.maxCommandTimeoutMs;
-    const maxBufferBytes = options.maxBufferBytes ?? serverConfig.maxBufferSizeBytes;
-    const isWrite = options.isWrite ?? false;
+    const maxBufferBytes = serverConfig.maxBufferSizeBytes;
+    const { stdoutLimitBytes } = options;
     const subcommand = args[0] ?? 'git';
     const isPosix = process.platform !== 'win32';
+    const configArgs = Object.entries(options.configOverrides ?? {}).flatMap(([key, value]) => [
+      '-c',
+      `${key}=${value}`,
+    ]);
+    /**
+     * `log.showSignature` writes verification text into stdout ahead of each record, which
+     * the log, show, and reflog parsers would read as commit data. An explicit
+     * `--show-signature` on the command line still overrides this.
+     */
+    if (subcommand === 'log' || subcommand === 'show' || subcommand === 'reflog') {
+      configArgs.push('-c', 'log.showSignature=false');
+    }
+
+    if (ctx?.signal.aborted) {
+      return Promise.reject(requestCancelled(`Git ${subcommand} cancelled before launch.`));
+    }
 
     return new Promise<GitRunResult>((resolve, reject) => {
-      const child = spawn('git', [...args], {
+      const child = spawn('git', [...configArgs, ...args], {
         ...(options.cwd !== undefined ? { cwd: options.cwd } : {}),
         env: this.buildEnv(options),
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -1167,85 +1182,82 @@ export class GitRunner {
       let stderrBytes = 0;
       let settled = false;
       let killEscalationTimer: NodeJS.Timeout | undefined;
-      let timeoutTimer: NodeJS.Timeout | undefined;
 
-      const terminateProcessGroup = (): void => {
+      const signalProcessGroup = (sig: NodeJS.Signals): void => {
         const pid = child.pid;
         if (pid === undefined) return;
-
-        const sendSignal = (sig: NodeJS.Signals): void => {
-          try {
-            if (isPosix) {
-              process.kill(-pid, sig);
-            } else {
-              child.kill(sig);
-            }
-          } catch {
-            // Process already exited.
+        try {
+          if (isPosix) {
+            process.kill(-pid, sig);
+          } else {
+            child.kill(sig);
           }
-        };
-
-        sendSignal('SIGTERM');
-        if (killEscalationTimer === undefined) {
-          const graceMs = isWrite ? WRITE_KILL_GRACE_MS : READ_KILL_GRACE_MS;
-          killEscalationTimer = setTimeout(() => {
-            sendSignal('SIGKILL');
-          }, graceMs);
-          killEscalationTimer.unref();
+        } catch {
+          // Process already exited.
         }
       };
 
-      const cleanup = (): void => {
-        if (timeoutTimer !== undefined) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = undefined;
-        }
-        if (killEscalationTimer !== undefined) {
-          clearTimeout(killEscalationTimer);
-          killEscalationTimer = undefined;
-        }
-        ctx?.signal.removeEventListener('abort', onAbort);
-      };
-
-      const finishError = (err: Error): void => {
-        if (settled) return;
+      /** Marks the call settled and drops its timeout and abort listener; false if already settled. */
+      const settle = (): boolean => {
+        if (settled) return false;
         settled = true;
-        cleanup();
-        reject(err);
+        clearTimeout(timeoutTimer);
+        ctx?.signal.removeEventListener('abort', onAbort);
+        return true;
       };
 
-      const onAbort = (): void => {
-        terminateProcessGroup();
-        finishError(requestCancelled(`Git ${subcommand} cancelled by caller.`));
+      /**
+       * Settles the call through `finish` and stops the process group: SIGTERM
+       * now, so git removes its lock files, then SIGKILL after the grace period
+       * unless the child closes first (a hook or helper that ignores SIGTERM).
+       */
+      const stopWith = (finish: () => void): void => {
+        if (!settle()) return;
+        finish();
+        signalProcessGroup('SIGTERM');
+        killEscalationTimer = setTimeout(
+          () => signalProcessGroup('SIGKILL'),
+          options.isWrite ? WRITE_KILL_GRACE_MS : READ_KILL_GRACE_MS,
+        );
+        killEscalationTimer.unref();
       };
+      const killWith = (err: Error): void => stopWith(() => reject(err));
 
-      if (ctx?.signal) {
-        if (ctx.signal.aborted) {
-          onAbort();
-          return;
-        }
-        ctx.signal.addEventListener('abort', onAbort, { once: true });
-      }
-
-      timeoutTimer = setTimeout(() => {
-        terminateProcessGroup();
-        finishError(
-          timeout(`git ${subcommand} timed out after ${timeoutMs}ms.`, {
-            subcommand,
-            timeoutMs,
-          }),
+      const timeoutTimer = setTimeout(() => {
+        killWith(
+          timeout(`git ${subcommand} timed out after ${timeoutMs}ms.`, { subcommand, timeoutMs }),
         );
       }, timeoutMs);
       timeoutTimer.unref();
 
+      const onAbort = (): void => {
+        killWith(requestCancelled(`Git ${subcommand} cancelled by caller.`));
+      };
+      ctx?.signal.addEventListener('abort', onAbort, { once: true });
+
       child.stdout?.on('data', (chunk: Buffer) => {
         if (settled) return;
         stdoutBytes += chunk.byteLength;
+        if (stdoutLimitBytes !== undefined && stdoutBytes > stdoutLimitBytes) {
+          stdoutChunks.push(chunk);
+          const prefix = Buffer.concat(stdoutChunks).subarray(0, stdoutLimitBytes);
+          stopWith(() =>
+            resolve({
+              exitCode: 0,
+              // Streaming decode holds back a multi-byte character the cut split.
+              stdout: new TextDecoder('utf-8', { ignoreBOM: true }).decode(prefix, {
+                stream: true,
+              }),
+              stderr: Buffer.concat(stderrChunks).toString('utf8'),
+              stdoutTruncated: true,
+            }),
+          );
+          return;
+        }
         if (stdoutBytes > maxBufferBytes) {
-          terminateProcessGroup();
-          finishError(
+          killWith(
             validationError(
-              `git ${subcommand} output exceeded the ${serverConfig.maxBufferSizeMb} MB limit (${maxBufferBytes} bytes). Narrow the query with paths, limit, maxBytes, or a line range.`,
+              `git ${subcommand} output exceeded the ${serverConfig.maxBufferSizeMb} MB output buffer (${maxBufferBytes} bytes).`,
               {
                 reason: 'output_limit_exceeded',
                 subcommand,
@@ -1268,27 +1280,23 @@ export class GitRunner {
       });
 
       child.on('error', (error: NodeJS.ErrnoException) => {
-        if (error.code === 'ENOENT') {
-          finishError(
-            configurationError(
-              'git executable was not found in PATH. Install git >= 2.24.0 and ensure it is on PATH.',
-              { executable: 'git' },
-              { cause: error },
-            ),
-          );
-          return;
-        }
-        finishError(
-          internalError(`Failed to spawn git ${subcommand}: ${error.message}`, undefined, {
-            cause: error,
-          }),
+        if (!settle()) return;
+        reject(
+          error.code === 'ENOENT'
+            ? configurationError(
+                'git executable was not found in PATH. Install git >= 2.24.0 and ensure it is on PATH.',
+                { executable: 'git' },
+                { cause: error },
+              )
+            : internalError(`Failed to spawn git ${subcommand}: ${error.message}`, undefined, {
+                cause: error,
+              }),
         );
       });
 
       child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
+        clearTimeout(killEscalationTimer);
+        if (!settle()) return;
         resolve({
           exitCode: code ?? 1,
           stdout: Buffer.concat(stdoutChunks).toString('utf8'),

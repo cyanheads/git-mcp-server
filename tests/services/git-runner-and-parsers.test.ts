@@ -1,57 +1,62 @@
 /**
- * @fileoverview Real-git tests for `GitRunner`, pure output parsers, diff driver
- * and color immunity, credential URL redaction, per-root write serialization,
+ * @fileoverview Real-git tests for `GitRunner`, pure output parsers,
+ * in-progress operation detection, diff driver and color immunity, credential URL redaction, per-root write serialization,
  * cross-process lock retry, and AbortController process-group cancellation.
  * @module tests/services/git-runner-and-parsers.test
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import {
+  classifyGitStderr,
   getGitRunner,
   initGitRunner,
   redactCredentials,
   resetGitRunner,
   withRepoWriteLock,
 } from '@/services/git/git-runner.js';
-import { diffRepository, logRepository, showObject } from '@/services/git/operations/read-ops.js';
+import { diffRepository } from '@/services/git/operations/read/diff-repository.js';
+import { logRepository } from '@/services/git/operations/read/log-repository.js';
+import { showObject } from '@/services/git/operations/read/show-object.js';
+import { parseBlamePorcelain } from '@/services/git/parsers/blame.js';
+import { parseCleanOutput, unescapeGitCQuotedPath } from '@/services/git/parsers/clean.js';
 import {
   mergeDiffStats,
-  parseBlamePorcelain,
-  parseCleanOutput,
   parseNameStatusZ,
   parseNumstatZ,
-  parseStatusPorcelainV2,
-  parseTagsForEachRef,
   splitAndBudgetPatch,
+} from '@/services/git/parsers/diff.js';
+import { buildLogFormat, parseLogOutput } from '@/services/git/parsers/log.js';
+import {
+  BRANCH_FOR_EACH_REF_FORMAT,
+  parseBranchesForEachRef,
+  parseReflogOutput,
+  parseTagsForEachRef,
+  REFLOG_FORMAT,
   TAG_FOR_EACH_REF_FORMAT,
-  unescapeGitCQuotedPath,
-} from '@/services/git/parsers/index.js';
-import type { ResolvedRepo } from '@/services/git/types.js';
-import { createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
+} from '@/services/git/parsers/refs.js';
+import {
+  detectInProgressOperation,
+  parseStatusPorcelainV2,
+} from '@/services/git/parsers/status.js';
+import {
+  createTempDir,
+  createTempGitRepo,
+  type TempGitRepo,
+  toResolvedRepo,
+} from '../helpers/git-test-repo.js';
 
 const ANSI_ESCAPE_RE = /\u001b\[[0-9;]*m/;
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
 
 describe('GitRunner and real-git parsers', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetGitRunner();
     initServerConfig({});
@@ -156,7 +161,6 @@ describe('GitRunner and real-git parsers', () => {
 
       const runner = getGitRunner();
       // Populate unmerged stages using real git update-index.
-      const { execFileSync } = await import('node:child_process');
       execFileSync('git', ['update-index', '--index-info'], {
         cwd: repo.dir,
         input: `${indexSpec}\n`,
@@ -178,6 +182,35 @@ describe('GitRunner and real-git parsers', () => {
       expect(byPath.get('au-file.txt')).toBe('added-by-us');
       expect(byPath.get('ua-file.txt')).toBe('added-by-them');
       expect(byPath.get('dd-file.txt')).toBe('both-deleted');
+    });
+  });
+
+  describe('detectInProgressOperation', () => {
+    it('reports a multi-commit cherry-pick or revert that stopped with only .git/sequencer', async () => {
+      const repo = await makeRepo();
+      const gitDir = path.join(repo.dir, '.git');
+      await repo.commitFile('a.txt', 'base\n', 'feat: a');
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('a.txt', 'side\n', 'feat: side a');
+      await repo.commitFile('b.txt', 'b\n', 'feat: side b');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('a.txt', 'main\n', 'feat: main a');
+
+      // A conflicting multi-commit noCommit cherry-pick writes no CHERRY_PICK_HEAD.
+      expect(() => repo.git(['cherry-pick', '--no-commit', 'side~1', 'side'])).toThrow();
+      await expect(fs.stat(path.join(gitDir, 'CHERRY_PICK_HEAD'))).rejects.toThrow();
+      expect(await detectInProgressOperation(gitDir)).toEqual({ kind: 'cherry-pick' });
+      repo.git(['cherry-pick', '--abort']);
+      expect(await detectInProgressOperation(gitDir)).toBeUndefined();
+
+      // A multi-commit revert that stops on an already-undone commit writes no REVERT_HEAD.
+      const addC = await repo.commitFile('c.txt', 'c\n', 'feat: c');
+      const addD = await repo.commitFile('d.txt', 'd\n', 'feat: d');
+      repo.git(['rm', '-q', 'c.txt']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'chore: drop c']);
+      expect(() => repo.git(['revert', '--no-edit', addC, addD])).toThrow();
+      await expect(fs.stat(path.join(gitDir, 'REVERT_HEAD'))).rejects.toThrow();
+      expect(await detectInProgressOperation(gitDir)).toEqual({ kind: 'revert' });
     });
   });
 
@@ -254,6 +287,51 @@ describe('GitRunner and real-git parsers', () => {
       // Whole-file boundary: the kept alpha block must remain intact.
       expect(tight.patch).toContain('+alpha-changed');
     });
+
+    it("budgets a conflicted path's `diff --cc` block beside ordinary `diff --git` blocks", async () => {
+      const repo = await makeRepo();
+      await repo.commitFile('c.txt', 'base\n', 'feat: base');
+      await repo.commitFile('other.txt', 'o\n', 'feat: other');
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('c.txt', 'side\n', 'feat: side edit');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('c.txt', 'main\n', 'feat: main edit');
+      expect(() => repo.git(['merge', 'side'])).toThrow();
+      await repo.writeFile('other.txt', 'O\n');
+
+      const raw = repo.git(['diff']);
+      expect(raw.startsWith('diff --cc c.txt\n')).toBe(true);
+      const otherBlock = raw.slice(raw.indexOf('diff --git a/other.txt b/other.txt\n'));
+
+      expect(splitAndBudgetPatch(raw, { excludeGenerated: false, maxBytes: 100_000 })).toEqual({
+        patch: raw,
+        excludedFiles: [],
+        truncatedFiles: [],
+      });
+      expect(
+        splitAndBudgetPatch(raw, {
+          excludeGenerated: false,
+          maxBytes: Buffer.byteLength(otherBlock, 'utf8'),
+        }),
+      ).toEqual({ patch: otherBlock, excludedFiles: [], truncatedFiles: ['c.txt'] });
+    });
+
+    it('names truncated files by their full path when it holds " b/" or a space', async () => {
+      const repo = await makeRepo();
+      // A binary block has no `---`/`+++` lines, so its path comes from the `diff --git` header.
+      await repo.writeFile('plan b/logo.bin', 'P\0N\0G');
+      // git ends a `---`/`+++` path that holds a space with a tab.
+      await repo.writeFile('two words.txt', 'text\n');
+      repo.git(['add', '-A']);
+
+      const raw = repo.git(['diff', '--staged']);
+      expect(raw).toContain('+++ b/two words.txt\t\n');
+      expect(splitAndBudgetPatch(raw, { excludeGenerated: false, maxBytes: 1 })).toEqual({
+        patch: '',
+        excludedFiles: [],
+        truncatedFiles: ['plan b/logo.bin', 'two words.txt'],
+      });
+    });
   });
 
   describe('parseBlamePorcelain', () => {
@@ -300,6 +378,19 @@ describe('GitRunner and real-git parsers', () => {
         summary: 'fix: edit line 2 and add line 4',
       });
     });
+
+    it("keeps a CRLF file's carriage returns in line content", async () => {
+      const repo = await makeRepo();
+      const hash = await repo.commitFile('crlf.txt', 'one\r\ntwo\r\n', 'feat: crlf file');
+
+      const blameRes = await getGitRunner().exec(['blame', '--porcelain', '--', 'crlf.txt'], {
+        cwd: repo.dir,
+      });
+      expect(parseBlamePorcelain(blameRes.stdout).lines).toEqual([
+        { line: 1, hash, content: 'one\r' },
+        { line: 2, hash, content: 'two\r' },
+      ]);
+    });
   });
 
   describe('parseTagsForEachRef', () => {
@@ -345,6 +436,94 @@ describe('GitRunner and real-git parsers', () => {
         targetType: 'commit',
       });
     });
+
+    it('keeps branch, tag, and reflog records whole when commit text holds an ASCII record separator', async () => {
+      const repo = await makeRepo();
+      const subject = 'evil\u001erefs/heads/fake';
+      await repo.commitFile('a.txt', 'a\n', subject);
+      repo.git(['tag', '-a', 'v1', '-m', 'Release\u001eone\n\nBody\u001etwo']);
+
+      const branches = parseBranchesForEachRef(
+        repo.git(['for-each-ref', `--format=${BRANCH_FOR_EACH_REF_FORMAT}`, 'refs/heads']),
+      );
+      expect(branches.map((b) => [b.name, b.subject])).toEqual([['main', subject]]);
+
+      const tags = parseTagsForEachRef(
+        repo.git(['for-each-ref', `--format=${TAG_FOR_EACH_REF_FORMAT}`, 'refs/tags']),
+      );
+      expect(tags.map((t) => [t.name, t.subject, t.body])).toEqual([
+        ['v1', 'Release\u001eone', 'Body\u001etwo'],
+      ]);
+
+      const reflog = parseReflogOutput(
+        repo.git(['reflog', '--date=iso-strict', `--format=${REFLOG_FORMAT}`]),
+        0,
+      );
+      expect(reflog.map((e) => [e.selector, e.action, e.message])).toEqual([
+        ['HEAD@{0}', 'commit', subject],
+        ['HEAD@{1}', 'commit (initial)', 'chore: initial commit'],
+      ]);
+    });
+  });
+
+  describe('parseLogOutput', () => {
+    it('parses a commit whose message holds text shaped like a record marker', async () => {
+      const repo = await makeRepo();
+      await repo.writeFile('a.txt', 'a\n');
+      repo.git(['add', 'a.txt']);
+      repo.git(['commit', '-m', '---GIT-MCP-COMMIT-END---', '-m', '---GIT-MCP-COMMIT-RECORD---']);
+
+      const [commit, ...rest] = parseLogOutput(
+        repo.git(['log', `--format=${buildLogFormat()}`, '-n', '1']),
+      );
+      expect(rest).toEqual([]);
+      expect(commit).toMatchObject({
+        subject: '---GIT-MCP-COMMIT-END---',
+        body: '---GIT-MCP-COMMIT-RECORD---',
+        author: { name: 'Test User', email: 'test@example.com' },
+      });
+      expect(commit?.parents).toHaveLength(1);
+    });
+
+    it("keeps a patch's trailing newline and trailing spaces", async () => {
+      const repo = await makeRepo();
+      await repo.commitFile('ws.txt', 'line  \n', 'feat: trailing whitespace');
+
+      const [commit] = parseLogOutput(
+        repo.git(['log', `--format=${buildLogFormat()}`, '-p', '-n', '1']),
+        { detail: 'patch' },
+      );
+      expect(commit?.patch).toBe(repo.git(['show', '--format=', 'HEAD']).replace(/^\n+/, ''));
+      expect(commit?.patch?.endsWith('\n+line  \n')).toBe(true);
+    });
+
+    it('names an SSH signature format from a verified commit', async () => {
+      const keyDir = await createTempDir('git-mcp-sshkey-');
+      cleanups.push(keyDir.cleanup);
+      const keyPath = path.join(keyDir.dir, 'id_ed25519');
+      execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-q', '-f', keyPath], {
+        stdio: 'pipe',
+      });
+      const allowedSigners = path.join(keyDir.dir, 'allowed_signers');
+      await fs.writeFile(
+        allowedSigners,
+        `test@example.com ${await fs.readFile(`${keyPath}.pub`, 'utf8')}`,
+      );
+
+      const repo = await makeRepo();
+      repo.git(['config', 'gpg.format', 'ssh']);
+      repo.git(['config', 'user.signingkey', keyPath]);
+      repo.git(['config', 'gpg.ssh.allowedSignersFile', allowedSigners]);
+      await repo.writeFile('a.txt', 'a\n');
+      repo.git(['add', 'a.txt']);
+      repo.git(['commit', '-S', '-m', 'feat: signed']);
+
+      const [commit] = parseLogOutput(
+        repo.git(['log', `--format=${buildLogFormat({ includeSignature: true })}`, '-n', '1']),
+        { includeSignature: true },
+      );
+      expect(commit?.signature).toMatchObject({ status: 'good', format: 'ssh' });
+    });
   });
 
   describe('parseCleanOutput and C-quoted paths', () => {
@@ -379,6 +558,17 @@ describe('GitRunner and real-git parsers', () => {
       expect(removeParsed.preview).toBe(false);
       expect(removeParsed.files).toContain('café.txt');
       expect(removeParsed.directories).toContain('dir with space');
+    });
+
+    it('keeps raw non-ASCII text whole in a quoted path under core.quotePath=false', async () => {
+      const repo = await makeRepo();
+      repo.git(['config', 'core.quotePath', 'false']);
+      // git still quotes a name holding `"`, but leaves the emoji as raw UTF-8.
+      await repo.writeFile('say "hi" 😀.tmp', 'x\n');
+
+      const res = await getGitRunner().exec(['clean', '-n'], { cwd: repo.dir });
+      expect(res.stdout).toBe('Would remove "say \\"hi\\" 😀.tmp"\n');
+      expect(parseCleanOutput(res.stdout, true).files).toEqual(['say "hi" 😀.tmp']);
     });
   });
 
@@ -447,7 +637,61 @@ describe('GitRunner and real-git parsers', () => {
     });
   });
 
+  describe('diff header prefixes', () => {
+    it('pins a/ and b/ patch headers on diff, show, and log despite diff.noprefix or diff.mnemonicPrefix', async () => {
+      const repo = await makeRepo();
+      await repo.commitFile('app.ts', 'export const version = 1;\n', 'feat: initial app');
+      await repo.commitFile('app.ts', 'export const version = 2;\n', 'feat: bump version');
+      await repo.writeFile('app.ts', 'export const version = 3;\n');
+      const runner = getGitRunner();
+
+      for (const [key, value] of [
+        ['diff.noprefix', 'true'],
+        ['diff.mnemonicPrefix', 'true'],
+      ] as const) {
+        repo.git(['config', key, value]);
+        for (const args of [['diff'], ['show', 'HEAD'], ['log', '-p', '-n', '1']]) {
+          const { stdout } = await runner.exec(args, { cwd: repo.dir });
+          expect(stdout, `${key} git ${args.join(' ')}`).toContain(
+            'diff --git a/app.ts b/app.ts\n',
+          );
+          expect(stdout).toContain('\n--- a/app.ts\n+++ b/app.ts\n');
+        }
+        repo.git(['config', '--unset', key]);
+      }
+    });
+  });
+
   describe('concurrency, locks, and cancellation', () => {
+    /** Polls `check` every 25 ms until it returns true or `timeoutMs` elapses. */
+    async function waitUntil(
+      check: () => Promise<boolean> | boolean,
+      timeoutMs: number,
+    ): Promise<boolean> {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (await check()) return true;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      return check();
+    }
+
+    function fileExists(filePath: string): Promise<boolean> {
+      return fs.access(filePath).then(
+        () => true,
+        () => false,
+      );
+    }
+
+    function processAlive(pid: number): boolean {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
     it('serializes concurrent in-process writes on the same repository via withRepoWriteLock', async () => {
       const repo = await makeRepo();
       const events: string[] = [];
@@ -483,24 +727,56 @@ describe('GitRunner and real-git parsers', () => {
       const ctx = createMockContext();
 
       try {
-        await runner.exec(['add', '--', 'staged.txt'], { cwd: repo.dir, isWrite: true }, ctx);
-        throw new Error('Expected repository_locked error.');
-      } catch (error) {
-        expect(error).toMatchObject({
+        await expect(
+          runner.exec(['add', '--', 'staged.txt'], { cwd: repo.dir, isWrite: true }, ctx),
+        ).rejects.toMatchObject({
           code: JsonRpcErrorCode.ServiceUnavailable,
           data: {
             reason: 'repository_locked',
             retryable: true,
+            lockFile: lockPath,
+            lockAgeSeconds: expect.any(Number),
           },
         });
-        const data = (error as { data?: Record<string, unknown> }).data;
-        expect(typeof data?.lockFile).toBe('string');
-        expect(String(data?.lockFile)).toContain('index.lock');
-        expect(typeof data?.lockAgeSeconds).toBe('number');
-        expect(Number(data?.lockAgeSeconds)).toBeGreaterThanOrEqual(0);
       } finally {
         await fs.rm(lockPath, { force: true });
       }
+    });
+
+    /** The `repository_locked` error the retry path throws for `lockFile`. */
+    const lockedOn = (lockFile: string) => ({
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      data: { reason: 'repository_locked', lockFile, lockAgeSeconds: expect.any(Number) },
+    });
+
+    it('retries a held ref lock on a write that allows exit 128 before throwing repository_locked', async () => {
+      const repo = await makeRepo();
+      const refLock = path.join(repo.dir, '.git', 'refs', 'heads', 'feature.lock');
+      await fs.writeFile(refLock, '');
+
+      await expect(
+        getGitRunner().exec(['branch', '--end-of-options', 'feature'], {
+          cwd: repo.dir,
+          isWrite: true,
+          allowNonZeroExit: [1, 128],
+        }),
+      ).rejects.toMatchObject(lockedOn(refLock));
+    });
+
+    it('retries a held config lock, which git names relative to the repository root', async () => {
+      const repo = await makeRepo();
+      // Newer git also waits 1 s per attempt on a held config lock; skip that wait.
+      repo.git(['config', 'core.configLockTimeout', '0']);
+      const configLock = path.join(repo.dir, '.git', 'config.lock');
+      await fs.writeFile(configLock, '');
+
+      // stderr: `could not lock config file .git/config: File exists`
+      await expect(
+        getGitRunner().exec(
+          ['remote', 'add', '--end-of-options', 'origin', 'https://example.com/r.git'],
+          { cwd: repo.dir, isWrite: true },
+        ),
+      ).rejects.toMatchObject(lockedOn(configLock));
     });
 
     it('kills a long-running git write via SIGTERM on AbortController cancel and leaves no index.lock behind', async () => {
@@ -528,18 +804,7 @@ describe('GitRunner and real-git parsers', () => {
       );
 
       // Wait until the filter subprocess has actually started (lock is acquired).
-      const deadline = Date.now() + 5_000;
-      let started = false;
-      while (Date.now() < deadline) {
-        try {
-          await fs.access(startedMarker);
-          started = true;
-          break;
-        } catch {
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        }
-      }
-      expect(started).toBe(true);
+      expect(await waitUntil(() => fileExists(startedMarker), 5_000)).toBe(true);
 
       controller.abort();
 
@@ -549,18 +814,276 @@ describe('GitRunner and real-git parsers', () => {
 
       // Wait briefly for git's SIGTERM handler to unlink `.git/index.lock`.
       const lockPath = path.join(repo.dir, '.git', 'index.lock');
-      const lockDeadline = Date.now() + 3_000;
-      let lockCleared = false;
-      while (Date.now() < lockDeadline) {
-        try {
-          await fs.access(lockPath);
-          await new Promise((resolve) => setTimeout(resolve, 25));
-        } catch {
-          lockCleared = true;
-          break;
-        }
+      expect(await waitUntil(async () => !(await fileExists(lockPath)), 3_000)).toBe(true);
+    });
+
+    it('SIGKILLs the process group after the grace period when a cancelled child ignores SIGTERM', async () => {
+      const repo = await makeRepo();
+      const pidFile = path.join(repo.dir, '.filter-pid');
+
+      // The clean filter ignores SIGTERM and holds git's stderr pipe open, so only
+      // the SIGKILL escalation can end it.
+      await repo.writeFile('.gitattributes', '*.slow filter=stubborn\n');
+      await repo.writeFile('payload.slow', 'slow payload\n');
+      repo.git([
+        'config',
+        'filter.stubborn.clean',
+        `sh -c 'trap "" TERM; echo $$ > "${pidFile}.tmp"; mv "${pidFile}.tmp" "${pidFile}"; exec sleep 30'`,
+      ]);
+
+      const controller = new AbortController();
+      const ctx = createMockContext({ signal: controller.signal });
+      const execPromise = getGitRunner().exec(
+        ['add', '--', 'payload.slow'],
+        { cwd: repo.dir, isWrite: true },
+        ctx,
+      );
+
+      expect(await waitUntil(() => fileExists(pidFile), 5_000)).toBe(true);
+      const filterPid = Number((await fs.readFile(pidFile, 'utf8')).trim());
+
+      try {
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldClearNativeTimers: true });
+        controller.abort();
+        await expect(execPromise).rejects.toMatchObject({
+          code: JsonRpcErrorCode.RequestCancelled,
+        });
+        expect(processAlive(filterPid)).toBe(true);
+
+        // Write commands get a 10 s grace period after SIGTERM.
+        vi.advanceTimersByTime(10_000);
+        vi.useRealTimers();
+
+        expect(await waitUntil(() => !processAlive(filterPid), 3_000)).toBe(true);
+      } finally {
+        vi.useRealTimers();
+        if (processAlive(filterPid)) process.kill(filterPid, 'SIGKILL');
       }
-      expect(lockCleared).toBe(true);
+    });
+
+    it('treats a ref name conflict as a git failure, not lock contention', async () => {
+      const repo = await makeRepo();
+      repo.git(['branch', 'feature']);
+      const runner = getGitRunner();
+      const args = ['branch', '--end-of-options', 'feature/x'];
+      const expected = {
+        code: JsonRpcErrorCode.InternalError,
+        data: { stderr: expect.stringContaining("'refs/heads/feature' exists") },
+      };
+
+      // `cannot lock ref` here means `refs/heads/feature` blocks the name; retrying cannot help.
+      await expect(runner.exec(args, { cwd: repo.dir, isWrite: true })).rejects.toMatchObject(
+        expected,
+      );
+
+      // Operations that pass allowNonZeroExit classify the same stderr themselves.
+      const res = await runner.exec(args, {
+        cwd: repo.dir,
+        isWrite: true,
+        allowNonZeroExit: [128],
+      });
+      expect(
+        classifyGitStderr(res.stderr, { command: 'branch', exitCode: res.exitCode }),
+      ).toMatchObject(expected);
+    });
+  });
+
+  describe('GitRunner options', () => {
+    it('stdoutLimitBytes resolves with a whole-character prefix and stdoutTruncated, and leaves shorter output alone', async () => {
+      // The 1 MB cap would throw on the large blob; the limit stops reading first.
+      resetServerConfig();
+      initServerConfig({ GIT_MAX_BUFFER_SIZE_MB: '1' });
+      const repo = await makeRepo();
+      await repo.commitFile('accents.txt', 'é'.repeat(10), 'feat: 20 bytes of é');
+      await repo.commitFile('large.txt', 'a'.repeat(2 * 1024 * 1024), 'feat: 2 MB file');
+      const runner = getGitRunner();
+      const read = (spec: string, stdoutLimitBytes: number) =>
+        runner.exec(['cat-file', '-p', spec], { cwd: repo.dir, stdoutLimitBytes });
+
+      // Byte 5 splits the third é, which is held back.
+      expect(await read('HEAD:accents.txt', 5)).toEqual({
+        exitCode: 0,
+        stdout: 'éé',
+        stderr: '',
+        stdoutTruncated: true,
+      });
+      expect(await read('HEAD:accents.txt', 20)).toEqual({
+        exitCode: 0,
+        stdout: 'é'.repeat(10),
+        stderr: '',
+      });
+      expect(await read('HEAD:large.txt', 100)).toMatchObject({
+        exitCode: 0,
+        stdout: 'a'.repeat(100),
+        stdoutTruncated: true,
+      });
+      await expect(
+        runner.exec(['cat-file', '-p', 'HEAD:large.txt'], { cwd: repo.dir }),
+      ).rejects.toMatchObject({ data: { reason: 'output_limit_exceeded' } });
+    });
+
+    it('configOverrides passes server config as `-c` ahead of the subcommand', async () => {
+      const repo = await makeRepo();
+      const res = await getGitRunner().exec(['config', '--get', 'mcp.probe'], {
+        cwd: repo.dir,
+        configOverrides: { 'mcp.probe': 'from-override' },
+      });
+      expect(res.stdout).toBe('from-override\n');
+    });
+
+    it('accepts -m --first-parent on show, giving a merge its first-parent diff', async () => {
+      const repo = await makeRepo();
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('side.txt', 's\n', 'feat: side');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('main.txt', 'm\n', 'feat: main');
+      repo.git(['merge', '--no-ff', '--no-edit', 'side']);
+
+      const res = await getGitRunner().exec(
+        ['show', '-m', '--first-parent', '--name-status', '-z', '--format=', 'HEAD'],
+        { cwd: repo.dir },
+      );
+      expect(parseNameStatusZ(res.stdout.replace(/^\n+/, ''))).toEqual([
+        { path: 'side.txt', change: 'added' },
+      ]);
+    });
+  });
+
+  describe('classifyGitStderr on real git failures', () => {
+    const rejection = (promise: Promise<unknown>) =>
+      promise.then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+
+    it('maps an uncompilable --grep, --author, or -G pattern to invalid_pattern', async () => {
+      const repo = await makeRepo();
+      const runner = getGitRunner();
+      const invalid = {
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_pattern' },
+      };
+      for (const args of [
+        ['log', '--extended-regexp', '--grep=('],
+        ['log', '--extended-regexp', '--author=('],
+        ['log', '-G('],
+      ]) {
+        expect(await rejection(runner.exec(args, { cwd: repo.dir })), args.join(' ')).toMatchObject(
+          invalid,
+        );
+      }
+    });
+
+    it('maps a path outside the repository, an unknown push source, and an unfinished merge', async () => {
+      const repo = await makeRepo();
+      const remote = await makeRepo({ bare: true });
+      repo.git(['remote', 'add', 'origin', remote.dir]);
+      const runner = getGitRunner();
+
+      expect(
+        await rejection(
+          runner.exec(['add', '--', '../outside.txt'], { cwd: repo.dir, isWrite: true }),
+        ),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'outside_repository' },
+      });
+      // `error: src refspec refs/heads/nosuch does not match any`
+      expect(
+        await rejection(
+          runner.exec(['push', '--porcelain', '--end-of-options', 'origin', 'refs/heads/nosuch'], {
+            cwd: repo.dir,
+            isWrite: true,
+          }),
+        ),
+      ).toMatchObject({ code: JsonRpcErrorCode.NotFound, data: { reason: 'ref_not_found' } });
+
+      await repo.commitFile('c.txt', 'base\n', 'feat: base');
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('c.txt', 'side\n', 'feat: side');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('c.txt', 'main\n', 'feat: main');
+      expect(() => repo.git(['merge', 'side'])).toThrow();
+      await repo.writeFile('c.txt', 'resolved\n');
+      repo.git(['add', 'c.txt']);
+      // `fatal: You have not concluded your merge (MERGE_HEAD exists).`
+      expect(
+        await rejection(
+          runner.exec(['merge', '--no-edit', '--end-of-options', 'side'], {
+            cwd: repo.dir,
+            isWrite: true,
+          }),
+        ),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'operation_in_progress' },
+      });
+    });
+
+    it('reads hook_rejected from the line git adds when a merge hook fails, not from a hook name in other output', async () => {
+      const repo = await makeRepo();
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('side.txt', 's\n', 'feat: side');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('main.txt', 'm\n', 'feat: main');
+      const runner = getGitRunner();
+
+      // A failure that merely names `pre-commit` is not a hook rejection.
+      expect(
+        await rejection(
+          runner.exec(['merge', '--no-edit', '--end-of-options', 'pre-commit-fix'], {
+            cwd: repo.dir,
+            isWrite: true,
+          }),
+        ),
+      ).toMatchObject({ code: JsonRpcErrorCode.InternalError });
+
+      await fs.writeFile(
+        path.join(repo.dir, '.git', 'hooks', 'commit-msg'),
+        '#!/bin/sh\necho "policy says no" >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+      expect(
+        await rejection(
+          runner.exec(['merge', '--no-edit', '--end-of-options', 'side'], {
+            cwd: repo.dir,
+            isWrite: true,
+          }),
+        ),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'hook_rejected',
+          hookOutput:
+            "policy says no\nNot committing merge; use 'git commit' to complete the merge.",
+        },
+      });
+    });
+
+    it('maps a taken or blocked ref name to its refExists reason', async () => {
+      const repo = await makeRepo();
+      repo.git(['branch', 'feature']);
+      repo.git(['tag', 'v1']);
+      const runner = getGitRunner();
+      const stderrOf = async (args: string[]) =>
+        (await runner.exec(args, { cwd: repo.dir, isWrite: true, allowNonZeroExit: [128] })).stderr;
+
+      for (const branch of ['feature', 'feature/x']) {
+        expect(
+          classifyGitStderr(await stderrOf(['branch', '--end-of-options', branch]), {
+            refExists: { reason: 'branch_exists', branch },
+          }),
+          branch,
+        ).toMatchObject({ code: JsonRpcErrorCode.Conflict, data: { reason: 'branch_exists' } });
+      }
+      for (const tag of ['v1', 'v1/rc']) {
+        expect(
+          classifyGitStderr(await stderrOf(['tag', '--end-of-options', tag]), {
+            refExists: { reason: 'tag_exists', tag },
+          }),
+          tag,
+        ).toMatchObject({ code: JsonRpcErrorCode.Conflict, data: { reason: 'tag_exists' } });
+      }
     });
   });
 });

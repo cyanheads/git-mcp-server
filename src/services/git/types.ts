@@ -300,14 +300,18 @@ export interface CleanResult {
   preview: boolean;
 }
 
-/** Orientation snapshot returned by `git_set_working_dir`. */
+/**
+ * Orientation snapshot returned by `git_set_working_dir` and behind
+ * `git_wrapup_instructions` diagnostics. The status-derived fields (branch,
+ * head, tracking, counts, operation) are all absent when the status read failed.
+ */
 export interface RepoSnapshot {
   ahead?: number;
   behind?: number;
-  branch: string | null;
-  conflictCount: number;
-  head: string | null;
-  isClean: boolean;
+  branch?: string | null;
+  conflictCount?: number;
+  head?: string | null;
+  isClean?: boolean;
   operation?: InProgressOperation;
   recentCommits: Array<{
     author: string;
@@ -325,20 +329,32 @@ export interface RepoSnapshot {
     fetchUrl: string;
     name: string;
   }>;
-  stagedCount: number;
-  unstagedCount: number;
-  untrackedCount: number;
+  stagedCount?: number;
+  unstagedCount?: number;
+  untrackedCount?: number;
   upstream?: string;
 }
 
 /** Execution options for `GitRunner.exec`. */
 export interface GitRunOptions {
   allowNonZeroExit?: readonly number[];
+  /**
+   * Config set for this invocation only, passed as `git -c key=value` ahead of
+   * the subcommand (and inherited by any git process it starts). Server-supplied
+   * values only: no tool input may reach a key or value.
+   */
+  configOverrides?: Readonly<Record<string, string>>;
   cwd?: string;
   env?: Record<string, string | undefined>;
   isWrite?: boolean;
-  maxBufferBytes?: number;
   stdin?: Buffer | string;
+  /**
+   * Read at most this many stdout bytes. Longer output stops the child and
+   * resolves with that prefix (cut back to a whole UTF-8 character), exit code
+   * 0, and `stdoutTruncated: true`. The `GIT_MAX_BUFFER_SIZE_MB` cap still
+   * throws first when it is the smaller of the two.
+   */
+  stdoutLimitBytes?: number;
   timeoutMs?: number;
 }
 
@@ -347,4 +363,6 @@ export interface GitRunResult {
   exitCode: number;
   stderr: string;
   stdout: string;
+  /** Present when `stdoutLimitBytes` cut the output short. */
+  stdoutTruncated?: true;
 }

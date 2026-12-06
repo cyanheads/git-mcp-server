@@ -74,18 +74,13 @@ export async function requireDestructiveConfirmation(
     });
   }
 
-  // 1. Redeem first: load and immediately delete any referenced approval record
-  //    so an approved response can never be replayed.
-  const rawState = ctx.inputs.state<unknown>();
+  /**
+   * 1. Redeem first: load and immediately delete the approval record the
+   *    requestState names, so an approved response can never be replayed.
+   */
+  const requestState = ctx.inputs.state();
   const approvalId =
-    typeof rawState === 'string' && UUID_RE.test(rawState)
-      ? rawState
-      : typeof rawState === 'object' &&
-          rawState !== null &&
-          typeof (rawState as { approvalId?: unknown }).approvalId === 'string' &&
-          UUID_RE.test((rawState as { approvalId: string }).approvalId)
-        ? (rawState as { approvalId: string }).approvalId
-        : undefined;
+    requestState !== undefined && UUID_RE.test(requestState) ? requestState : undefined;
 
   let storedRecord: z.infer<typeof PendingApprovalSchema> | null = null;
   if (approvalId !== undefined) {
@@ -106,19 +101,12 @@ export async function requireDestructiveConfirmation(
   };
   const recordMatches = storedRecord !== null && isDeepStrictEqual(storedRecord, expected);
 
-  // 3. Evaluate elicitation response only when backed by a valid, matching record.
-  const view = ctx.inputs.view('confirm');
-  if (recordMatches && view.kind === 'elicit') {
-    if (view.action !== 'accept') {
-      throw validationError(request.declinedMessage, {
-        reason: 'confirmation_declined',
-        operation: request.operation,
-        target: request.target,
-      });
-    }
-
-    const accepted = ctx.inputs.accepted('confirm', ElicitConfirmSchema);
-    if (accepted?.confirm === true) {
+  /**
+   * 3. Evaluate the elicitation response only when backed by a valid, matching
+   *    record. A decline, a cancel, and `confirm: false` all end the call.
+   */
+  if (recordMatches && ctx.inputs.view('confirm').kind === 'elicit') {
+    if (ctx.inputs.accepted('confirm', ElicitConfirmSchema)?.confirm === true) {
       return { confirmed: true };
     }
     throw validationError(request.declinedMessage, {
@@ -128,8 +116,10 @@ export async function requireDestructiveConfirmation(
     });
   }
 
-  // 4. Missing, mismatched, expired, or replayed: mint a fresh single-use record
-  //    and suspend the handler via ctx.requestInput.
+  /**
+   * 4. Missing, mismatched, expired, or replayed: mint a fresh single-use record
+   *    and suspend the handler via ctx.requestInput.
+   */
   const freshId = randomUUID();
   await ctx.state.set(`${CONFIRM_STATE_PREFIX}${freshId}`, expected, {
     ttl: CONFIRM_TTL_SECONDS,

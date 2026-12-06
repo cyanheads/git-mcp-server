@@ -40,7 +40,7 @@ const RawServerConfigSchema = z.object({
   elicitConfirmation: z.stringbool().default(false),
 });
 
-const RAW_ENV_MAP: Record<string, string> = {
+const RAW_ENV_MAP = {
   baseDir: 'GIT_BASE_DIR',
   signCommits: 'GIT_SIGN_COMMITS',
   authorName: 'GIT_AUTHOR_NAME',
@@ -57,15 +57,10 @@ const RAW_ENV_MAP: Record<string, string> = {
   readOnly: 'GIT_READ_ONLY',
   protectedBranches: 'GIT_PROTECTED_BRANCHES',
   elicitConfirmation: 'GIT_ELICIT_CONFIRMATION',
-};
+} satisfies Record<keyof z.infer<typeof RawServerConfigSchema>, string>;
 
-const ReadOnlyFlagSchema = z.object({
-  readOnly: z.stringbool().default(false),
-});
-
-const ElicitConfirmationFlagSchema = z.object({
-  elicitConfirmation: z.stringbool().default(false),
-});
+const ReadOnlyFlagSchema = RawServerConfigSchema.pick({ readOnly: true });
+const ElicitConfirmationFlagSchema = RawServerConfigSchema.pick({ elicitConfirmation: true });
 
 /** Resolved, validated server configuration for `git-mcp-server`. */
 export interface ServerConfig {
@@ -203,7 +198,7 @@ export function isReadOnlyMode(env?: Record<string, string | undefined>): boolea
   if (env === undefined && cachedConfig !== undefined) {
     return cachedConfig.readOnly;
   }
-  return parseEnvConfig(ReadOnlyFlagSchema, { readOnly: 'GIT_READ_ONLY' }, env).readOnly;
+  return parseEnvConfig(ReadOnlyFlagSchema, { readOnly: RAW_ENV_MAP.readOnly }, env).readOnly;
 }
 
 /**
@@ -216,7 +211,7 @@ export function isElicitConfirmationMode(env?: Record<string, string | undefined
   }
   return parseEnvConfig(
     ElicitConfirmationFlagSchema,
-    { elicitConfirmation: 'GIT_ELICIT_CONFIRMATION' },
+    { elicitConfirmation: RAW_ENV_MAP.elicitConfirmation },
     env,
   ).elicitConfirmation;
 }
