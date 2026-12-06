@@ -147,6 +147,14 @@ export const gitResetTool = tool('git_reset', {
       thrownBy: 'service',
     },
     {
+      reason: 'no_commits',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Mode keep was used on a branch with no commits yet; git needs a HEAD commit to keep local changes against.',
+      recovery:
+        "Reset with mode: 'hard' instead (local changes are captured first), or make a first commit with git_commit and reset again.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Reading repository status or the changed paths exceeded the server output buffer limit, before or after resetting.',

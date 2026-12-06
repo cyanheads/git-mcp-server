@@ -788,6 +788,20 @@ export function classifyGitStderr(
     });
   }
 
+  // `reset --keep` and `stash push` both refuse on a branch with no commits yet.
+  if (
+    lower.includes('you do not have a valid head') ||
+    lower.includes('you do not have the initial commit yet')
+  ) {
+    return validationError(
+      `${cmd} needs a commit, and the current branch has none yet: ${stderr}`,
+      {
+        reason: 'no_commits',
+        stderr,
+      },
+    );
+  }
+
   // Signing failures
   if (
     lower.includes('gpg failed to sign') ||

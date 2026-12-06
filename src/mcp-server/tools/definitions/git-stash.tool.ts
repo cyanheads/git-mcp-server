@@ -204,6 +204,14 @@ export const gitStashTool = tool('git_stash', {
       thrownBy: 'service',
     },
     {
+      reason: 'no_commits',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Mode push was called on a branch with no commits yet; a stash records changes against a HEAD commit.',
+      recovery:
+        "Make a first commit with git_commit (filesToStage limits it to chosen files), then call git_stash { mode: 'push' } again.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'pathspec_no_match',
       code: JsonRpcErrorCode.NotFound,
       when: 'Mode push was given paths that match no tracked file.',

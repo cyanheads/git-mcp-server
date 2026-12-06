@@ -234,6 +234,14 @@ export const gitCommitTool = tool('git_commit', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A filesToStage entry resolves outside the repository.',
+      recovery:
+        'Pass filesToStage entries relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'pathspec_no_match',
       code: JsonRpcErrorCode.NotFound,
       when: 'A filesToStage entry matched no files.',

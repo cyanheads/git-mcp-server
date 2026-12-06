@@ -471,6 +471,23 @@ describe('Local write tools (real git)', () => {
         data: { reason: 'operation_in_progress', operation: 'merge' },
       });
     });
+
+    it('declares outside_repository for a filesToStage entry outside the repository', async () => {
+      const res = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        filesToStage: ['../outside.txt'],
+        message: 'feat: outside',
+      });
+      expect(getErrorData(res)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'outside_repository',
+          recovery: {
+            hint: 'Pass filesToStage entries relative to the repository root that stay inside it, or set path to the repository holding those files.',
+          },
+        },
+      });
+    });
   });
 
   // ==========================================================================
@@ -729,6 +746,37 @@ describe('Local write tools (real git)', () => {
       expect(repo.git(['show', `${capture!.hash}:deleted.txt`])).toBe('local d\n');
       expect(repo.git(['show', `${capture!.hash}:moved.txt`])).toBe('local m\n');
     });
+
+    it('declares no_commits for mode keep on a branch with no commits yet, and the hard reset it names works there', async () => {
+      const unbornRepo = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unbornRepo.cleanup);
+      await unbornRepo.writeFile('staged.txt', 'staged\n');
+      unbornRepo.git(['add', 'staged.txt']);
+      await unbornRepo.writeFile('staged.txt', 'staged, then modified\n');
+      await unbornRepo.writeFile('untracked.txt', 'untracked\n');
+
+      const keep = await runToolContract(gitResetTool, { path: unbornRepo.dir, mode: 'keep' });
+      expect(getErrorData(keep)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'no_commits',
+          recovery: {
+            hint: "Reset with mode: 'hard' instead (local changes are captured first), or make a first commit with git_commit and reset again.",
+          },
+        },
+      });
+      expect(unbornRepo.git(['status', '--porcelain'])).toBe('AM staged.txt\n?? untracked.txt\n');
+
+      const hard = await runToolContract(gitResetTool, { path: unbornRepo.dir, mode: 'hard' });
+      expect(hard.isError).not.toBe(true);
+      const capture = (getStructured(hard).recovery as Array<{ hash: string; kind: string }>).find(
+        (r) => r.kind === 'files',
+      );
+      expect(unbornRepo.git(['show', `${capture!.hash}:staged.txt`])).toBe(
+        'staged, then modified\n',
+      );
+      expect(unbornRepo.git(['status', '--porcelain'])).toBe('?? untracked.txt\n');
+    });
   });
 
   // ==========================================================================
@@ -893,6 +941,45 @@ describe('Local write tools (real git)', () => {
       expect(getErrorData(noMatch).data?.recovery).toEqual({
         hint: 'Check the paths against git_status; pass includeUntracked: true to stash untracked files.',
       });
+    });
+
+    it('declares no_commits for push on a branch with no commits yet, and stashes once a first commit exists', async () => {
+      const unbornRepo = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unbornRepo.cleanup);
+      await unbornRepo.writeFile('staged.txt', 'staged\n');
+      unbornRepo.git(['add', 'staged.txt']);
+      await unbornRepo.writeFile('staged.txt', 'staged, then modified\n');
+      await unbornRepo.writeFile('untracked.txt', 'untracked\n');
+
+      for (const includeUntracked of [false, true]) {
+        const push = await runToolContract(gitStashTool, {
+          path: unbornRepo.dir,
+          mode: 'push',
+          includeUntracked,
+        });
+        expect(getErrorData(push)).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'no_commits',
+            recovery: {
+              hint: "Make a first commit with git_commit (filesToStage limits it to chosen files), then call git_stash { mode: 'push' } again.",
+            },
+          },
+        });
+      }
+
+      const commit = await runToolContract(gitCommitTool, {
+        path: unbornRepo.dir,
+        message: 'feat: first',
+      });
+      expect(commit.isError).not.toBe(true);
+      const push = await runToolContract(gitStashTool, {
+        path: unbornRepo.dir,
+        mode: 'push',
+        includeUntracked: true,
+      });
+      expect(push.isError).not.toBe(true);
+      expect(getStructured(push)).toMatchObject({ status: { isClean: true } });
     });
   });
 
