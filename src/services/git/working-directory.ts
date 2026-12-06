@@ -9,7 +9,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { type Context, inputRequired, isInputRequiredSignal } from '@cyanheads/mcp-ts-core';
+import { type Context, inputRequired } from '@cyanheads/mcp-ts-core';
 import { type AppConfig, config as coreConfig } from '@cyanheads/mcp-ts-core/config';
 import {
   forbidden,
@@ -67,20 +67,25 @@ export function hasSessionStorage(ctx: Context): boolean {
   return typeof ctx.sessionId === 'string' && ctx.sessionId.length > 0;
 }
 
+type WorkingDirErrorReason =
+  | 'no_working_directory'
+  | 'ambiguous_working_directory'
+  | 'path_not_found'
+  | 'not_a_repository'
+  | 'outside_base_dir';
+
+/** Repository location as normalized by git, before the resolution source is attached. */
+type RepoLocation = Omit<ResolvedRepo, 'source'>;
+
 /**
  * Builds a request-aware recovery hint for working-directory errors, omitting
  * `git_set_working_dir` on sessionless HTTP connections and omitting `git_init`
  * in read-only mode.
  */
-export function dynamicWorkingDirRecovery(
+function dynamicWorkingDirRecovery(
   ctx: Context,
-  reason:
-    | 'no_working_directory'
-    | 'ambiguous_working_directory'
-    | 'path_not_found'
-    | 'not_a_repository'
-    | 'outside_base_dir',
-  extra?: { baseDir?: string; roots?: readonly string[] },
+  reason: WorkingDirErrorReason,
+  baseDir?: string,
 ): string {
   const sessionAvailable = hasSessionStorage(ctx);
   const readOnly = getServerConfig().readOnly;
@@ -108,12 +113,23 @@ export function dynamicWorkingDirRecovery(
         ? 'Call git_set_working_dir with an existing repository.'
         : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
     case 'outside_base_dir': {
-      const baseNote = extra?.baseDir ? ` (${extra.baseDir})` : '';
+      const baseNote = baseDir ? ` (${baseDir})` : '';
       return sessionAvailable
         ? `Use a path inside GIT_BASE_DIR${baseNote}; call git_set_working_dir with a repository under it.`
         : `Pass path with an absolute path inside GIT_BASE_DIR${baseNote}.`;
     }
   }
+}
+
+/** Error data carrying the request-aware recovery hint, or nothing when no request context is available. */
+function recoveryData(
+  ctx: Context | undefined,
+  reason: WorkingDirErrorReason,
+  baseDir?: string,
+): { recovery?: { hint: string } } {
+  return ctx === undefined
+    ? {}
+    : { recovery: { hint: dynamicWorkingDirRecovery(ctx, reason, baseDir) } };
 }
 
 /**
@@ -142,13 +158,25 @@ export async function resolveRealPathNearestAncestor(targetPath: string): Promis
   }
 }
 
-/** Returns true if `candidateReal` is equal to or strictly inside `baseReal`. */
-export function isPathInsideDir(candidateReal: string, baseReal: string): boolean {
+/**
+ * Returns true if `candidateReal` is equal to or strictly inside `baseReal`.
+ * Only a `..` path component escapes, so a child named `..cache` stays inside.
+ */
+function isPathInsideDir(candidateReal: string, baseReal: string): boolean {
   const compareCandidate =
     process.platform === 'win32' ? candidateReal.toLowerCase() : candidateReal;
   const compareBase = process.platform === 'win32' ? baseReal.toLowerCase() : baseReal;
   const relative = path.relative(compareBase, compareCandidate);
-  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/** True when `GIT_BASE_DIR` is unset or contains both the repository root and its git dir. */
+function isRepoInsideBaseDir(repo: RepoLocation): boolean {
+  const baseDir = getServerConfig().baseDir;
+  return (
+    baseDir === undefined ||
+    (isPathInsideDir(repo.root, baseDir) && isPathInsideDir(repo.gitDir, baseDir))
+  );
 }
 
 /**
@@ -160,20 +188,13 @@ export function isPathInsideDir(candidateReal: string, baseReal: string): boolea
 export async function assertPathInsideBaseDir(targetPath: string, ctx?: Context): Promise<string> {
   const resolved = await resolveRealPathNearestAncestor(targetPath);
   const baseDir = getServerConfig().baseDir;
-  if (baseDir === undefined) {
-    return resolved;
-  }
-
-  if (!isPathInsideDir(resolved, baseDir)) {
+  if (baseDir !== undefined && !isPathInsideDir(resolved, baseDir)) {
     throw forbidden(`Path "${targetPath}" resolves outside GIT_BASE_DIR.`, {
       reason: 'outside_base_dir',
       baseDir,
-      ...(ctx !== undefined
-        ? { recovery: { hint: dynamicWorkingDirRecovery(ctx, 'outside_base_dir', { baseDir }) } }
-        : {}),
+      ...recoveryData(ctx, 'outside_base_dir', baseDir),
     });
   }
-
   return resolved;
 }
 
@@ -196,19 +217,10 @@ export async function assertRepoFilePathsInsideBaseDir(
     if (relPath.startsWith(':')) {
       throw forbidden(
         `Git pathspec magic "${relPath}" is not permitted when GIT_BASE_DIR is configured.`,
-        {
-          reason: 'outside_base_dir',
-          baseDir,
-          ...(ctx !== undefined
-            ? {
-                recovery: { hint: dynamicWorkingDirRecovery(ctx, 'outside_base_dir', { baseDir }) },
-              }
-            : {}),
-        },
+        { reason: 'outside_base_dir', baseDir, ...recoveryData(ctx, 'outside_base_dir', baseDir) },
       );
     }
-    const joined = path.resolve(repoRoot, relPath);
-    await assertPathInsideBaseDir(joined, ctx);
+    await assertPathInsideBaseDir(path.resolve(repoRoot, relPath), ctx);
   }
 }
 
@@ -269,8 +281,7 @@ export async function getSessionWorkingDir(ctx: Context): Promise<string | null>
     return null;
   }
 
-  const stored = await ctx.state.get<string>(`${WORKING_DIR_STATE_PREFIX}${ctx.sessionId}`);
-  return typeof stored === 'string' && stored.length > 0 ? stored : null;
+  return (await ctx.state.get<string>(`${WORKING_DIR_STATE_PREFIX}${ctx.sessionId}`)) ?? null;
 }
 
 /**
@@ -305,7 +316,7 @@ export async function setSessionWorkingDir(
     await ctx.state.set(key, root, { ttl: ttlSeconds });
   }
 
-  return typeof previous === 'string' && previous.length > 0 ? previous : null;
+  return previous ?? null;
 }
 
 /**
@@ -316,7 +327,7 @@ export async function setSessionWorkingDir(
 export async function normalizeRepositoryRoot(
   dirPath: string,
   ctx?: Context,
-): Promise<{ bare: boolean; gitDir: string; root: string }> {
+): Promise<RepoLocation> {
   // Enforce GIT_BASE_DIR containment before touching the filesystem so callers
   // cannot probe existence (404 vs 403) outside GIT_BASE_DIR.
   const realDir = await assertPathInsideBaseDir(dirPath, ctx);
@@ -326,112 +337,73 @@ export async function normalizeRepositoryRoot(
   } catch (error) {
     throw notFound(
       `Directory "${dirPath}" does not exist.`,
-      {
-        reason: 'path_not_found',
-        path: dirPath,
-        ...(ctx !== undefined
-          ? { recovery: { hint: dynamicWorkingDirRecovery(ctx, 'path_not_found') } }
-          : {}),
-      },
+      { reason: 'path_not_found', path: dirPath, ...recoveryData(ctx, 'path_not_found') },
       { cause: error },
     );
   }
 
-  const runner = getGitRunner();
+  const repo = await probeRepository(realDir, ctx);
+  if (repo === null) {
+    throw notFound(`"${realDir}" is not inside a git repository.`, {
+      reason: 'not_a_repository',
+      path: realDir,
+      ...recoveryData(ctx, 'not_a_repository'),
+    });
+  }
 
-  const bareProbe = await runner.exec(
+  // The git dir can sit outside GIT_BASE_DIR (a `.git` gitfile pointing at an
+  // outside repository), and so can the root (a subdirectory inside GIT_BASE_DIR
+  // belonging to a parent repository outside it).
+  await assertPathInsideBaseDir(repo.gitDir, ctx);
+  await assertPathInsideBaseDir(repo.root, ctx);
+  return repo;
+}
+
+/**
+ * Asks git which repository contains `realDir`: the git dir as the root of a
+ * bare repository, else `--show-toplevel` (the git dir itself when run inside
+ * it). Returns null when `realDir` is not inside a repository.
+ */
+async function probeRepository(realDir: string, ctx?: Context): Promise<RepoLocation | null> {
+  const runner = getGitRunner();
+  const probe = await runner.exec(
     ['rev-parse', '--is-bare-repository', '--git-dir'],
     { cwd: realDir, allowNonZeroExit: [128] },
     ctx,
   );
+  if (probe.exitCode !== 0) return null;
 
-  if (bareProbe.exitCode !== 0) {
-    throw notFound(`"${realDir}" is not inside a git repository.`, {
-      reason: 'not_a_repository',
-      path: realDir,
-      ...(ctx !== undefined
-        ? { recovery: { hint: dynamicWorkingDirRecovery(ctx, 'not_a_repository') } }
-        : {}),
-    });
+  // Split on line terminators only: a path can begin or end with spaces.
+  const [isBare, rawGitDir = '.git'] = probe.stdout.split(/\r?\n/).filter(Boolean);
+  const gitDir = await resolveRealPathNearestAncestor(path.resolve(realDir, rawGitDir));
+  if (isBare === 'true') {
+    return { root: gitDir, gitDir, bare: true };
   }
 
-  const lines = bareProbe.stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const bare = lines[0] === 'true';
-  const rawGitDir = lines[1] ?? '.git';
-  const resolvedGitDir = await resolveRealPathNearestAncestor(path.resolve(realDir, rawGitDir));
-
-  // Verify the resolved gitDir itself lies inside GIT_BASE_DIR (blocks `.git`
-  // gitfiles inside GIT_BASE_DIR pointing to an outside repository's `.git`).
-  await assertPathInsideBaseDir(resolvedGitDir, ctx);
-
-  let root: string;
-  if (bare) {
-    root = resolvedGitDir;
-  } else {
-    const topLevel = await runner.exec(
-      ['rev-parse', '--show-toplevel'],
-      { cwd: realDir, allowNonZeroExit: [128] },
-      ctx,
-    );
-    if (topLevel.exitCode !== 0 || topLevel.stdout.trim().length === 0) {
-      root = resolvedGitDir;
-    } else {
-      root = await resolveRealPathNearestAncestor(topLevel.stdout.trim());
-    }
-  }
-
-  // Re-verify containment on the normalized repository root (a subdirectory inside
-  // GIT_BASE_DIR could belong to a parent repository outside GIT_BASE_DIR).
-  await assertPathInsideBaseDir(root, ctx);
-
-  return { root, gitDir: resolvedGitDir, bare };
+  const topLevel = await runner.exec(
+    ['rev-parse', '--show-toplevel'],
+    { cwd: realDir, allowNonZeroExit: [128] },
+    ctx,
+  );
+  const topLevelPath = topLevel.stdout.replace(/\r?\n$/, '');
+  const root =
+    topLevel.exitCode === 0 && topLevelPath.length > 0
+      ? await resolveRealPathNearestAncestor(topLevelPath)
+      : gitDir;
+  return { root, gitDir, bare: false };
 }
 
-/** Silently probes whether `dirPath` is a git repo without throwing. */
-async function probeRepoSilently(
+/** Probes a client root or the launch directory; null when it is missing or not in a repository. */
+async function probeCandidateDirectory(
   dirPath: string,
   ctx: Context,
-): Promise<{ bare: boolean; gitDir: string; root: string } | null> {
+): Promise<RepoLocation | null> {
   try {
     await fs.stat(dirPath);
-    const realDir = await resolveRealPathNearestAncestor(dirPath);
-    const runner = getGitRunner();
-
-    const probe = await runner.exec(
-      ['rev-parse', '--is-bare-repository', '--git-dir'],
-      { cwd: realDir, allowNonZeroExit: [128] },
-      ctx,
-    );
-    if (probe.exitCode !== 0) return null;
-
-    const lines = probe.stdout
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    const bare = lines[0] === 'true';
-    const rawGitDir = lines[1] ?? '.git';
-    const gitDir = await resolveRealPathNearestAncestor(path.resolve(realDir, rawGitDir));
-
-    if (bare) {
-      return { root: gitDir, gitDir, bare: true };
-    }
-
-    const topLevel = await runner.exec(
-      ['rev-parse', '--show-toplevel'],
-      { cwd: realDir, allowNonZeroExit: [128] },
-      ctx,
-    );
-    const root =
-      topLevel.exitCode === 0 && topLevel.stdout.trim().length > 0
-        ? await resolveRealPathNearestAncestor(topLevel.stdout.trim())
-        : gitDir;
-    return { root, gitDir, bare: false };
   } catch {
     return null;
   }
+  return probeRepository(await resolveRealPathNearestAncestor(dirPath), ctx);
 }
 
 /**
@@ -442,25 +414,19 @@ async function probeRepoSilently(
  * 4. Launch directory (`launch-directory`, stdio only)
  */
 export async function resolveRepository(ctx: Context, pathArg?: string): Promise<ResolvedRepo> {
-  const trimmedPath = pathArg?.trim();
-
-  // Step 1: explicit `path` argument
-  if (trimmedPath !== undefined && trimmedPath.length > 0) {
-    let targetPath: string;
-    if (path.isAbsolute(trimmedPath)) {
-      targetPath = trimmedPath;
-    } else {
+  // Step 1: explicit `path` argument, used verbatim — whitespace is part of a
+  // directory name, and the input schemas already map blank strings to undefined.
+  if (pathArg !== undefined) {
+    let targetPath = pathArg;
+    if (!path.isAbsolute(pathArg)) {
       const sessionRoot = await getSessionWorkingDir(ctx);
       if (sessionRoot === null) {
-        throw validationError(
-          `Relative path "${trimmedPath}" requires an active session repository.`,
-          {
-            reason: 'no_working_directory',
-            recovery: { hint: dynamicWorkingDirRecovery(ctx, 'no_working_directory') },
-          },
-        );
+        throw validationError(`Relative path "${pathArg}" requires an active session repository.`, {
+          reason: 'no_working_directory',
+          ...recoveryData(ctx, 'no_working_directory'),
+        });
       }
-      targetPath = path.resolve(sessionRoot, trimmedPath);
+      targetPath = path.resolve(sessionRoot, pathArg);
     }
 
     const normalized = await normalizeRepositoryRoot(targetPath, ctx);
@@ -478,56 +444,44 @@ export async function resolveRepository(ctx: Context, pathArg?: string): Promise
   const rootsView = ctx.inputs.view('roots');
   if (rootsView.kind === 'roots') {
     const baseDir = getServerConfig().baseDir;
-    const uniqueByRoot = new Map<string, { bare: boolean; gitDir: string; root: string }>();
-    for (const rootEntry of rootsView.roots.slice(0, MAX_CLIENT_ROOTS)) {
-      if (!rootEntry.uri.startsWith('file://')) continue;
+    const reposByRoot = new Map<string, RepoLocation>();
+    for (const { uri } of rootsView.roots.slice(0, MAX_CLIENT_ROOTS)) {
+      if (!uri.startsWith('file://')) continue;
       let fsPath: string;
       try {
-        fsPath = fileURLToPath(rootEntry.uri);
+        fsPath = fileURLToPath(uri);
       } catch {
         continue;
       }
-      if (baseDir !== undefined) {
-        const realFsPath = await resolveRealPathNearestAncestor(fsPath);
-        if (!isPathInsideDir(realFsPath, baseDir)) {
-          continue;
-        }
+      // Skip outside roots before probing so they are never echoed in data.roots.
+      if (
+        baseDir !== undefined &&
+        !isPathInsideDir(await resolveRealPathNearestAncestor(fsPath), baseDir)
+      ) {
+        continue;
       }
-      const probed = await probeRepoSilently(fsPath, ctx);
-      if (probed) {
-        if (
-          baseDir !== undefined &&
-          (!isPathInsideDir(probed.root, baseDir) || !isPathInsideDir(probed.gitDir, baseDir))
-        ) {
-          continue;
-        }
-        uniqueByRoot.set(probed.root, probed);
+      const repo = await probeCandidateDirectory(fsPath, ctx);
+      if (repo !== null && isRepoInsideBaseDir(repo)) {
+        reposByRoot.set(repo.root, repo);
       }
     }
 
-    if (uniqueByRoot.size === 1) {
-      const onlyRepo = [...uniqueByRoot.values()][0];
-      if (onlyRepo) {
-        await assertPathInsideBaseDir(onlyRepo.root, ctx);
-        await assertPathInsideBaseDir(onlyRepo.gitDir, ctx);
-        return { ...onlyRepo, source: 'client-root' };
-      }
-    }
-
-    if (uniqueByRoot.size > 1) {
-      const roots = [...uniqueByRoot.keys()];
+    if (reposByRoot.size > 1) {
+      const roots = [...reposByRoot.keys()];
       throw validationError(
         `Multiple client roots are git repositories (${roots.length} found); specify which one to use.`,
         {
           reason: 'ambiguous_working_directory',
           roots,
-          recovery: {
-            hint: dynamicWorkingDirRecovery(ctx, 'ambiguous_working_directory', { roots }),
-          },
+          ...recoveryData(ctx, 'ambiguous_working_directory'),
         },
       );
     }
-    // 0 client roots resolved to a repository -> fall through to Step 4.
+    const [onlyRepo] = reposByRoot.values();
+    if (onlyRepo !== undefined) {
+      return { ...onlyRepo, source: 'client-root' };
+    }
+    // No client root resolved to a repository -> fall through to Step 4.
   } else if (ctx.clientCapabilities?.roots) {
     return ctx.requestInput(
       { inputRequests: { roots: inputRequired.listRoots() } },
@@ -537,28 +491,30 @@ export async function resolveRepository(ctx: Context, pathArg?: string): Promise
 
   // Step 4: launch directory (stdio only)
   if (getRuntime().transportType === 'stdio') {
-    const launchRepo = await probeRepoSilently(getLaunchCwd(), ctx);
-    if (launchRepo) {
-      const baseDir = getServerConfig().baseDir;
-      if (
-        baseDir === undefined ||
-        (isPathInsideDir(launchRepo.root, baseDir) && isPathInsideDir(launchRepo.gitDir, baseDir))
-      ) {
-        return { ...launchRepo, source: 'launch-directory' };
-      }
+    const launchRepo = await probeCandidateDirectory(getLaunchCwd(), ctx);
+    if (launchRepo !== null && isRepoInsideBaseDir(launchRepo)) {
+      return { ...launchRepo, source: 'launch-directory' };
     }
   }
 
   throw validationError('No git repository could be resolved for this call.', {
     reason: 'no_working_directory',
-    recovery: { hint: dynamicWorkingDirRecovery(ctx, 'no_working_directory') },
+    ...recoveryData(ctx, 'no_working_directory'),
   });
 }
 
+/** Resolution failures that mean no repository is there to use. */
+const NO_REPOSITORY_REASONS: ReadonlySet<unknown> = new Set<WorkingDirErrorReason>([
+  'no_working_directory',
+  'path_not_found',
+  'not_a_repository',
+]);
+
 /**
- * Attempts repository resolution without failing when no repository is active
- * (used by `git_wrapup_instructions`). Lets `InputRequiredSignal` and
- * `outside_base_dir` propagate.
+ * Attempts repository resolution, returning null when no repository resolves
+ * (used by `git_wrapup_instructions` and `git://working-directory`). Every
+ * other failure propagates: `outside_base_dir`, `ambiguous_working_directory`,
+ * `InputRequiredSignal`, cancellation, and git or filesystem errors.
  */
 export async function tryResolveRepository(
   ctx: Context,
@@ -567,12 +523,9 @@ export async function tryResolveRepository(
   try {
     return await resolveRepository(ctx, pathArg);
   } catch (error) {
-    if (isInputRequiredSignal(error)) {
-      throw error;
+    if (error instanceof McpError && NO_REPOSITORY_REASONS.has(error.data?.reason)) {
+      return null;
     }
-    if (error instanceof McpError && error.data?.reason === 'outside_base_dir') {
-      throw error;
-    }
-    return null;
+    throw error;
   }
 }

@@ -12,14 +12,26 @@ import { getServerConfig } from '@/config/server-config.js';
 import { type GitRunner, redactCredentials } from './git-runner.js';
 
 /** Signing behavior selected from `GIT_SIGN_COMMITS`. */
-export type SigningMode = 'config' | 'force-with-fallback' | 'disabled';
+type SigningMode = 'config' | 'force-with-fallback' | 'disabled';
 
 /** Flag set for a commit-creating or tag-creating git command. */
-export interface ResolvedSigningFlags {
+interface ResolvedSigningFlags {
   flags: readonly string[];
   mode: SigningMode;
   unsignedFlags: readonly string[];
 }
+
+/** Commits read back per `git show` invocation, keeping argv well under Windows' limit. */
+const SIGNATURE_READBACK_CHUNK_SIZE = 100;
+
+/**
+ * Splits `git show --format=raw` output into commit records. Message lines are
+ * indented, so `commit <hash>` at column 0 only ever starts a record.
+ */
+const RAW_COMMIT_RECORD_RE = /^commit [0-9a-f]+$/m;
+
+/** A `gpgsig` or `gpgsig-sha256` header line; signature continuation lines start with a space. */
+const SIGNATURE_HEADER_RE = /^gpgsig(?:-sha256)? /m;
 
 /**
  * Selects signing flags according to `GIT_SIGN_COMMITS`:
@@ -27,7 +39,7 @@ export interface ResolvedSigningFlags {
  * - `true`: force signing (`--gpg-sign` / `-s`) with unsigned fallback on failure
  * - `false`: disable signing (`--no-gpg-sign` / `--no-sign`)
  */
-export function resolveSigningMode(kind: 'commit' | 'tag'): ResolvedSigningFlags {
+function resolveSigningMode(kind: 'commit' | 'tag'): ResolvedSigningFlags {
   const signCommits = getServerConfig().signCommits;
   const unsignedFlags = kind === 'commit' ? (['--no-gpg-sign'] as const) : (['--no-sign'] as const);
 
@@ -89,6 +101,20 @@ export function isSigningFailureStderr(stderr: string): boolean {
   return false;
 }
 
+/**
+ * Builds the `signing_failed` error a commit- or tag-creating step throws from
+ * inside a `runWithSigningFallback` `run` callback, which recognizes it by
+ * reason and either retries unsigned or throws its own `signing_failed`.
+ * `command` names the failing invocation (`merge`, `rebase --continue`).
+ */
+export function signingFailedError(command: string, rawStderr: string): McpError {
+  const stderr = redactCredentials(rawStderr.trim());
+  return configurationError(`git ${command} failed to sign: ${stderr}`, {
+    reason: 'signing_failed',
+    stderr,
+  });
+}
+
 /** Checks whether an error thrown during a git operation is a signing failure. */
 function isSigningError(error: unknown): { matched: boolean; stderr: string } {
   if (error instanceof McpError) {
@@ -105,29 +131,21 @@ function isSigningError(error: unknown): { matched: boolean; stderr: string } {
 
 /**
  * Reads back whether a commit object actually carries a `gpgsig` or
- * `gpgsig-sha256` signature header (`git cat-file commit <sha>`).
+ * `gpgsig-sha256` signature header.
  */
-export async function readCommitSigned(
+export function readCommitSigned(
   repoRoot: string,
   sha: string,
   runner: GitRunner,
   ctx?: Context,
 ): Promise<boolean> {
-  const result = await runner.exec(
-    ['cat-file', 'commit', '--end-of-options', sha],
-    { cwd: repoRoot, isWrite: false },
-    ctx,
-  );
-
-  // Commit headers precede the first blank line.
-  const blankIdx = result.stdout.indexOf('\n\n');
-  const headerBlock = blankIdx === -1 ? result.stdout : result.stdout.slice(0, blankIdx);
-  return /^(?:gpgsig|gpgsig-sha256)\s/m.test(headerBlock);
+  return readCommitsAllSigned(repoRoot, [sha], runner, ctx);
 }
 
 /**
- * Returns true only when every commit in `shas` is signed (returns false for an
- * empty list).
+ * Returns true only when every commit in `shas` carries a signature header
+ * (false for an empty list). Reads the raw commit headers with one
+ * `git show -s --format=raw` per 100 commits.
  */
 export async function readCommitsAllSigned(
   repoRoot: string,
@@ -136,8 +154,28 @@ export async function readCommitsAllSigned(
   ctx?: Context,
 ): Promise<boolean> {
   if (shas.length === 0) return false;
-  const checks = await Promise.all(shas.map((sha) => readCommitSigned(repoRoot, sha, runner, ctx)));
-  return checks.every(Boolean);
+  for (let i = 0; i < shas.length; i += SIGNATURE_READBACK_CHUNK_SIZE) {
+    const result = await runner.exec(
+      [
+        'show',
+        '-s',
+        '--format=raw',
+        '--color=never',
+        '--end-of-options',
+        ...shas.slice(i, i + SIGNATURE_READBACK_CHUNK_SIZE),
+      ],
+      { cwd: repoRoot, isWrite: false },
+      ctx,
+    );
+    const records = result.stdout.split(RAW_COMMIT_RECORD_RE).slice(1);
+    const allSigned = records.every((record) => {
+      // Commit headers precede the first blank line.
+      const blankIdx = record.indexOf('\n\n');
+      return SIGNATURE_HEADER_RE.test(blankIdx === -1 ? record : record.slice(0, blankIdx));
+    });
+    if (records.length === 0 || !allSigned) return false;
+  }
+  return true;
 }
 
 /**
@@ -197,6 +235,8 @@ export async function checkTagNeedsMessageForSigning(
 /** Options for `runWithSigningFallback`. */
 export interface SigningFallbackOptions<T> {
   abortPartial?: () => Promise<void>;
+  /** Allow the `GIT_SIGN_COMMITS=true` unsigned retry on `continue` (a plain `git commit`, not a sequencer step). */
+  allowContinueUnsignedRetry?: boolean;
   ctx?: Context;
   kind: 'commit' | 'tag';
   phase: 'start' | 'continue';
@@ -219,7 +259,7 @@ export interface SigningFallbackResult<T> {
  *   non-sequencer commit (e.g., `git_merge` continue calling `git commit`).
  */
 export async function runWithSigningFallback<T>(
-  options: SigningFallbackOptions<T> & { allowContinueUnsignedRetry?: boolean },
+  options: SigningFallbackOptions<T>,
 ): Promise<SigningFallbackResult<T>> {
   const { mode, flags, unsignedFlags } = resolveSigningMode(options.kind);
 
@@ -232,37 +272,16 @@ export async function runWithSigningFallback<T>(
       throw error;
     }
 
-    const sanitizedStderr = redactCredentials(check.stderr);
-
-    if (options.phase === 'continue') {
-      if (options.allowContinueUnsignedRetry && mode === 'force-with-fallback') {
-        options.ctx?.log.warning(
-          'Signing failed on continue; retrying unsigned because GIT_SIGN_COMMITS=true',
-          { kind: options.kind },
-        );
-        const result = await options.run(unsignedFlags);
-        return {
-          result,
-          signingWarning:
-            'Signing failed; completed unsigned because GIT_SIGN_COMMITS=true allows unsigned fallback.',
-        };
-      }
-
-      throw configurationError(
-        `Signing failed while continuing operation; conflict resolutions were left intact: ${sanitizedStderr}`,
-        { reason: 'signing_failed', stderr: sanitizedStderr },
-        { cause: error },
-      );
+    const isStart = options.phase === 'start';
+    // Only `start` may abort: a `continue` would throw away conflict resolutions.
+    if (isStart) {
+      await options.abortPartial?.();
     }
 
-    // phase === 'start': clean up any partial sequencer state first.
-    if (options.abortPartial) {
-      await options.abortPartial();
-    }
-
-    if (mode === 'force-with-fallback') {
+    if (mode === 'force-with-fallback' && (isStart || options.allowContinueUnsignedRetry)) {
       options.ctx?.log.warning('Signing failed; retrying unsigned because GIT_SIGN_COMMITS=true', {
         kind: options.kind,
+        phase: options.phase,
       });
       const result = await options.run(unsignedFlags);
       return {
@@ -272,8 +291,11 @@ export async function runWithSigningFallback<T>(
       };
     }
 
+    const sanitizedStderr = redactCredentials(check.stderr);
     throw configurationError(
-      `Signing failed: ${sanitizedStderr}`,
+      isStart
+        ? `Signing failed: ${sanitizedStderr}`
+        : `Signing failed while continuing operation; conflict resolutions were left intact: ${sanitizedStderr}`,
       { reason: 'signing_failed', stderr: sanitizedStderr },
       { cause: error },
     );

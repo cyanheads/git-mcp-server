@@ -58,11 +58,44 @@ function wrapCaptureError(step: string, error: unknown): McpError {
 }
 
 /**
- * Probes a list of incoming paths with chunked `git ls-files -o -z -- <chunk>`
- * (never `--directory`) to find untracked and ignored files that an incoming
- * git operation would overwrite.
+ * Lists the directories that incoming paths pass through which exist on disk
+ * as a file or symlink. Git replaces such a file to create the directory, so
+ * it is probed like an incoming path; a real directory is not, which keeps a
+ * large untracked tree (such as `node_modules/`) out of the probe.
  */
-export async function findAtRiskUntrackedPaths(
+async function findFilesBlockingDirectories(
+  root: string,
+  incomingPaths: readonly string[],
+): Promise<string[]> {
+  const ancestors = new Set<string>();
+  for (const incoming of incomingPaths) {
+    const segments = incoming.split('/');
+    for (let depth = 1; depth < segments.length; depth += 1) {
+      ancestors.add(segments.slice(0, depth).join('/'));
+    }
+  }
+
+  const blocking: string[] = [];
+  for (const dir of ancestors) {
+    try {
+      if (!(await fs.lstat(path.join(root, dir))).isDirectory()) {
+        blocking.push(dir);
+      }
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
+    }
+  }
+  return blocking;
+}
+
+/**
+ * Probes incoming paths, plus any file standing where an incoming directory
+ * goes, with chunked `git ls-files -o -z -- <chunk>` (never `--directory`) to
+ * find untracked and ignored files that an incoming git operation would
+ * overwrite.
+ */
+async function findAtRiskUntrackedPaths(
   root: string,
   incomingPaths: readonly string[],
   runner: GitRunner,
@@ -70,9 +103,10 @@ export async function findAtRiskUntrackedPaths(
 ): Promise<string[]> {
   const uniqueIncoming = [...new Set(incomingPaths.filter((p) => p.length > 0))];
   if (uniqueIncoming.length === 0) return [];
+  const probes = [...uniqueIncoming, ...(await findFilesBlockingDirectories(root, uniqueIncoming))];
 
   const atRisk = new Set<string>();
-  for (const chunk of chunkArray(uniqueIncoming, LS_FILES_CHUNK_SIZE)) {
+  for (const chunk of chunkArray(probes, LS_FILES_CHUNK_SIZE)) {
     const res = await runner.exec(
       ['ls-files', '-o', '-z', '--', ...chunk],
       { cwd: root, isWrite: false },
@@ -184,10 +218,9 @@ export async function captureWorkingTreeAndPaths(
 
   let currentStep = 'probe-at-risk-paths';
   try {
-    const probedAtRisk =
-      options.incomingPaths && options.incomingPaths.length > 0
-        ? await findAtRiskUntrackedPaths(root, options.incomingPaths, runner, ctx)
-        : [];
+    const probedAtRisk = options.incomingPaths
+      ? await findAtRiskUntrackedPaths(root, options.incomingPaths, runner, ctx)
+      : [];
     const untrackedToCapture = [
       ...new Set([...probedAtRisk, ...(options.explicitUntrackedPaths ?? [])]),
     ];
@@ -205,43 +238,13 @@ export async function captureWorkingTreeAndPaths(
     );
     const headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : undefined;
 
-    // Step 1: Build index commit (skipped on an unborn repository).
-    let indexCommitSha: string | undefined;
-    if (headSha) {
-      currentStep = 'index-commit';
-      const unmergedRes = await runner.exec(
-        ['ls-files', '--unmerged', '-z'],
-        { cwd: root, isWrite: false },
-        ctx,
-      );
-      let indexTree: string;
-      if (unmergedRes.stdout.length > 0) {
-        const headTreeRes = await runner.exec(
-          ['rev-parse', 'HEAD^{tree}'],
-          { cwd: root, isWrite: false },
-          ctx,
-        );
-        indexTree = headTreeRes.stdout.trim();
-      } else {
-        const writeTreeRes = await runner.exec(['write-tree'], { cwd: root, isWrite: false }, ctx);
-        indexTree = writeTreeRes.stdout.trim();
-      }
-
-      indexCommitSha = await runCommitTree(
-        root,
-        [indexTree, '-p', headSha, '-m', `git-mcp-server: index before ${tool} ${mode}`],
-        runner,
-        ctx,
-      );
-    }
-
-    // Step 2: Build working-tree commit on a temporary index inside gitDir.
+    // Both commits are built on a temporary index inside gitDir, copied from the real one.
     currentStep = 'temp-index-setup';
     const tmpIndexPath = path.join(gitDir, `git-mcp-recovery-index-${randomUUID()}`);
     const realIndexPath = path.join(gitDir, 'index');
-
-    let captureCommitSha: string;
-    try {
+    // Literal pathspecs: every path below is a file name, never a glob or magic.
+    const tmpEnv = { GIT_INDEX_FILE: tmpIndexPath, GIT_LITERAL_PATHSPECS: '1' };
+    const copyRealIndex = async (): Promise<void> => {
       try {
         await fs.copyFile(realIndexPath, tmpIndexPath);
       } catch (copyErr) {
@@ -249,9 +252,62 @@ export async function captureWorkingTreeAndPaths(
           throw copyErr;
         }
       }
+    };
 
-      const tmpEnv = { GIT_INDEX_FILE: tmpIndexPath };
+    let captureCommitSha: string;
+    try {
+      await copyRealIndex();
 
+      // Step 1: Build index commit (skipped on an unborn repository).
+      let indexCommitSha: string | undefined;
+      if (headSha) {
+        currentStep = 'index-commit';
+        const unmergedRes = await runner.exec(
+          ['ls-files', '--unmerged', '-z'],
+          { cwd: root, isWrite: false },
+          ctx,
+        );
+        const unmergedPaths = [
+          ...new Set(
+            unmergedRes.stdout
+              .split('\0')
+              .filter(Boolean)
+              .map((entry) => entry.slice(entry.indexOf('\t') + 1)),
+          ),
+        ];
+        // write-tree refuses unmerged entries: each conflicted path takes HEAD's
+        // version in the snapshot, while staged (stage-0) resolutions keep theirs.
+        for (const chunk of chunkArray(unmergedPaths, LS_FILES_CHUNK_SIZE)) {
+          await runner.exec(
+            ['reset', '-q', '--end-of-options', headSha, '--', ...chunk],
+            { cwd: root, isWrite: true, env: tmpEnv },
+            ctx,
+          );
+        }
+        const indexTreeRes = await runner.exec(
+          ['write-tree'],
+          { cwd: root, isWrite: true, env: tmpEnv },
+          ctx,
+        );
+        indexCommitSha = await runCommitTree(
+          root,
+          [
+            indexTreeRes.stdout.trim(),
+            '-p',
+            headSha,
+            '-m',
+            `git-mcp-server: index before ${tool} ${mode}`,
+          ],
+          runner,
+          ctx,
+        );
+        if (unmergedPaths.length > 0) {
+          // Restore the conflict stages so `add -u` records every conflicted path's working-tree content.
+          await copyRealIndex();
+        }
+      }
+
+      // Step 2: Build working-tree commit.
       if (includeTracked) {
         currentStep = 'stage-tracked';
         await runner.exec(['add', '-u'], { cwd: root, isWrite: true, env: tmpEnv }, ctx);

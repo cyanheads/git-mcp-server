@@ -6,7 +6,7 @@
  */
 
 import { completable, prompt, z } from '@cyanheads/mcp-ts-core';
-import { safeCodeSpan } from '../../tools/schemas/common.js';
+import { safeCodeSpan } from '../../tools/format/markdown-safety.js';
 
 const CREATE_TAG_OPTIONS = ['true', 'false'] as const;
 

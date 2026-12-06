@@ -9,34 +9,30 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
-import { initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
-import { commitChanges, manageTag } from '@/services/git/operations/local-write-ops.js';
-import { pullRemote } from '@/services/git/operations/remote-ops.js';
+import { getGitRunner, initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
+import { commitChanges } from '@/services/git/operations/local-write/commit-changes.js';
+import { manageTag } from '@/services/git/operations/local-write/manage-tag.js';
+import { pullRemote } from '@/services/git/operations/remote/pull-remote.js';
 import {
   cherryPickOperation,
-  mergeOperation,
-  rebaseOperation,
   revertOperation,
-} from '@/services/git/operations/sequencer-ops.js';
+} from '@/services/git/operations/sequencer/commit-replay.js';
+import { mergeOperation } from '@/services/git/operations/sequencer/merge-operation.js';
+import { rebaseOperation } from '@/services/git/operations/sequencer/rebase-operation.js';
 import { detectInProgressOperation } from '@/services/git/parsers/status.js';
-import type { ResolvedRepo } from '@/services/git/types.js';
+import { readCommitSigned, readCommitsAllSigned } from '@/services/git/signing.js';
 import { initWorkingDirectory, resetWorkingDirectory } from '@/services/git/working-directory.js';
-import { createTempDir, createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
+import {
+  createTempDir,
+  createTempGitRepo,
+  type TempGitRepo,
+  toResolvedRepo,
+} from '../helpers/git-test-repo.js';
 
 function hasCommitGpgSig(repo: TempGitRepo, sha: string): boolean {
   const raw = repo.git(['cat-file', 'commit', sha]);
@@ -77,8 +73,6 @@ describe('SSH signing matrix across all commit/tag-creating operations', () => {
   });
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetWorkingDirectory();
     resetGitRunner();
@@ -252,28 +246,27 @@ describe('SSH signing matrix across all commit/tag-creating operations', () => {
       expect(hasCommitGpgSig(repo, rebaseRes.head)).toBe(true);
     });
 
-    it('signs git_pull (merge and rebase strategies) when GIT_SIGN_COMMITS is unset and git config enables signing', async () => {
+    /** Pulls a diverged pair whose clone enables commit signing in git config, with GIT_SIGN_COMMITS unset. */
+    async function pullWithConfigSigning(strategy: 'merge' | 'rebase') {
       initServerConfig({});
-      const ctx = createMockContext();
+      const pair = await makeDivergedRemotePair();
+      configureSshSigning(pair.local, sshKeyPath, { commitSign: true, tagSign: false });
+      const res = await pullRemote({ path: pair.local.dir, strategy }, createMockContext());
+      return { local: pair.local, res };
+    }
 
-      // 7a. git_pull (strategy: 'merge')
-      const mergePair = await makeDivergedRemotePair();
-      configureSshSigning(mergePair.local, sshKeyPath, { commitSign: true, tagSign: false });
-      const pullMergeRes = await pullRemote({ path: mergePair.local.dir, strategy: 'merge' }, ctx);
-      expect(pullMergeRes.result).toBe('merged');
-      expect(pullMergeRes.signed).toBe(true);
-      expect(hasCommitGpgSig(mergePair.local, pullMergeRes.head ?? '')).toBe(true);
+    it('signs git_pull with the merge strategy when GIT_SIGN_COMMITS is unset and git config enables signing', async () => {
+      const { local, res } = await pullWithConfigSigning('merge');
+      expect(res.result).toBe('merged');
+      expect(res.signed).toBe(true);
+      expect(hasCommitGpgSig(local, res.head ?? '')).toBe(true);
+    });
 
-      // 7b. git_pull (strategy: 'rebase')
-      const rebasePair = await makeDivergedRemotePair();
-      configureSshSigning(rebasePair.local, sshKeyPath, { commitSign: true, tagSign: false });
-      const pullRebaseRes = await pullRemote(
-        { path: rebasePair.local.dir, strategy: 'rebase' },
-        ctx,
-      );
-      expect(pullRebaseRes.result).toBe('rebased');
-      expect(pullRebaseRes.signed).toBe(true);
-      expect(hasCommitGpgSig(rebasePair.local, pullRebaseRes.head ?? '')).toBe(true);
+    it('signs git_pull with the rebase strategy when GIT_SIGN_COMMITS is unset and git config enables signing', async () => {
+      const { local, res } = await pullWithConfigSigning('rebase');
+      expect(res.result).toBe('rebased');
+      expect(res.signed).toBe(true);
+      expect(hasCommitGpgSig(local, res.head ?? '')).toBe(true);
     });
 
     it('signs when GIT_SIGN_COMMITS=true even if repo commit.gpgSign/tag.gpgSign are false', async () => {
@@ -522,6 +515,43 @@ describe('SSH signing matrix across all commit/tag-creating operations', () => {
       expect(
         await detectInProgressOperation(path.join(rebasePair.local.dir, '.git')),
       ).toBeUndefined();
+    });
+  });
+
+  describe('signature read-back', () => {
+    it('reads up to 100 commits per git process and reports signed only when every commit carries a signature', async () => {
+      initServerConfig({});
+      const ctx = createMockContext();
+      const repo = await makeRepo();
+      configureSshSigning(repo, sshKeyPath, { commitSign: false, tagSign: false });
+      await repo.writeFile('signed.txt', 'signed\n');
+      repo.git(['add', '--', 'signed.txt']);
+      repo.git(['commit', '--gpg-sign', '-m', 'feat: signed']);
+      const signedSha = repo.git(['rev-parse', 'HEAD']).trim();
+      const unsignedSha = await repo.commitFile('unsigned.txt', 'unsigned\n', 'feat: unsigned');
+
+      const runner = getGitRunner();
+      const execSpy = vi.spyOn(runner, 'exec');
+      try {
+        expect(await readCommitsAllSigned(repo.dir, Array(150).fill(signedSha), runner, ctx)).toBe(
+          true,
+        );
+        expect(execSpy).toHaveBeenCalledTimes(2);
+
+        expect(
+          await readCommitsAllSigned(
+            repo.dir,
+            [...Array(100).fill(signedSha), unsignedSha],
+            runner,
+            ctx,
+          ),
+        ).toBe(false);
+        expect(await readCommitsAllSigned(repo.dir, [], runner, ctx)).toBe(false);
+        expect(await readCommitSigned(repo.dir, signedSha, runner, ctx)).toBe(true);
+        expect(await readCommitSigned(repo.dir, unsignedSha, runner, ctx)).toBe(false);
+      } finally {
+        execSpy.mockRestore();
+      }
     });
   });
 

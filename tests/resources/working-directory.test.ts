@@ -1,9 +1,11 @@
 /**
  * @fileoverview Tests for `git://working-directory` resource covering unset
- * state (`root: null`) and active session state after `git_set_working_dir`.
+ * state (`root: null`), active session state after `git_set_working_dir`, and
+ * an ambiguous client-root resolution.
  * @module tests/resources/working-directory.test
  */
 
+import { pathToFileURL } from 'node:url';
 import {
   createMockContext,
   createMockSession,
@@ -105,6 +107,27 @@ describe('workingDirectoryResource (git://working-directory)', () => {
     expect(afterSet).toEqual({
       root: repo.dir,
       source: 'session',
+    });
+  });
+
+  it('fails with ambiguous_working_directory rather than reporting no repository', async () => {
+    initWorkingDirectory({
+      mcpTransportType: 'http',
+      mcpStatefulSessionStaleTimeoutMs: 60_000,
+    });
+    const other = await createTempGitRepo({ parentDir: emptyBase.dir });
+
+    const ctx = createMockContext({
+      uri: new URL('git://working-directory'),
+      clientCapabilities: { roots: {} },
+      inputResponses: {
+        roots: {
+          roots: [{ uri: pathToFileURL(repo.dir).href }, { uri: pathToFileURL(other.dir).href }],
+        },
+      },
+    });
+    await expect(workingDirectoryResource.handler({}, ctx)).rejects.toMatchObject({
+      data: { reason: 'ambiguous_working_directory' },
     });
   });
 

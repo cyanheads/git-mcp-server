@@ -8,42 +8,27 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { getGitRunner, initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
-import {
-  manageBranch,
-  manageTag,
-  resetRepository,
-  restorePaths,
-  stashOperation,
-  switchBranch,
-} from '@/services/git/operations/local-write-ops.js';
-import { mergeOperation } from '@/services/git/operations/sequencer-ops.js';
+import { manageBranch } from '@/services/git/operations/local-write/manage-branch.js';
+import { manageTag } from '@/services/git/operations/local-write/manage-tag.js';
+import { resetRepository } from '@/services/git/operations/local-write/reset-repository.js';
+import { restorePaths } from '@/services/git/operations/local-write/restore-paths.js';
+import { stashOperation } from '@/services/git/operations/local-write/stash-operation.js';
+import { switchBranch } from '@/services/git/operations/local-write/switch-branch.js';
+import { mergeOperation } from '@/services/git/operations/sequencer/merge-operation.js';
 import { RECOVERY_REF_PREFIX } from '@/services/git/parsers/refs.js';
 import { captureWorkingTreeAndPaths } from '@/services/git/recovery.js';
-import type { ResolvedRepo } from '@/services/git/types.js';
-import { createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
-
-function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
-  return {
-    root: repo.dir,
-    gitDir: path.join(repo.dir, '.git'),
-    bare: false,
-    source: 'argument',
-  };
-}
+import { createTempGitRepo, type TempGitRepo, toResolvedRepo } from '../helpers/git-test-repo.js';
 
 describe('Recovery captures and restore round-trips', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetGitRunner();
     initServerConfig({});
@@ -126,6 +111,73 @@ describe('Recovery captures and restore round-trips', () => {
       expect(repo.git(['show', `${bothPin?.hash}:doc.txt`])).toBe('worktree on top of staged\n');
       // Second parent of the capture holds the index snapshot.
       expect(repo.git(['show', `${bothPin?.hash}^2:doc.txt`])).toBe('staged draft\n');
+    });
+
+    it('git_reset --hard captures an untracked file that an incoming directory replaces, without sweeping untracked directories', async () => {
+      const repo = await makeRepo();
+      const base = repo.git(['rev-parse', 'HEAD']).trim();
+      await repo.writeFile('d/a.txt', 'incoming file\n');
+      await repo.writeFile('vendor/new.txt', 'incoming vendor file\n');
+      repo.git(['add', '--', 'd/a.txt', 'vendor/new.txt']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'feat: add d/a.txt and vendor/new.txt']);
+      const withDirs = repo.git(['rev-parse', 'HEAD']).trim();
+      repo.git(['reset', '--hard', base]);
+
+      await repo.writeFile('d', 'precious untracked file\n');
+      await repo.writeFile('vendor/keep.txt', 'unrelated untracked file\n');
+
+      const ctx = createMockContext();
+      const res = await resetRepository(
+        toResolvedRepo(repo),
+        { mode: 'hard', target: withDirs },
+        ctx,
+      );
+
+      expect(await fs.readFile(path.join(repo.dir, 'd/a.txt'), 'utf8')).toBe('incoming file\n');
+      const cap = res.recovery?.find((r) => r.kind === 'files');
+      expect(cap?.paths).toEqual(['d']);
+      expect(repo.git(['show', `${cap?.hash}:d`])).toBe('precious untracked file\n');
+      expect(repo.git(['ls-tree', '-r', '--name-only', cap?.hash ?? ''])).not.toContain(
+        'vendor/keep.txt',
+      );
+    });
+
+    it('git_reset --hard mid-conflict keeps a staged resolution in the index capture while another path is still conflicted', async () => {
+      const repo = await makeRepo();
+      await repo.writeFile('a.txt', 'base a\n');
+      await repo.writeFile('b.txt', 'base b\n');
+      repo.git(['add', '--', 'a.txt', 'b.txt']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'feat: base']);
+      repo.git(['checkout', '-b', 'theirs']);
+      await repo.writeFile('a.txt', 'theirs a\n');
+      await repo.writeFile('b.txt', 'theirs b\n');
+      repo.git(['commit', '--no-gpg-sign', '-am', 'feat: theirs']);
+      repo.git(['checkout', 'main']);
+      await repo.writeFile('a.txt', 'ours a\n');
+      await repo.writeFile('b.txt', 'ours b\n');
+      repo.git(['commit', '--no-gpg-sign', '-am', 'feat: ours']);
+
+      const ctx = createMockContext();
+      const resolved = toResolvedRepo(repo);
+      const start = await mergeOperation(resolved, { mode: 'start', ref: 'theirs' }, ctx);
+      expect(start.result).toBe('conflicts');
+
+      // Resolve and stage a.txt, then keep editing it; b.txt stays conflicted.
+      await repo.writeFile('a.txt', 'staged resolution\n');
+      repo.git(['add', '--', 'a.txt']);
+      await repo.writeFile('a.txt', 'later unstaged edit\n');
+
+      const resetRes = await resetRepository(resolved, { mode: 'hard', target: 'HEAD' }, ctx);
+      expect(await fs.readFile(path.join(repo.dir, 'a.txt'), 'utf8')).toBe('ours a\n');
+      const cap = resetRes.recovery?.find((r) => r.kind === 'files');
+      expect(cap).toBeDefined();
+
+      // Second parent = index as it was: the staged resolution, and HEAD's version of the conflicted path.
+      expect(repo.git(['show', `${cap?.hash}^2:a.txt`])).toBe('staged resolution\n');
+      expect(repo.git(['show', `${cap?.hash}^2:b.txt`])).toBe('ours b\n');
+      // Capture tree = working tree, conflict markers included.
+      expect(repo.git(['show', `${cap?.hash}:a.txt`])).toBe('later unstaged edit\n');
+      expect(repo.git(['show', `${cap?.hash}:b.txt`])).toContain('<<<<<<<');
     });
 
     it('captures cleanly in an unborn repository (no HEAD commit yet) as a parentless recovery commit', async () => {

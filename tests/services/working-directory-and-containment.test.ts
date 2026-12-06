@@ -24,15 +24,19 @@ import {
   resetWorkingDirectory,
   resolveRepository,
   setSessionWorkingDir,
+  tryResolveRepository,
 } from '@/services/git/working-directory.js';
-import { createTempDir, createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
+import {
+  createTempDir,
+  createTempGitRepo,
+  runGitSync,
+  type TempGitRepo,
+} from '../helpers/git-test-repo.js';
 
 describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
   const cleanups: Array<() => Promise<void>> = [];
 
   beforeEach(async () => {
-    vi.stubEnv('GIT_CONFIG_GLOBAL', os.devNull);
-    vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1');
     resetServerConfig();
     resetWorkingDirectory();
     resetGitRunner();
@@ -98,6 +102,25 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
       const resolved = await resolveRepository(ctxNoSession, `../${path.basename(repoB.dir)}`);
       expect(resolved.root).toBe(repoB.dir);
       expect(resolved.source).toBe('argument');
+    });
+
+    it('step 1 (argument): keeps leading and trailing spaces instead of resolving a different directory', async () => {
+      initWorkingDirectory({ mcpTransportType: 'stdio', mcpStatefulSessionStaleTimeoutMs: 60_000 });
+      const repo = await makeRepo();
+      const trailingSpaceDir = `${repo.dir} `;
+      await fs.mkdir(trailingSpaceDir);
+      cleanups.push(() => fs.rm(trailingSpaceDir, { recursive: true, force: true }));
+      runGitSync(trailingSpaceDir, ['init', '-b', 'main']);
+      for (const name of [' inner', 'inner']) {
+        await fs.mkdir(path.join(repo.dir, name));
+        runGitSync(path.join(repo.dir, name), ['init', '-b', 'main']);
+      }
+
+      const ctx = createMockContext();
+      expect((await resolveRepository(ctx, trailingSpaceDir)).root).toBe(trailingSpaceDir);
+
+      await setSessionWorkingDir(ctx, repo.dir);
+      expect((await resolveRepository(ctx, ' inner')).root).toBe(path.join(repo.dir, ' inner'));
     });
 
     it('step 2 (session): stdio uses process memory, stateful HTTP uses ctx.state, sessionless HTTP throws session_unavailable', async () => {
@@ -242,6 +265,41 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
     });
   });
 
+  describe('tryResolveRepository', () => {
+    it('returns null when no repository resolves and propagates ambiguity and cancellation', async () => {
+      initWorkingDirectory({ mcpTransportType: 'http', mcpStatefulSessionStaleTimeoutMs: 60_000 });
+      const repo1 = await makeRepo();
+      const repo2 = await makeRepo();
+
+      expect(await tryResolveRepository(createMockContext())).toBeNull();
+      expect(
+        await tryResolveRepository(createMockContext(), path.join(repo1.dir, 'missing')),
+      ).toBeNull();
+
+      const twoRepoRoots = createMockContext({
+        clientCapabilities: { roots: {} },
+        inputResponses: {
+          roots: {
+            roots: [
+              { uri: pathToFileURL(repo1.dir).href, name: 'repo1' },
+              { uri: pathToFileURL(repo2.dir).href, name: 'repo2' },
+            ],
+          },
+        },
+      });
+      await expect(tryResolveRepository(twoRepoRoots)).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'ambiguous_working_directory' },
+      });
+
+      const cancelled = new AbortController();
+      cancelled.abort();
+      await expect(
+        tryResolveRepository(createMockContext({ signal: cancelled.signal }), repo1.dir),
+      ).rejects.toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
+    });
+  });
+
   describe('GIT_BASE_DIR containment', () => {
     it('rejects a symlink inside GIT_BASE_DIR pointing outside GIT_BASE_DIR', async () => {
       const baseDir = await makeDir('git-mcp-base-');
@@ -294,6 +352,22 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
       const safeFutureDest = path.join(baseDir, 'new-clone', 'nested');
       const resolved = await assertPathInsideBaseDir(safeFutureDest, ctx);
       expect(resolved).toBe(path.join(baseDir, 'new-clone', 'nested'));
+    });
+
+    it('accepts a repository whose name begins with two dots and rejects a ".." escape', async () => {
+      const baseDir = await makeDir('git-mcp-base-dots-');
+      const dottedRepo = await makeRepo({ parentDir: baseDir, prefix: '..cache-' });
+
+      initServerConfig({ GIT_BASE_DIR: baseDir });
+      const ctx = createMockContext();
+
+      expect((await resolveRepository(ctx, dottedRepo.dir)).root).toBe(dottedRepo.dir);
+      await expect(
+        assertPathInsideBaseDir(path.join(baseDir, '..', 'sibling'), ctx),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.Forbidden,
+        data: { reason: 'outside_base_dir' },
+      });
     });
 
     it('resolves a relative GIT_BASE_DIR once against launch cwd', async () => {
