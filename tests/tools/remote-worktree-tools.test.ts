@@ -66,6 +66,19 @@ function expectErrorReason(
   return err;
 }
 
+/** Asserts the failure's reason and code, and that the tool's declared recovery reached the wire. */
+function expectDeclaredFailure(
+  result: ContractResult,
+  reason: string,
+  code: JsonRpcErrorCode,
+  hint: string,
+): ReturnType<typeof getErrorData> {
+  const err = expectErrorReason(result, reason);
+  expect(err.code).toBe(code);
+  expect(err.data?.recovery).toEqual({ hint });
+  return err;
+}
+
 describe('Remote, clone/init, and worktree tools (real git)', () => {
   let repo: TempGitRepo;
   const extraCleanups: Array<() => Promise<void>> = [];
@@ -362,6 +375,20 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
       });
       expect(getText(res.content)).toContain('**Upstream gone:** true');
     });
+
+    it.each([
+      { field: 'branch', input: { branch: 'main' } },
+      { field: 'remote', input: { remote: 'origin' } },
+    ])('refuses all: true with $field as invalid_combination', async ({ field, input }) => {
+      const res = await runToolContract(gitFetchTool, { path: repo.dir, all: true, ...input });
+      const err = expectDeclaredFailure(
+        res,
+        'invalid_combination',
+        JsonRpcErrorCode.ValidationError,
+        'Pass all true alone to fetch every remote, or drop all to fetch one remote or branch.',
+      );
+      expect(err.data?.fields).toEqual(['all', field]);
+    });
   });
 
   // ==========================================================================
@@ -488,6 +515,67 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
         ),
       ).toBe(true);
       repo.git(['rebase', '--abort']);
+    });
+
+    const operationInProgressHint =
+      'Finish or abort the operation named in data.operation with its tool (git_merge, git_rebase, git_cherry_pick, or git_revert, mode continue or abort), then pull again.';
+
+    it('refuses to pull mid-rebase, with its conflicts staged, as operation_in_progress', async () => {
+      const { peer } = await setupBareAndPeer();
+      await peer.commitFile('conflict.txt', 'peer version\n', 'feat: peer conflict');
+      peer.git(['push', 'origin', 'main']);
+      await repo.commitFile('local-only.txt', 'local\n', 'feat: local only');
+      await repo.commitFile('conflict.txt', 'local version\n', 'feat: local conflict');
+
+      const started = await runToolContract(gitPullTool, { path: repo.dir, strategy: 'rebase' });
+      expect(getStructured(started).result).toBe('conflicts');
+      await repo.writeFile('conflict.txt', 'resolved\n');
+      repo.git(['add', 'conflict.txt']);
+      await peer.commitFile('peer-later.txt', 'later\n', 'feat: peer later');
+      peer.git(['push', 'origin', 'main']);
+      const midRebaseHead = repo.git(['rev-parse', 'HEAD']).trim();
+
+      // HEAD is detached mid-rebase, so the remote and branch are named explicitly.
+      const res = await runToolContract(gitPullTool, {
+        path: repo.dir,
+        remote: 'origin',
+        branch: 'main',
+        strategy: 'rebase',
+      });
+      const err = expectDeclaredFailure(
+        res,
+        'operation_in_progress',
+        JsonRpcErrorCode.Conflict,
+        operationInProgressHint,
+      );
+      expect(err.data?.operation).toBe('rebase');
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(midRebaseHead);
+      expect((await fs.stat(path.join(repo.dir, '.git', 'rebase-merge'))).isDirectory()).toBe(true);
+    });
+
+    it('refuses to pull mid-cherry-pick, with its conflicts staged, naming the cherry-pick', async () => {
+      const { peer } = await setupBareAndPeer();
+      repo.git(['switch', '--create', 'other']);
+      const picked = await repo.commitFile('pick.txt', 'other version\n', 'feat: other pick');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('pick.txt', 'main version\n', 'feat: main pick');
+      expect(() => repo.git(['cherry-pick', 'other'])).toThrow();
+      await repo.writeFile('pick.txt', 'resolved\n');
+      repo.git(['add', 'pick.txt']);
+      await peer.commitFile('peer.txt', 'peer\n', 'feat: peer');
+      peer.git(['push', 'origin', 'main']);
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+
+      const res = await runToolContract(gitPullTool, { path: repo.dir, strategy: 'merge' });
+      const err = expectDeclaredFailure(
+        res,
+        'operation_in_progress',
+        JsonRpcErrorCode.Conflict,
+        operationInProgressHint,
+      );
+      expect(err.data?.operation).toBe('cherry-pick');
+      expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(head);
+      expect(repo.git(['rev-parse', 'CHERRY_PICK_HEAD']).trim()).toBe(picked);
     });
   });
 
@@ -747,6 +835,114 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
   });
 
   // ==========================================================================
+  // 4c. GIT_BASE_DIR checks on destinations, URLs, and worktree paths
+  // ==========================================================================
+  describe('target containment (git_clone, git_init, git_remote, git_worktree)', () => {
+    it("answers an outside target with the tool's own outside_base_dir recovery, creating nothing", async () => {
+      const outside = await track(createTempDir('git-mcp-outside-'));
+      const outsideBare = await track(createTempGitRepo({ bare: true }));
+      vi.stubEnv('GIT_BASE_DIR', repo.dir);
+      resetServerConfig();
+      const cloneHint =
+        'Choose a destination path and any local source inside GIT_BASE_DIR shown in data.baseDir.';
+
+      const cases = [
+        {
+          res: await runToolContract(gitCloneTool, {
+            url: 'https://example.com/org/repo.git',
+            path: path.join(outside.dir, 'clone'),
+          }),
+          hint: cloneHint,
+        },
+        {
+          res: await runToolContract(gitCloneTool, {
+            url: outsideBare.dir,
+            path: path.join(repo.dir, 'clone'),
+          }),
+          hint: cloneHint,
+        },
+        {
+          res: await runToolContract(gitInitTool, { path: path.join(outside.dir, 'init') }),
+          hint: 'Choose an initialization path inside GIT_BASE_DIR shown in data.baseDir.',
+        },
+        {
+          res: await runToolContract(gitRemoteTool, {
+            path: repo.dir,
+            mode: 'add',
+            name: 'upstream',
+            url: outsideBare.dir,
+          }),
+          hint: 'Use a path or local URL inside GIT_BASE_DIR shown in data.baseDir.',
+        },
+        {
+          res: await runToolContract(gitWorktreeTool, {
+            path: repo.dir,
+            mode: 'add',
+            worktreePath: path.join(outside.dir, 'wt'),
+            branch: 'lane',
+          }),
+          hint: 'Use paths inside GIT_BASE_DIR shown in data.baseDir.',
+        },
+      ];
+      for (const { res, hint } of cases) {
+        expectDeclaredFailure(res, 'outside_base_dir', JsonRpcErrorCode.Forbidden, hint);
+      }
+      expect(await fs.readdir(outside.dir)).toEqual([]);
+      await expect(fs.access(path.join(repo.dir, 'clone'))).rejects.toThrow();
+      expect(repo.git(['remote']).trim()).toBe('');
+    });
+
+    it('refuses a file:// URL that names another host as invalid_url', async () => {
+      const otherHostUrl = `file://otherhost${repo.dir}`;
+      repo.git(['remote', 'add', 'origin', otherHostUrl]);
+      vi.stubEnv('GIT_BASE_DIR', repo.dir);
+      resetServerConfig();
+      const configuredHint =
+        "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host.";
+
+      const cases = [
+        {
+          res: await runToolContract(gitCloneTool, {
+            url: otherHostUrl,
+            path: path.join(repo.dir, 'clone'),
+          }),
+          hint: 'Pass the source as an absolute path or a file:/// URL with no host.',
+        },
+        {
+          res: await runToolContract(gitRemoteTool, {
+            path: repo.dir,
+            mode: 'add',
+            name: 'upstream',
+            url: otherHostUrl,
+          }),
+          hint: 'Pass the URL as an absolute path or a file:/// URL with no host.',
+        },
+        {
+          res: await runToolContract(gitFetchTool, { path: repo.dir, remote: 'origin' }),
+          hint: configuredHint,
+        },
+        {
+          res: await runToolContract(gitPullTool, {
+            path: repo.dir,
+            remote: 'origin',
+            branch: 'main',
+          }),
+          hint: configuredHint,
+        },
+        {
+          res: await runToolContract(gitPushTool, { path: repo.dir, remote: 'origin' }),
+          hint: configuredHint,
+        },
+      ];
+      for (const { res, hint } of cases) {
+        expectDeclaredFailure(res, 'invalid_url', JsonRpcErrorCode.ValidationError, hint);
+      }
+      await expect(fs.access(path.join(repo.dir, 'clone'))).rejects.toThrow();
+      expect(repo.git(['remote']).trim()).toBe('origin');
+    });
+  });
+
+  // ==========================================================================
   // 5. git_clone
   // ==========================================================================
   describe('git_clone', () => {
@@ -923,6 +1119,20 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
       expect(err.code).toBe(JsonRpcErrorCode.Conflict);
       expect(err.data?.bare).toBe(true);
       await expect(fs.access(path.join(bare.dir, '.git'))).rejects.toThrow();
+    });
+
+    it('refuses a target that is a regular file as path_exists, leaving it untouched', async () => {
+      const filePath = await repo.writeFile('not-a-dir', 'file\n');
+
+      const res = await runToolContract(gitInitTool, { path: filePath });
+      const err = expectDeclaredFailure(
+        res,
+        'path_exists',
+        JsonRpcErrorCode.Conflict,
+        'Pass a path that does not exist yet or is an existing directory.',
+      );
+      expect(err.data?.path).toBe(filePath);
+      expect(await fs.readFile(filePath, 'utf8')).toBe('file\n');
     });
   });
 
@@ -1157,6 +1367,52 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
       expect(res.isError).not.toBe(true);
       expect(getStructured(res)).toMatchObject({ mode: 'add', worktree: { path: wt, head: null } });
       expect(getText(res.content)).toContain('**HEAD:** (unborn)');
+    });
+
+    it('refuses to remove without force or move a worktree with a checked-out submodule, and removes it with force', async () => {
+      const submoduleSource = await track(createTempGitRepo({ prefix: 'git-mcp-submodule-' }));
+      repo.git(['-c', 'protocol.file.allow=always', 'submodule', 'add', submoduleSource.dir, 'sm']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'chore: add submodule']);
+      const wt = path.join(wtBase, 'sm-lane');
+      const addRes = await runToolContract(gitWorktreeTool, {
+        path: repo.dir,
+        mode: 'add',
+        worktreePath: wt,
+        branch: 'sm-lane',
+      });
+      expect(addRes.isError).not.toBe(true);
+      repo.git(['-C', wt, '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init']);
+
+      const attempts = [
+        { mode: 'remove' as const },
+        { mode: 'move' as const, newPath: path.join(wtBase, 'moved') },
+      ];
+      for (const input of attempts) {
+        const res = await runToolContract(gitWorktreeTool, {
+          path: repo.dir,
+          worktreePath: wt,
+          ...input,
+        });
+        const err = expectDeclaredFailure(
+          res,
+          'worktree_has_submodules',
+          JsonRpcErrorCode.Conflict,
+          'Pass force true to remove it (its submodule checkouts are deleted uncaptured); git never moves such a worktree, so remove it and add a new one at newPath instead.',
+        );
+        expect(err.data?.path).toBe(wt);
+      }
+      expect(await fs.readFile(path.join(wt, 'sm', 'README.md'), 'utf8')).toBe('# Test Repo\n');
+      await expect(fs.access(path.join(wtBase, 'moved'))).rejects.toThrow();
+
+      const forced = await runToolContract(gitWorktreeTool, {
+        path: repo.dir,
+        mode: 'remove',
+        worktreePath: wt,
+        force: true,
+      });
+      expect(forced.isError).not.toBe(true);
+      expect(getStructured(forced).removed).toBe(wt);
+      await expect(fs.access(wt)).rejects.toThrow();
     });
   });
 });

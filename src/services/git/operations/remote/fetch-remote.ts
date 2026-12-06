@@ -95,11 +95,13 @@ export async function fetchRemote(
   if (input.all && input.branch !== undefined) {
     throw validationError(
       'Cannot combine all: true with branch; specify a single remote or omit all when fetching one branch.',
+      { reason: 'invalid_combination', fields: ['all', 'branch'] },
     );
   }
   if (input.all && input.remote !== undefined) {
     throw validationError(
       'Cannot combine all: true with remote; omit remote to fetch all remotes or set all: false.',
+      { reason: 'invalid_combination', fields: ['all', 'remote'] },
     );
   }
 

@@ -91,6 +91,13 @@ export const gitInitTool = tool('git_init', {
       thrownBy: 'service',
     },
     {
+      reason: 'path_exists',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'The target path exists and is a file, not a directory.',
+      recovery: 'Pass a path that does not exist yet or is an existing directory.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'path_not_absolute',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A relative path was passed while GIT_BASE_DIR is not configured.',

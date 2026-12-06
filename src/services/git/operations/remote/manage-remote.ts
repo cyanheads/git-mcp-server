@@ -74,7 +74,7 @@ export async function manageRemote(
   }
 
   if ((input.mode === 'add' || input.mode === 'set-url') && input.url !== undefined) {
-    await assertLocalUrlInsideBaseDir(input.url, ctx);
+    await assertLocalUrlInsideBaseDir(input.url);
   }
 
   const repo = await resolveRepository(ctx, input.path);

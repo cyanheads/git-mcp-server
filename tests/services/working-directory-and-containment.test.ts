@@ -390,30 +390,37 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
       const outsideRepo = await makeRepo({ prefix: 'outside-url-' });
 
       initServerConfig({ GIT_BASE_DIR: baseDir });
-      const ctx = createMockContext();
 
       // Local outside paths and file:// URLs must be rejected.
       await expect(
-        assertLocalUrlInsideBaseDir(pathToFileURL(outsideRepo.dir).href, ctx),
+        assertLocalUrlInsideBaseDir(pathToFileURL(outsideRepo.dir).href),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
       });
-      await expect(assertLocalUrlInsideBaseDir(outsideRepo.dir, ctx)).rejects.toMatchObject({
+      await expect(assertLocalUrlInsideBaseDir(outsideRepo.dir)).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
       });
 
+      // A file:// URL naming another host has no local path to check.
+      await expect(
+        assertLocalUrlInsideBaseDir(`file://otherhost${insideRepo.dir}`),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_url' },
+      });
+
       // Local inside paths/file:// URLs and network URLs pass.
       await expect(
-        assertLocalUrlInsideBaseDir(pathToFileURL(insideRepo.dir).href, ctx),
+        assertLocalUrlInsideBaseDir(pathToFileURL(insideRepo.dir).href),
       ).resolves.toBeUndefined();
-      await expect(assertLocalUrlInsideBaseDir(insideRepo.dir, ctx)).resolves.toBeUndefined();
+      await expect(assertLocalUrlInsideBaseDir(insideRepo.dir)).resolves.toBeUndefined();
       await expect(
-        assertLocalUrlInsideBaseDir('https://github.com/cyanheads/git-mcp-server.git', ctx),
+        assertLocalUrlInsideBaseDir('https://github.com/cyanheads/git-mcp-server.git'),
       ).resolves.toBeUndefined();
       await expect(
-        assertLocalUrlInsideBaseDir('git@github.com:cyanheads/git-mcp-server.git', ctx),
+        assertLocalUrlInsideBaseDir('git@github.com:cyanheads/git-mcp-server.git'),
       ).resolves.toBeUndefined();
     });
 

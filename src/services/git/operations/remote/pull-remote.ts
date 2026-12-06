@@ -98,6 +98,14 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       );
     }
 
+    // Integrating over an active operation fails in git (or, for a fast-forward, moves HEAD under it).
+    if (status.operation !== undefined) {
+      throw conflict(
+        `Cannot pull while a ${status.operation.kind} is in progress; continue or abort it first.`,
+        { reason: 'operation_in_progress', operation: status.operation.kind },
+      );
+    }
+
     const upstream =
       status.branch !== null ? await readBranchUpstreamConfig(repo.root, status.branch, ctx) : {};
     const targetRemote = input.remote ?? upstream.remote;

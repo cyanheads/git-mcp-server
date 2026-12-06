@@ -142,6 +142,13 @@ export const gitCloneTool = tool('git_clone', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_url',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'With GIT_BASE_DIR set, a file:// source URL has no local path to check, as when it names a host other than localhost.',
+      recovery: 'Pass the source as an absolute path or a file:/// URL with no host.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'auth_failed',
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'The remote rejected or never received authentication credentials.',

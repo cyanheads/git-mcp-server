@@ -233,13 +233,14 @@ const SCP_STYLE_RE = /^(?:[^@\s/:]+@)?[a-zA-Z0-9._-]+:/;
  * `git_pull`, or `git_push`. Network URLs (`https://`, `http://`, `ssh://`,
  * `git://`, scp-style `user@host:path`) pass through unchanged.
  *
- * @throws {McpError} `Forbidden` (`reason: 'outside_base_dir'`) on escape.
+ * Attaches no recovery hint, so each tool's declared `outside_base_dir`
+ * recovery (which names its URL input) reaches the caller.
+ *
+ * @throws {McpError} `Forbidden` (`reason: 'outside_base_dir'`) on escape;
+ * `ValidationError` (`reason: 'invalid_url'`) for a `file://` URL with no local
+ * path, such as one naming a host other than localhost.
  */
-export async function assertLocalUrlInsideBaseDir(
-  url: string,
-  ctx?: Context,
-  baseCwd?: string,
-): Promise<void> {
+export async function assertLocalUrlInsideBaseDir(url: string, baseCwd?: string): Promise<void> {
   if (getServerConfig().baseDir === undefined) return;
 
   if (/^file:\/\//i.test(url)) {
@@ -247,11 +248,13 @@ export async function assertLocalUrlInsideBaseDir(
     try {
       localPath = fileURLToPath(url);
     } catch (error) {
-      throw validationError(`Invalid file:// URL "${redactCredentials(url)}".`, undefined, {
-        cause: error,
-      });
+      throw validationError(
+        `File URL "${redactCredentials(url)}" has no local path to check against GIT_BASE_DIR.`,
+        { reason: 'invalid_url' },
+        { cause: error },
+      );
     }
-    await assertPathInsideBaseDir(localPath, ctx);
+    await assertPathInsideBaseDir(localPath);
     return;
   }
 
@@ -267,7 +270,7 @@ export async function assertLocalUrlInsideBaseDir(
 
   const resolvedLocalPath =
     baseCwd !== undefined && !path.isAbsolute(url) ? path.resolve(baseCwd, url) : url;
-  await assertPathInsideBaseDir(resolvedLocalPath, ctx);
+  await assertPathInsideBaseDir(resolvedLocalPath);
 }
 
 /** Reads the session repository pointer for this connection, or `null` if unset. */

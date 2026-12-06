@@ -148,6 +148,13 @@ export const gitRemoteTool = tool('git_remote', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_url',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'With GIT_BASE_DIR set, a file:// remote URL has no local path to check, as when it names a host other than localhost.',
+      recovery: 'Pass the URL as an absolute path or a file:/// URL with no host.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'Git output exceeded the server output buffer limit.',

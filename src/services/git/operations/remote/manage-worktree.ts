@@ -103,10 +103,9 @@ async function addWorktree(
   input: ManageWorktreeInput,
   ctx: Context,
 ): Promise<ManageWorktreeResult> {
-  const worktreePath = await assertPathInsideBaseDir(
-    path.resolve(root, input.worktreePath ?? ''),
-    ctx,
-  );
+  // Worktree containment checks pass no ctx: its hint (git_set_working_dir) cannot fix a worktree
+  // path, so git_worktree's declared outside_base_dir recovery reaches the caller instead.
+  const worktreePath = await assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? ''));
   if (await pathExists(worktreePath)) {
     throw conflict(`Worktree destination "${worktreePath}" already exists.`, {
       reason: 'path_exists',
@@ -194,7 +193,7 @@ async function removeWorktree(
   const runner = getGitRunner();
   const target = await findLinkedWorktree(
     root,
-    await assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? ''), ctx),
+    await assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? '')),
     ctx,
   );
 
@@ -208,7 +207,6 @@ async function removeWorktree(
     );
     const gitDir = await assertPathInsideBaseDir(
       path.resolve(target.path, gitDirRes.stdout.replace(/\r?\n$/, '')),
-      ctx,
     );
 
     const [status, untrackedRes] = await Promise.all([
@@ -258,7 +256,14 @@ async function removeWorktree(
 
   if (res.exitCode !== 0) {
     const lower = res.stderr.toLowerCase();
-    if (lower.includes('modified or untracked files') || lower.includes('contains submodules')) {
+    // git checks for checked-out submodules before cleanliness and skips both checks under --force.
+    if (lower.includes('containing submodules')) {
+      throw conflict(
+        `Worktree "${target.path}" contains checked-out submodules; git removes it only with force.`,
+        { reason: 'worktree_has_submodules', path: target.path },
+      );
+    }
+    if (lower.includes('modified or untracked files')) {
       throw conflict(
         `Worktree "${target.path}" has uncommitted or untracked changes: ${redactCredentials(res.stderr.trim())}`,
         { reason: 'worktree_dirty', path: target.path },
@@ -283,8 +288,8 @@ async function moveWorktree(
   ctx: Context,
 ): Promise<ManageWorktreeResult> {
   const [worktreePath, newPath] = await Promise.all([
-    assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? ''), ctx),
-    assertPathInsideBaseDir(path.resolve(root, input.newPath ?? ''), ctx),
+    assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? '')),
+    assertPathInsideBaseDir(path.resolve(root, input.newPath ?? '')),
   ]);
   const target = await findLinkedWorktree(root, worktreePath, ctx);
 
@@ -305,6 +310,13 @@ async function moveWorktree(
 
   if (res.exitCode !== 0) {
     const lower = res.stderr.toLowerCase();
+    // Unlike remove, no flag lets git move a worktree with checked-out submodules.
+    if (lower.includes('containing submodules')) {
+      throw conflict(
+        `Worktree "${target.path}" contains checked-out submodules, and git never moves such a worktree.`,
+        { reason: 'worktree_has_submodules', path: target.path },
+      );
+    }
     if (lower.includes('already exists')) {
       throw conflict(`Destination path "${newPath}" already exists.`, {
         reason: 'path_exists',

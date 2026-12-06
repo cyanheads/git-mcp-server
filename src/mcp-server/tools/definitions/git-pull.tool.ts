@@ -184,9 +184,9 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'operation_in_progress',
       code: JsonRpcErrorCode.Conflict,
-      when: 'A merge is still unconcluded (MERGE_HEAD exists) when the pull runs git merge.',
+      when: 'A merge, rebase, cherry-pick, or revert is already in progress (data.operation names it).',
       recovery:
-        "Conclude the merge with git_commit or abort it with git_merge { mode: 'abort' }, then pull again.",
+        'Finish or abort the operation named in data.operation with its tool (git_merge, git_rebase, git_cherry_pick, or git_revert, mode continue or abort), then pull again.',
       thrownBy: 'service',
     },
     {
@@ -251,6 +251,14 @@ export const gitPullTool = tool('git_pull', {
       when: 'The resolved repository path, or a local URL configured on the target remote, lies outside GIT_BASE_DIR.',
       recovery:
         'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be pulled from, so pass another remote.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_url',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'With GIT_BASE_DIR set, a file:// URL configured on the target remote has no local path to check, as when it names a host other than localhost.',
+      recovery:
+        "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host.",
       thrownBy: 'service',
     },
     {

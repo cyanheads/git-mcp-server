@@ -63,19 +63,18 @@ export async function initRepository(
       { reason: 'path_not_absolute', path: input.path },
     );
   }
+  // No ctx: its hint (git_set_working_dir) cannot fix an init target, so git_init's declared
+  // outside_base_dir recovery reaches the caller instead.
   const resolvedTarget = await assertPathInsideBaseDir(
     baseDir === undefined ? input.path : path.resolve(baseDir, input.path),
-    ctx,
   );
 
   const targetStat = await statIfPresent(resolvedTarget);
   if (targetStat !== null && !targetStat.isDirectory()) {
-    throw validationError(
-      `Target path "${resolvedTarget}" already exists and is not a directory.`,
-      {
-        path: resolvedTarget,
-      },
-    );
+    throw conflict(`Target path "${resolvedTarget}" already exists and is not a directory.`, {
+      reason: 'path_exists',
+      path: resolvedTarget,
+    });
   }
   if (targetStat === null) {
     const parentDir = path.dirname(resolvedTarget);
@@ -127,7 +126,7 @@ export async function initRepository(
 
   await runner.exec(initArgs, { isWrite: true }, ctx);
 
-  const root = await assertPathInsideBaseDir(resolvedTarget, ctx);
+  const root = await assertPathInsideBaseDir(resolvedTarget);
 
   // Fallback for git 2.24–2.27 (before `--initial-branch` existed) on fresh repos.
   if (!supportsInitialBranchFlag && !reinitialized) {

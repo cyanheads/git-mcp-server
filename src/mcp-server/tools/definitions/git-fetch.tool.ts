@@ -119,6 +119,14 @@ export const gitFetchTool = tool('git_fetch', {
   },
   errors: [
     {
+      reason: 'invalid_combination',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'all: true was combined with remote or branch (data.fields).',
+      recovery:
+        'Pass all true alone to fetch every remote, or drop all to fetch one remote or branch.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'remote_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The requested or default remote is not configured in this repository.',
@@ -196,6 +204,14 @@ export const gitFetchTool = tool('git_fetch', {
       when: 'The resolved repository path, or a local URL configured on the target remote, lies outside GIT_BASE_DIR.',
       recovery:
         'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_url',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'With GIT_BASE_DIR set, a file:// URL configured on the target remote has no local path to check, as when it names a host other than localhost.',
+      recovery:
+        "Re-point the remote with git_remote { mode: 'set-url' } to an absolute path or a file:/// URL with no host.",
       thrownBy: 'service',
     },
     {

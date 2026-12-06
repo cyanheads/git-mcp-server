@@ -188,6 +188,14 @@ export const gitWorktreeTool = tool('git_worktree', {
       thrownBy: 'service',
     },
     {
+      reason: 'worktree_has_submodules',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Mode remove without force, or mode move, targeted a worktree with checked-out submodules, which git refuses to remove or move.',
+      recovery:
+        'Pass force true to remove it (its submodule checkouts are deleted uncaptured); git never moves such a worktree, so remove it and add a new one at newPath instead.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'path_exists',
       code: JsonRpcErrorCode.Conflict,
       when: 'The target worktreePath for add or newPath for move already exists on disk.',

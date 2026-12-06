@@ -58,7 +58,7 @@ export async function cloneRepository(
   input: CloneRepositoryInput,
   ctx: Context,
 ): Promise<CloneRepositoryResult> {
-  await assertLocalUrlInsideBaseDir(input.url, ctx);
+  await assertLocalUrlInsideBaseDir(input.url);
 
   const { baseDir } = getServerConfig();
   if (!path.isAbsolute(input.path) && baseDir === undefined) {
@@ -67,9 +67,10 @@ export async function cloneRepository(
       { reason: 'path_not_absolute', path: input.path },
     );
   }
+  // No ctx: its hint (git_set_working_dir) cannot fix a destination, so git_clone's declared
+  // outside_base_dir recovery reaches the caller instead.
   const destination = await assertPathInsideBaseDir(
     baseDir === undefined ? input.path : path.resolve(baseDir, input.path),
-    ctx,
   );
 
   const existing = await fs.stat(destination).catch((error: NodeJS.ErrnoException) => {
@@ -131,7 +132,7 @@ export async function cloneRepository(
     throw classifyGitStderr(res.stderr, { command: 'clone', exitCode: res.exitCode });
   }
 
-  const root = await assertPathInsideBaseDir(destination, ctx);
+  const root = await assertPathInsideBaseDir(destination);
 
   const [head, branch, remotes, recentCommits] = await Promise.all([
     getHeadSha(root, ctx),

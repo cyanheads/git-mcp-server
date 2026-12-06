@@ -47,8 +47,7 @@ export async function assertRemotesContained(
       (variable === 'url' || variable === 'pushurl') &&
       targets.has(key.slice('remote.'.length, lastDot))
     ) {
-      // No ctx: the repository-path recovery hint it attaches would misdirect a remote-URL failure.
-      await assertLocalUrlInsideBaseDir(value, undefined, root);
+      await assertLocalUrlInsideBaseDir(value, root);
     }
   }
 }
