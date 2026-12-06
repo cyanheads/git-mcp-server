@@ -6,20 +6,23 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { renderShaRange, renderTracking } from '@/mcp-server/tools/format/repository-state.js';
+import { renderListSection } from '@/mcp-server/tools/format/sections.js';
 import {
-  inlineSafe,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import {
   nonNegativeIntSchema,
   optionalNonBlank,
   positiveIntSchema,
-  ResolvedRepoEnrichmentSchema,
-  resolvedRepoEnrichmentTrailer,
   safeBranchOrTagNameSchema,
-  safeCodeSpan,
-  safeNoticeEnrichmentTrailer,
   safePathSchema,
   safeRemoteNameSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { fetchRemote } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { fetchRemote } from '@/services/git/operations/remote/fetch-remote.js';
 
 export const gitFetchTool = tool('git_fetch', {
   title: 'Git Fetch',
@@ -46,7 +49,7 @@ export const gitFetchTool = tool('git_fetch', {
         'When true, fetch from every configured remote instead of a single remote. Mutually exclusive with remote and branch.',
       ),
     branch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
-      'Fetch a single remote branch into its remote-tracking ref (refs/heads/<branch>:refs/remotes/<remote>/<branch>). Mutually exclusive with all: true.',
+      'Fetch a single remote branch into its remote-tracking ref (+refs/heads/<branch>:refs/remotes/<remote>/<branch>, force-updated like a default fetch). Mutually exclusive with all: true.',
     ),
     prune: z
       .boolean()
@@ -85,8 +88,18 @@ export const gitFetchTool = tool('git_fetch', {
     branch: z
       .object({
         upstream: z.string().describe('Upstream tracking ref for the current branch.'),
-        ahead: nonNegativeIntSchema().describe('Commits on current branch ahead of upstream.'),
-        behind: nonNegativeIntSchema().describe('Commits the current branch is behind upstream.'),
+        ahead: nonNegativeIntSchema().describe(
+          'Commits on current branch ahead of upstream (0 when upstreamGone).',
+        ),
+        behind: nonNegativeIntSchema().describe(
+          'Commits the current branch is behind upstream (0 when upstreamGone).',
+        ),
+        upstreamGone: z
+          .boolean()
+          .optional()
+          .describe(
+            'True when the configured upstream branch no longer exists on the remote; absent otherwise.',
+          ),
       })
       .optional()
       .describe(
@@ -180,8 +193,9 @@ export const gitFetchTool = tool('git_fetch', {
     {
       reason: 'outside_base_dir',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'The resolved repository path lies outside GIT_BASE_DIR.',
-      recovery: 'Use a repository path inside GIT_BASE_DIR shown in data.baseDir.',
+      when: 'The resolved repository path, or a local URL configured on the target remote, lies outside GIT_BASE_DIR.',
+      recovery:
+        'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote.',
       thrownBy: 'service',
     },
     {
@@ -197,7 +211,7 @@ export const gitFetchTool = tool('git_fetch', {
       when: 'Another git process held the repository lock through the retry window.',
       retryable: true,
       recovery:
-        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
   ],
@@ -208,31 +222,16 @@ export const gitFetchTool = tool('git_fetch', {
 
   format: (result) => {
     const lines: string[] = [
-      '## Git Fetch',
-      `**Remotes:** ${result.remotes.length > 0 ? result.remotes.map((r) => safeCodeSpan(r)).join(', ') : 'none'}`,
+      `Fetch from ${result.remotes.length > 0 ? result.remotes.map((r) => safeCodeSpan(r)).join(', ') : '(no remotes)'}`,
     ];
 
-    if (result.updated.length === 0) {
-      lines.push('**Updated Refs:** none');
-    } else {
-      lines.push(`**Updated Refs (${result.updated.length}):**`);
-      for (const item of result.updated) {
-        const range =
-          item.from !== undefined && item.to !== undefined
-            ? ` (${inlineSafe(item.from)} -> ${inlineSafe(item.to)})`
-            : item.to !== undefined
-              ? ` (${inlineSafe(item.to)})`
-              : item.from !== undefined
-                ? ` (was ${inlineSafe(item.from)})`
-                : '';
-        lines.push(`- ${safeCodeSpan(item.ref)}: ${inlineSafe(item.change)}${range}`);
-      }
-    }
+    const updatedLines = result.updated.map(
+      (item) => `- ${safeCodeSpan(item.change)} ${safeCodeSpan(item.ref)}${renderShaRange(item)}`,
+    );
+    lines.push(...renderListSection('Updated refs', updatedLines, 'none'));
 
     if (result.branch !== undefined) {
-      lines.push(
-        `**Current Branch Upstream:** ${safeCodeSpan(result.branch.upstream)} (ahead ${result.branch.ahead}, behind ${result.branch.behind})`,
-      );
+      lines.push(...renderTracking(result.branch));
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

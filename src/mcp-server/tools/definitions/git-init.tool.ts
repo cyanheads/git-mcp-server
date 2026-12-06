@@ -6,16 +6,19 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { renderBranchName } from '@/mcp-server/tools/format/repository-state.js';
 import {
-  optionalNonBlank,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  safeBranchOrTagNameSchema,
   safePathSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { initRepository } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { initRepository } from '@/services/git/operations/remote/init-repository.js';
 
 export const gitInitTool = tool('git_init', {
   title: 'Git Init',
@@ -33,7 +36,7 @@ export const gitInitTool = tool('git_init', {
       'Directory to initialize (absolute path, or relative to GIT_BASE_DIR when configured). Parent directory must exist.',
     ),
     initialBranch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
-      'Name of the initial branch for a newly created repository. Defaults to "main".',
+      'Name of the initial branch for a newly created repository (ignored when re-initializing an existing one). Defaults to "main".',
     ),
     bare: z.boolean().default(false).describe('Create a bare repository without a working tree.'),
     setWorkingDir: z
@@ -45,7 +48,12 @@ export const gitInitTool = tool('git_init', {
   }),
   output: z.object({
     root: z.string().describe('Normalized absolute path of the initialized repository root.'),
-    branch: z.string().describe('Active or initial branch name of the repository.'),
+    branch: z
+      .string()
+      .nullable()
+      .describe(
+        'Current branch name (the initial branch for a new repository), or null when re-initializing a repository whose HEAD is detached.',
+      ),
     bare: z.boolean().describe('True when initialized as a bare repository.'),
     reinitialized: z
       .boolean()
@@ -82,6 +90,21 @@ export const gitInitTool = tool('git_init', {
       recovery: 'Ensure the parent directory exists on disk before calling git_init.',
       thrownBy: 'service',
     },
+    {
+      reason: 'path_not_absolute',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A relative path was passed while GIT_BASE_DIR is not configured.',
+      recovery: 'Pass an absolute path for the repository to initialize, then retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'bare_mismatch',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'The target already holds a repository of the other layout: bare requested on a working tree, or non-bare on a bare repository (data.bare is the existing layout).',
+      recovery:
+        'Pass bare matching the existing repository (data.bare) to re-initialize it, or choose a different path.',
+      thrownBy: 'service',
+    },
   ],
 
   handler(input, ctx) {
@@ -90,10 +113,9 @@ export const gitInitTool = tool('git_init', {
 
   format: (result) => {
     const lines: string[] = [
-      '## Git Init',
-      `**Root:** ${safeCodeSpan(result.root)}`,
-      `**Branch:** ${safeCodeSpan(result.branch)}`,
-      `**Bare:** ${String(result.bare)} | **Reinitialized:** ${String(result.reinitialized)} | **Working Dir Set:** ${String(result.workingDirSet)}`,
+      `Initialized ${safeCodeSpan(result.root)}`,
+      `**Branch:** ${renderBranchName(result.branch)}`,
+      `**Bare:** ${result.bare} | **Reinitialized:** ${result.reinitialized} | **Working dir set:** ${result.workingDirSet}`,
     ];
 
     return [{ type: 'text', text: lines.join('\n') }];

@@ -6,19 +6,23 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { renderRecoveryCaptures } from '@/mcp-server/tools/format/recovery-captures.js';
+import { renderHeadSha } from '@/mcp-server/tools/format/repository-state.js';
+import { renderListSection } from '@/mcp-server/tools/format/sections.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  safeBranchOrTagNameSchema,
   safePathSchema,
   safeRefSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { manageWorktree } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { RecoveryEntrySchema } from '@/mcp-server/tools/schemas/output-schemas.js';
+import { manageWorktree } from '@/services/git/operations/remote/manage-worktree.js';
 
 export const gitWorktreeTool = tool('git_worktree', {
   title: 'Git Worktree',
@@ -43,7 +47,7 @@ export const gitWorktreeTool = tool('git_worktree', {
       'Target worktree path (absolute, or relative to the repository root). Required for "add", "remove", and "move".',
     ),
     branch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
-      'New branch name to create and check out in the added worktree (mode "add" only; cannot combine with detach).',
+      'New branch name to create and check out in the added worktree (mode "add" only; cannot combine with detach). With neither branch nor commitish, git checks out a branch named after the worktree directory, creating it from HEAD when it does not exist.',
     ),
     commitish: optionalNonBlank(safeRefSchema).describe(
       'Existing branch, tag, or commit to check out or base the new branch on (mode "add" only).',
@@ -79,7 +83,12 @@ export const gitWorktreeTool = tool('git_worktree', {
     worktree: z
       .object({
         path: z.string().describe('Absolute path of the newly added worktree.'),
-        head: z.string().describe('Full commit SHA checked out at HEAD in the worktree.'),
+        head: z
+          .string()
+          .nullable()
+          .describe(
+            'Full commit SHA checked out at HEAD in the worktree, or null when its branch is unborn (the repository has no commits yet).',
+          ),
         branch: z.string().optional().describe('Checked-out branch name, omitted when detached.'),
       })
       .optional()
@@ -136,8 +145,24 @@ export const gitWorktreeTool = tool('git_worktree', {
     {
       reason: 'worktree_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No linked worktree exists at the specified worktreePath.',
+      when: 'No linked worktree exists at the specified worktreePath (the main working tree is never removed or moved).',
       recovery: 'List existing worktrees with git_list_refs { kind: "worktrees" } before retrying.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'worktree_locked',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Mode remove or move targeted a locked worktree (data.lockReason).',
+      recovery:
+        'A person must unlock the worktree with git worktree unlock before it can be removed or moved.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'Mode add named a commitish that is not a branch, tag, or commit in the repository.',
+      recovery:
+        'Check the name with git_list_refs { kind: "branches", scope: "all" } or { kind: "tags" }, or omit commitish to start from HEAD.',
       thrownBy: 'service',
     },
     {
@@ -221,7 +246,7 @@ export const gitWorktreeTool = tool('git_worktree', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'Git output exceeded the server output buffer limit.',
       recovery:
-        'Inspect linked worktrees with git_list_refs { kind: "worktrees" } and a smaller limit before retrying.',
+        'Remove or prune linked worktrees the repository no longer needs, then retry the call.',
       thrownBy: 'service',
     },
     {
@@ -230,7 +255,7 @@ export const gitWorktreeTool = tool('git_worktree', {
       when: 'Another git process held the repository lock through the retry window.',
       retryable: true,
       recovery:
-        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
   ],
@@ -240,11 +265,11 @@ export const gitWorktreeTool = tool('git_worktree', {
   },
 
   format: (result) => {
-    const lines: string[] = [`## Git Worktree (${inlineSafe(result.mode)})`];
+    const lines: string[] = [`Worktree (${result.mode})`];
 
     if (result.worktree !== undefined) {
       lines.push(`**Path:** ${safeCodeSpan(result.worktree.path)}`);
-      lines.push(`**HEAD:** ${safeCodeSpan(result.worktree.head)}`);
+      lines.push(`**HEAD:** ${renderHeadSha(result.worktree.head)}`);
       if (result.worktree.branch !== undefined) {
         lines.push(`**Branch:** ${safeCodeSpan(result.worktree.branch)}`);
       }
@@ -261,28 +286,16 @@ export const gitWorktreeTool = tool('git_worktree', {
     }
 
     if (result.pruned !== undefined) {
-      if (result.pruned.length === 0) {
-        lines.push('**Pruned:** none');
-      } else {
-        lines.push(`**Pruned (${result.pruned.length}):**`);
-        for (const p of result.pruned) {
-          lines.push(`- ${safeCodeSpan(p)}`);
-        }
-      }
+      lines.push(
+        ...renderListSection(
+          'Pruned',
+          result.pruned.map((p) => `- ${safeCodeSpan(p)}`),
+          'none',
+        ),
+      );
     }
 
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('**Recovery Captures:**');
-      for (const rec of result.recovery) {
-        const pathNote =
-          rec.paths !== undefined && rec.paths.length > 0
-            ? ` — paths: ${rec.paths.map((p) => safeCodeSpan(p)).join(', ')}`
-            : '';
-        lines.push(
-          `- ${safeCodeSpan(rec.ref)} (${inlineSafe(rec.kind)}, ${safeCodeSpan(rec.hash)})${pathNote}`,
-        );
-      }
-    }
+    lines.push(...renderRecoveryCaptures(result.recovery));
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

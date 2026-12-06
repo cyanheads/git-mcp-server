@@ -11,15 +11,21 @@ import { isElicitConfirmationMode } from '@/config/server-config.js';
 import {
   fenceCodeBlock,
   inlineSafe,
-  optionalNonBlank,
+  safeCodeSpan,
+} from '@/mcp-server/tools/format/markdown-safety.js';
+import { renderShaRange } from '@/mcp-server/tools/format/repository-state.js';
+import { renderListSection } from '@/mcp-server/tools/format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import {
+  optionalNonBlank,
   safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safePathSchema,
   safeRemoteNameSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { pushRemote } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
 
 const basePushInputFields = {
   path: optionalNonBlank(safePathSchema).describe(
@@ -68,14 +74,14 @@ const pushInputSchema = isElicitConfirmationMode()
         .boolean()
         .default(false)
         .describe(
-          'Required true for force-push or delete targeting a protected branch (GIT_PROTECTED_BRANCHES). Ignored on dryRun.',
+          'Required true for force-push or delete targeting a protected branch (GIT_PROTECTED_BRANCHES), and for any force-push with tags. Ignored on dryRun.',
         ),
     });
 
 export const gitPushTool = tool('git_push', {
   title: 'Git Push',
   description:
-    'Publish local commits and tags to a configured remote, set upstream tracking, or delete a remote branch. Force-pushing or deleting a branch matching GIT_PROTECTED_BRANCHES requires explicit confirmation unless dryRun is true. Only configured remote names are accepted.',
+    'Publish local commits and tags to a configured remote, set upstream tracking, or delete a remote branch. Force-pushing or deleting a branch matching GIT_PROTECTED_BRANCHES, or force-pushing tags (which can move published tags), requires explicit confirmation unless dryRun is true. Only configured remote names are accepted.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,
@@ -147,9 +153,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'confirmation_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Force-push or delete targeted a protected branch without confirmed set to true.',
+      when: 'Force-push or delete targeted a protected branch, or a force-push included tags, without confirmed set to true.',
       recovery:
-        'Force-pushing or deleting a protected branch rewrites shared history; retry with confirmed true only if intended.',
+        'Force-pushing or deleting a protected branch rewrites shared history, and a forced tag push can move published tags; retry with confirmed true only if intended.',
       thrownBy: 'service',
     },
     {
@@ -181,6 +187,14 @@ export const gitPushTool = tool('git_push', {
       when: 'The requested or upstream remote is not configured in this repository.',
       recovery:
         'List configured remotes with git_list_refs { kind: "remotes" }, or add one with git_remote.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'branch names no local branch.',
+      recovery:
+        "Check the name with git_list_refs { kind: 'branches' }, or omit branch to push the current branch.",
       thrownBy: 'service',
     },
     {
@@ -243,8 +257,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'outside_base_dir',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'The resolved repository path lies outside GIT_BASE_DIR.',
-      recovery: 'Use a repository path inside GIT_BASE_DIR shown in data.baseDir.',
+      when: 'The resolved repository path, or a local URL configured on the target remote, lies outside GIT_BASE_DIR.',
+      recovery:
+        'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be pushed to, so pass another remote.',
       thrownBy: 'service',
     },
     {
@@ -260,7 +275,7 @@ export const gitPushTool = tool('git_push', {
       when: 'Another git process held the repository lock through the retry window.',
       retryable: true,
       recovery:
-        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
   ],
@@ -271,34 +286,22 @@ export const gitPushTool = tool('git_push', {
 
   format: (result) => {
     const lines: string[] = [
-      `## Git Push (${inlineSafe(result.remote)})`,
-      `**Dry Run:** ${String(result.dryRun)} | **Upstream Set:** ${String(result.upstreamSet)}`,
+      `Push to ${safeCodeSpan(result.remote)}`,
+      `**Dry run:** ${result.dryRun} | **Upstream set:** ${result.upstreamSet}`,
     ];
 
-    if (result.updates.length === 0) {
-      lines.push('**Updates:** none');
-    } else {
-      lines.push(`**Updates (${result.updates.length}):**`);
-      for (const update of result.updates) {
-        const refSpec =
-          update.localRef !== undefined
-            ? `${safeCodeSpan(update.localRef)} -> ${safeCodeSpan(update.remoteRef)}`
-            : safeCodeSpan(update.remoteRef);
-        const range =
-          update.from !== undefined && update.to !== undefined
-            ? ` (${inlineSafe(update.from)}..${inlineSafe(update.to)})`
-            : update.to !== undefined
-              ? ` (${inlineSafe(update.to)})`
-              : update.from !== undefined
-                ? ` (${inlineSafe(update.from)})`
-                : '';
-        const reasonText = update.reason !== undefined ? ` — ${inlineSafe(update.reason)}` : '';
-        lines.push(`- ${refSpec}: ${inlineSafe(update.result)}${range}${reasonText}`);
-      }
-    }
+    const updateLines = result.updates.map((update) => {
+      const refSpec =
+        update.localRef !== undefined
+          ? `${safeCodeSpan(update.localRef)} -> ${safeCodeSpan(update.remoteRef)}`
+          : safeCodeSpan(update.remoteRef);
+      const reasonText = update.reason !== undefined ? ` — ${inlineSafe(update.reason)}` : '';
+      return `- ${safeCodeSpan(update.result)} ${refSpec}${renderShaRange(update)}${reasonText}`;
+    });
+    lines.push(...renderListSection('Updates', updateLines, 'none'));
 
     if (result.remoteMessages !== undefined && result.remoteMessages.length > 0) {
-      lines.push('**Remote Messages:**');
+      lines.push('**Remote messages:**');
       lines.push(fenceCodeBlock(result.remoteMessages.join('\n'), 'text'));
     }
 

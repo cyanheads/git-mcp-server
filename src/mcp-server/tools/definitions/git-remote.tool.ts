@@ -6,17 +6,18 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { renderRemoteSummary } from '@/mcp-server/tools/format/repository-state.js';
 import {
-  gitUrlSchema,
-  inlineSafe,
-  optionalNonBlank,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import { gitUrlSchema } from '@/mcp-server/tools/schemas/git-url-schema.js';
+import {
+  optionalNonBlank,
   safePathSchema,
   safeRemoteNameSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { manageRemote } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { manageRemote } from '@/services/git/operations/remote/manage-remote.js';
 
 export const gitRemoteTool = tool('git_remote', {
   title: 'Git Remote',
@@ -160,7 +161,7 @@ export const gitRemoteTool = tool('git_remote', {
       when: 'Another git process held the repository lock through the retry window.',
       retryable: true,
       recovery:
-        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
   ],
@@ -170,17 +171,14 @@ export const gitRemoteTool = tool('git_remote', {
   },
 
   format: (result) => {
-    const lines: string[] = [`## Git Remote (${inlineSafe(result.mode)})`];
+    const lines: string[] = [`Remote (${result.mode})`];
 
     if (result.remote !== undefined) {
-      lines.push(`**Name:** ${safeCodeSpan(result.remote.name)}`);
-      lines.push(`**Fetch URL:** ${safeCodeSpan(result.remote.fetchUrl)}`);
-      lines.push(`**Push URL:** ${safeCodeSpan(result.remote.pushUrl)}`);
+      lines.push(`**Remote:** ${renderRemoteSummary(result.remote)}`);
     }
 
     if (result.removed !== undefined) {
-      lines.push(`**Removed:** ${safeCodeSpan(result.removed.name)}`);
-      lines.push(`**Previous Fetch URL:** ${safeCodeSpan(result.removed.fetchUrl)}`);
+      lines.push(`**Removed:** ${renderRemoteSummary(result.removed)}`);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

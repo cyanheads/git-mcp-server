@@ -7,20 +7,28 @@
 
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { renderHeadTransition, renderSigningLines } from '@/mcp-server/tools/format/commits.js';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { renderNextToolSuggestions } from '@/mcp-server/tools/format/next-tool-suggestions.js';
+import { renderRecoveryCaptures } from '@/mcp-server/tools/format/recovery-captures.js';
+import { renderConflicts } from '@/mcp-server/tools/format/repository-state.js';
+import { renderListSection } from '@/mcp-server/tools/format/sections.js';
 import {
-  ConflictEntrySchema,
-  inlineSafe,
-  nonNegativeIntSchema,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import {
+  nonNegativeIntSchema,
+  optionalNonBlank,
   safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safePathSchema,
   safeRemoteNameSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { pullRemote } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import {
+  ConflictEntrySchema,
+  RecoveryEntrySchema,
+} from '@/mcp-server/tools/schemas/output-schemas.js';
+import { pullRemote } from '@/services/git/operations/remote/pull-remote.js';
 
 export const gitPullTool = tool('git_pull', {
   title: 'Git Pull',
@@ -174,6 +182,22 @@ export const gitPullTool = tool('git_pull', {
       thrownBy: 'service',
     },
     {
+      reason: 'operation_in_progress',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'A merge is still unconcluded (MERGE_HEAD exists) when the pull runs git merge.',
+      recovery:
+        "Conclude the merge with git_commit or abort it with git_merge { mode: 'abort' }, then pull again.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress.',
+      recovery:
+        "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'signing_failed',
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'Commit signing failed during merge or rebase commit creation.',
@@ -224,8 +248,9 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'outside_base_dir',
       code: JsonRpcErrorCode.Forbidden,
-      when: 'The resolved repository path lies outside GIT_BASE_DIR.',
-      recovery: 'Use a repository path inside GIT_BASE_DIR shown in data.baseDir.',
+      when: 'The resolved repository path, or a local URL configured on the target remote, lies outside GIT_BASE_DIR.',
+      recovery:
+        'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be pulled from, so pass another remote.',
       thrownBy: 'service',
     },
     {
@@ -242,7 +267,7 @@ export const gitPullTool = tool('git_pull', {
       when: 'Another git process held the repository lock through the retry window.',
       retryable: true,
       recovery:
-        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
   ],
@@ -253,60 +278,26 @@ export const gitPullTool = tool('git_pull', {
 
   format: (result) => {
     const lines: string[] = [
-      `## Git Pull (${inlineSafe(result.result)})`,
-      `**Previous HEAD:** ${result.previousHead !== null ? safeCodeSpan(result.previousHead) : 'none (unborn)'}`,
-      `**HEAD:** ${result.head !== null ? safeCodeSpan(result.head) : 'none (unborn)'}`,
-      `**Commits Pulled:** ${result.commits}`,
+      `Pull (${result.result}): ${renderHeadTransition(result.previousHead, result.head)}`,
+      `**Commits pulled:** ${result.commits}`,
+      ...renderSigningLines(result),
     ];
 
-    if (result.signed !== undefined) {
-      lines.push(`**Signed:** ${String(result.signed)}`);
-    }
-
-    if (result.signingWarning !== undefined) {
-      lines.push(`**Signing Warning:** ${inlineSafe(result.signingWarning)}`);
-    }
-
     if (result.files !== undefined) {
-      if (result.files.length === 0) {
-        lines.push('**Files Changed:** none');
-      } else {
-        lines.push(`**Files Changed (${result.files.length}):**`);
-        for (const file of result.files) {
-          lines.push(`- ${safeCodeSpan(file)}`);
-        }
-      }
+      lines.push(
+        ...renderListSection(
+          'Files changed',
+          result.files.map((file) => `- ${safeCodeSpan(file)}`),
+          'none',
+        ),
+      );
     }
 
-    if (result.conflicts !== undefined && result.conflicts.length > 0) {
-      lines.push(`**Conflicts (${result.conflicts.length}):**`);
-      for (const entry of result.conflicts) {
-        lines.push(`- ${safeCodeSpan(entry.path)} (${inlineSafe(entry.kind)})`);
-      }
-    }
-
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('**Recovery Captures:**');
-      for (const rec of result.recovery) {
-        const pathNote =
-          rec.paths !== undefined && rec.paths.length > 0
-            ? ` — paths: ${rec.paths.map((p) => safeCodeSpan(p)).join(', ')}`
-            : '';
-        lines.push(
-          `- ${safeCodeSpan(rec.ref)} (${inlineSafe(rec.kind)}, ${safeCodeSpan(rec.hash)})${pathNote}`,
-        );
-      }
-    }
-
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('**Next Steps:**');
-      for (const suggestion of result.nextToolSuggestions) {
-        const argsJson = JSON.stringify(suggestion.args);
-        lines.push(
-          `- ${safeCodeSpan(suggestion.toolName)}: ${inlineSafe(suggestion.reason)} — args: ${safeCodeSpan(argsJson)}`,
-        );
-      }
-    }
+    lines.push(
+      ...renderConflicts(result.conflicts),
+      ...renderRecoveryCaptures(result.recovery),
+      ...renderNextToolSuggestions(result.nextToolSuggestions),
+    );
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

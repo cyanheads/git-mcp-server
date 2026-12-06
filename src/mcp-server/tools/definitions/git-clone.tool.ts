@@ -7,19 +7,26 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { renderCommitLine } from '@/mcp-server/tools/format/commits.js';
+import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
 import {
-  gitUrlSchema,
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
+  renderBranchHead,
+  renderRemoteSummary,
+} from '@/mcp-server/tools/format/repository-state.js';
+import { renderListSection } from '@/mcp-server/tools/format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '@/mcp-server/tools/schemas/enrichment.js';
+import { gitUrlSchema } from '@/mcp-server/tools/schemas/git-url-schema.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
+  safeBranchOrTagNameSchema,
   safePathSchema,
-} from '@/mcp-server/tools/schemas/common.js';
-import { cloneRepository } from '@/services/git/operations/remote-ops.js';
+} from '@/mcp-server/tools/schemas/input-schemas.js';
+import { cloneRepository } from '@/services/git/operations/remote/clone-repository.js';
 
 export const gitCloneTool = tool('git_clone', {
   title: 'Git Clone',
@@ -44,7 +51,7 @@ export const gitCloneTool = tool('git_clone', {
     depth: positiveIntSchema()
       .optional()
       .describe(
-        'Create a shallow clone truncated to the specified number of recent commits (>= 1).',
+        'Create a shallow clone truncated to the specified number of recent commits (>= 1). git ignores depth for an absolute local path source; pass a file:// URL for a shallow local clone.',
       ),
     singleBranch: z
       .boolean()
@@ -67,7 +74,9 @@ export const gitCloneTool = tool('git_clone', {
     branch: z
       .string()
       .nullable()
-      .describe('Checked-out branch name, or null if detached or empty.'),
+      .describe(
+        'Checked-out branch name (unborn when the source repository is empty), or null when HEAD is detached, as after cloning a tag.',
+      ),
     head: z
       .string()
       .nullable()
@@ -151,9 +160,17 @@ export const gitCloneTool = tool('git_clone', {
     {
       reason: 'repository_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The remote host reported that no such repository exists.',
+      when: 'The source URL or local path does not name an existing git repository.',
       recovery:
         'Check the repository URL; private repositories also report not found when credentials are missing.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The requested branch or tag does not exist in the source repository.',
+      recovery:
+        'Omit branch to check out the remote default branch, or pass a branch or tag that exists in the source.',
       thrownBy: 'service',
     },
   ],
@@ -164,24 +181,12 @@ export const gitCloneTool = tool('git_clone', {
 
   format: (result) => {
     const lines: string[] = [
-      '## Git Clone',
-      `**Root:** ${safeCodeSpan(result.root)}`,
-      `**Branch:** ${result.branch !== null ? safeCodeSpan(result.branch) : 'none'}`,
-      `**HEAD:** ${result.head !== null ? safeCodeSpan(result.head) : 'none (empty)'}`,
-      `**Remote:** ${safeCodeSpan(result.remote.name)} -> ${safeCodeSpan(result.remote.fetchUrl)}`,
-      `**Working Dir Set:** ${String(result.workingDirSet)}`,
+      `Cloned into ${safeCodeSpan(result.root)}`,
+      renderBranchHead(result),
+      `**Remote:** ${renderRemoteSummary(result.remote)}`,
+      `**Working dir set:** ${result.workingDirSet}`,
+      ...renderListSection('Recent commits', result.recentCommits.map(renderCommitLine), 'none'),
     ];
-
-    if (result.recentCommits.length === 0) {
-      lines.push('**Recent Commits:** none');
-    } else {
-      lines.push(`**Recent Commits (${result.recentCommits.length}):**`);
-      for (const commit of result.recentCommits) {
-        lines.push(
-          `- ${safeCodeSpan(commit.shortHash)} (${safeCodeSpan(commit.hash)}) ${inlineSafe(commit.subject)} — ${inlineSafe(commit.author)} (${inlineSafe(commit.date)})`,
-        );
-      }
-    }
 
     return [{ type: 'text', text: lines.join('\n') }];
   },
