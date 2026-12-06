@@ -2,7 +2,9 @@
  * @fileoverview Vitest config for the consumer server. Uses Vitest `projects`
  * so you can split suites (unit/smoke/integration/fuzz) and run each with
  * `--project <name>` as the surface grows. Extends the framework's base config
- * for shared `resolve`, `ssr`, and coverage settings.
+ * for shared `resolve`, `ssr`, and coverage settings. Every project inherits
+ * the root `setupFiles`, which isolate git from the host's global and system
+ * config.
  *
  * @module vitest.config
  */
@@ -17,6 +19,7 @@ export default mergeConfig(
   defineConfig({
     resolve: { alias },
     test: {
+      setupFiles: ['tests/setup/git-config-isolation.ts'],
       projects: [
         {
           extends: true,

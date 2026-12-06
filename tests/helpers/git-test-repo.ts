@@ -10,13 +10,12 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import type { ResolvedRepo } from '@/services/git/types.js';
 
 /** Isolated git environment that ignores host global/system gitconfig. */
 export function isolatedGitEnv(extra: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
   return {
     ...process.env,
-    GIT_CONFIG_GLOBAL: os.devNull,
-    GIT_CONFIG_NOSYSTEM: '1',
     GIT_TERMINAL_PROMPT: '0',
     LC_ALL: 'C',
     ...extra,
@@ -113,6 +112,16 @@ export async function createTempGitRepo(
     writeFile,
     commitFile,
     git: (args, envExtra) => runGitSync(dir, args, envExtra),
+  };
+}
+
+/** Resolves a non-bare temp repository the way an explicit `path` argument would. */
+export function toResolvedRepo(repo: TempGitRepo): ResolvedRepo {
+  return {
+    root: repo.dir,
+    gitDir: path.join(repo.dir, '.git'),
+    bare: false,
+    source: 'argument',
   };
 }
 
