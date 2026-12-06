@@ -7,22 +7,25 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { commitChanges } from '@/services/git/operations/local-write-ops.js';
+import { commitChanges } from '@/services/git/operations/local-write/commit-changes.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitIdentityLines, renderSigningLines } from '../format/commits.js';
+import { renderFileStatList } from '../format/diff-file-stats.js';
+import { inlineSafe, safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderStatusCounts } from '../format/repository-state.js';
+import {
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
 import {
   CommitSummarySchema,
   DiffFileStatSchema,
-  inlineSafe,
-  optionalNonBlank,
   RecoveryEntrySchema,
-  ResolvedRepoEnrichmentSchema,
-  resolvedRepoEnrichmentTrailer,
   StatusCountsSchema,
-  safeCodeSpan,
-  safeNoticeEnrichmentTrailer,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/output-schemas.js';
 
 export const gitCommitTool = tool('git_commit', {
   title: 'Git Commit',
@@ -57,7 +60,7 @@ export const gitCommitTool = tool('git_commit', {
       .default(false)
       .describe('Allow recording a commit with the same tree as its parent.'),
     fixup: optionalNonBlank(safeRefSchema).describe(
-      'Target commit ref for `git commit --fixup=<ref>` (autosquash fixup commit). Exclusive with `amend` and `squash`.',
+      'Target commit ref for `git commit --fixup=<ref>` (autosquash fixup commit; `message`, when given, becomes the body). Exclusive with `amend` and `squash`.',
     ),
     squash: optionalNonBlank(safeRefSchema).describe(
       'Target commit ref for `git commit --squash=<ref>` (`message` becomes the body). Exclusive with `amend` and `fixup`.',
@@ -158,7 +161,7 @@ export const gitCommitTool = tool('git_commit', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -172,15 +175,16 @@ export const gitCommitTool = tool('git_commit', {
     {
       reason: 'nothing_to_commit',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No staged changes exist and allowEmpty is false.',
-      recovery: 'Stage changes with git_add, or pass filesToStage on git_commit.',
+      when: 'No staged changes exist and allowEmpty is false, or amend was set in a repository with no commits.',
+      recovery:
+        'Stage changes with git_add or pass filesToStage; in a repository with no commits, commit without amend.',
       thrownBy: 'service',
     },
     {
       reason: 'message_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No commit message was provided without fixup or amend.',
-      recovery: 'Pass message; only fixup and amend commits may omit message.',
+      when: 'No commit message was provided without fixup or amend, or the message was empty after git cleanup.',
+      recovery: 'Pass a message with text in it; only fixup and amend commits may omit message.',
       thrownBy: 'service',
     },
     {
@@ -200,8 +204,25 @@ export const gitCommitTool = tool('git_commit', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A pre-commit or commit-msg hook exited non-zero.',
-      recovery: 'Fix what the hook reports and retry, or pass noVerify: true to skip hooks.',
+      when: 'A pre-commit, prepare-commit-msg, or commit-msg hook exited non-zero (its output is in data.hookOutput).',
+      recovery:
+        'Fix what the hook reports and retry, or pass noVerify: true to skip the pre-commit and commit-msg hooks.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'unresolved_conflicts',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'The index still has conflicted files from a merge, cherry-pick, revert, rebase, or stash.',
+      recovery:
+        'List the conflicted files with git_status, resolve them and mark them resolved with git_add, then commit again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'operation_in_progress',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'amend was set in the middle of a merge or cherry-pick (the operation is in data.operation).',
+      recovery:
+        "Commit without amend to conclude the merge or cherry-pick, or abort it with git_merge or git_cherry_pick { mode: 'abort' }.",
       thrownBy: 'service',
     },
     {
@@ -217,6 +238,14 @@ export const gitCommitTool = tool('git_commit', {
       code: JsonRpcErrorCode.NotFound,
       when: 'A filesToStage entry matched no files.',
       recovery: 'Check the file paths with git_status and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "Reading the new commit's file list or the post-commit status exceeded the server output buffer limit; the commit was already created.",
+      recovery:
+        'The commit was created; confirm it with git_log { limit: 1 } instead of committing again.',
       thrownBy: 'service',
     },
   ],
@@ -249,47 +278,20 @@ export const gitCommitTool = tool('git_commit', {
   format(result) {
     const { commit, status } = result;
     const lines: string[] = [
-      `Committed ${safeCodeSpan(commit.shortHash)} (${commit.hash}): ${inlineSafe(commit.subject)}`,
-      `Author: ${inlineSafe(commit.author.name)} <${inlineSafe(commit.author.email)}> (${commit.author.date})`,
-      `Parents: ${commit.parents.length > 0 ? commit.parents.join(', ') : '(root)'} | Signed: ${String(result.signed)}`,
+      `Committed ${safeCodeSpan(commit.shortHash)}: ${inlineSafe(commit.subject)}`,
+      ...renderCommitIdentityLines(commit),
+      ...renderSigningLines(result),
     ];
 
-    if (result.signingWarning !== undefined) {
-      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
-    }
     if (result.amended !== undefined) {
-      lines.push(`Amended previous HEAD: ${safeCodeSpan(result.amended.before)}`);
+      lines.push(`**Amended previous HEAD:** ${safeCodeSpan(result.amended.before)}`);
     }
 
     lines.push(
-      `Status: branch=${status.branch !== null ? inlineSafe(status.branch) : 'detached'}, isClean=${String(status.isClean)}, staged=${status.stagedCount}, unstaged=${status.unstagedCount}, untracked=${status.untrackedCount}`,
+      renderStatusCounts(status),
+      ...renderFileStatList(result.files),
+      ...renderRecoveryCaptures(result.recovery),
     );
-
-    if (result.files.length > 0) {
-      lines.push(`Files (${result.files.length}):`);
-      for (const file of result.files) {
-        const fromPart = file.from !== undefined ? ` (from ${inlineSafe(file.from)})` : '';
-        const flags: string[] = [`binary=${String(file.binary)}`];
-        if (file.excluded !== undefined) flags.push(`excluded=${String(file.excluded)}`);
-        if (file.truncated !== undefined) flags.push(`truncated=${String(file.truncated)}`);
-        lines.push(
-          `- ${safeCodeSpan(file.change)} ${inlineSafe(file.path)}${fromPart} (+${file.insertions}/-${file.deletions}, ${flags.join(', ')})`,
-        );
-      }
-    }
-
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

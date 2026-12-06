@@ -7,19 +7,29 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { switchBranch } from '@/services/git/operations/local-write-ops.js';
+import { switchBranch } from '@/services/git/operations/local-write/switch-branch.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitLine } from '../format/commits.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
 import {
-  inlineSafe,
-  nonNegativeIntSchema,
-  optionalNonBlank,
-  RecoveryEntrySchema,
+  renderBranchName,
+  renderHeadSha,
+  renderTracking,
+  renderWorkingTreeCounts,
+} from '../format/repository-state.js';
+import { renderListSection } from '../format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
+} from '../schemas/enrichment.js';
+import {
+  nonNegativeIntSchema,
+  optionalNonBlank,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 const SwitchCommitSchema = z
   .object({
@@ -74,7 +84,11 @@ export const gitSwitchTool = tool('git_switch', {
       .string()
       .nullable()
       .describe('Active branch name after switching, or null when detached.'),
-    head: z.string().describe('Full commit SHA of HEAD after switching.'),
+    head: z
+      .string()
+      .describe(
+        'Full commit SHA of HEAD after switching, or an empty string when the new branch has no commits yet.',
+      ),
     previousBranch: z
       .string()
       .optional()
@@ -150,7 +164,7 @@ export const gitSwitchTool = tool('git_switch', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -164,16 +178,32 @@ export const gitSwitchTool = tool('git_switch', {
     {
       reason: 'branch_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No local or matching remote branch or target ref was found.',
+      when: 'No local or matching remote branch was found, or target names a tag or commit without detach: true.',
       recovery:
-        "List branches with git_list_refs { kind: 'branches', scope: 'all' }, or pass create: true.",
+        "List branches with git_list_refs { kind: 'branches', scope: 'all' }; pass create: true for a new branch, or detach: true for a tag or commit.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'startPoint (with create) or target (with detach) does not resolve to a commit (data.ref).',
+      recovery:
+        "Check the name in data.ref with git_list_refs { kind: 'branches', scope: 'all' } or git_log, then retry with a commit that exists.",
       thrownBy: 'service',
     },
     {
       reason: 'branch_exists',
       code: JsonRpcErrorCode.Conflict,
-      when: 'create: true was passed for an already existing branch name.',
+      when: 'create: true named an existing branch, or a name an existing branch blocks (`a` blocks `a/b`).',
       recovery: 'Switch to the existing branch without create: true, or pick another branch name.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'branch_checked_out',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'target names a branch already checked out in another worktree (data.branch).',
+      recovery:
+        "Work in the worktree that has data.branch checked out (git_list_refs { kind: 'worktrees' } lists it), or here pass detach: true, or create: true with startPoint set to data.branch for a separate branch.",
       thrownBy: 'service',
     },
     {
@@ -217,39 +247,19 @@ export const gitSwitchTool = tool('git_switch', {
     );
   },
   format(result) {
-    const targetLabel = result.branch !== null ? inlineSafe(result.branch) : 'HEAD (detached)';
     const lines: string[] = [
-      `Switched to ${targetLabel} (${safeCodeSpan(result.head)}) | created=${String(result.created)}`,
+      `Switched to ${renderBranchName(result.branch)} (${renderHeadSha(result.head)})`,
+      `**Created:** ${result.created}`,
     ];
     if (result.previousBranch !== undefined) {
-      lines.push(`Previous branch: ${inlineSafe(result.previousBranch)}`);
-    }
-    if (result.upstream !== undefined) {
-      lines.push(`Upstream: ${inlineSafe(result.upstream)}`);
+      lines.push(`**Previous branch:** ${safeCodeSpan(result.previousBranch)}`);
     }
     lines.push(
-      `Snapshot: isClean=${String(result.snapshot.isClean)}, staged=${result.snapshot.stagedCount}, unstaged=${result.snapshot.unstagedCount}`,
+      ...renderTracking({ upstream: result.upstream }),
+      renderWorkingTreeCounts(result.snapshot),
+      ...renderListSection('Recent commits', result.snapshot.recentCommits.map(renderCommitLine)),
+      ...renderRecoveryCaptures(result.recovery),
     );
-    if (result.snapshot.recentCommits.length > 0) {
-      lines.push('Recent commits:');
-      for (const c of result.snapshot.recentCommits) {
-        lines.push(
-          `- ${safeCodeSpan(c.shortHash)} (${c.hash}) ${inlineSafe(c.subject)} — ${inlineSafe(c.author)} (${c.date})`,
-        );
-      }
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

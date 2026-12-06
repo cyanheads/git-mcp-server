@@ -7,19 +7,18 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { restorePaths } from '@/services/git/operations/local-write-ops.js';
+import { restorePaths } from '@/services/git/operations/local-write/restore-paths.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderStatusCounts } from '../format/repository-state.js';
+import { renderListSection } from '../format/sections.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  StatusCountsSchema,
-  safeCodeSpan,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import { RecoveryEntrySchema, StatusCountsSchema } from '../schemas/output-schemas.js';
 
 export const gitRestoreTool = tool('git_restore', {
   title: 'Git Restore',
@@ -107,12 +106,20 @@ export const gitRestoreTool = tool('git_restore', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -137,6 +144,14 @@ export const gitRestoreTool = tool('git_restore', {
       recovery: 'Check the reference name with git_log or git_list_refs and retry.',
       thrownBy: 'service',
     },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Reading repository status exceeded the server output buffer limit, before or after restoring.',
+      recovery:
+        'Check whether the restore ran with git_status { includeUntracked: false } before restoring again.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);
@@ -152,26 +167,16 @@ export const gitRestoreTool = tool('git_restore', {
     );
   },
   format(result) {
-    const { status } = result;
     const lines: string[] = [
-      `Restored (${result.target}): ${result.restored.length} path(s)`,
-      `Status: branch=${status.branch !== null ? inlineSafe(status.branch) : 'detached'}, isClean=${String(status.isClean)}, staged=${status.stagedCount}, unstaged=${status.unstagedCount}, untracked=${status.untrackedCount}`,
+      `Restored (${result.target})`,
+      renderStatusCounts(result.status),
+      ...renderListSection(
+        'Paths',
+        result.restored.map((filePath) => `- ${safeCodeSpan(filePath)}`),
+        'none',
+      ),
+      ...renderRecoveryCaptures(result.recovery),
     ];
-    for (const filePath of result.restored) {
-      lines.push(`- ${inlineSafe(filePath)}`);
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

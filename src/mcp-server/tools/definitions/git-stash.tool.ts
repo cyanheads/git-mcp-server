@@ -7,21 +7,31 @@
 
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { stashOperation } from '@/services/git/operations/local-write-ops.js';
+import { stashOperation } from '@/services/git/operations/local-write/stash-operation.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
 import {
-  ConflictEntrySchema,
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
+  renderConflicts,
+  renderStashEntry,
+  renderStatusCounts,
+} from '../format/repository-state.js';
+import { renderListSection } from '../format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  StatusCountsSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
   safePathSchema,
   safePositionalString,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import {
+  ConflictEntrySchema,
+  RecoveryEntrySchema,
+  StatusCountsSchema,
+} from '../schemas/output-schemas.js';
 
 const StashSummarySchema = z
   .object({
@@ -74,7 +84,7 @@ export const gitStashTool = tool('git_stash', {
       .optional()
       .describe('For `mode: "push"`, limit stashing to these repository-relative pathspecs.'),
     stash: optionalNonBlank(safePositionalString).describe(
-      'For `pop`, `apply`, or `drop`: stash selector (default `stash@{0}`; bare integer `n` normalizes to `stash@{n}`; `apply` also accepts a recovery commit hash).',
+      'For `pop`, `apply`, or `drop`: stash selector (default `stash@{0}`; bare integer `n` normalizes to `stash@{n}`; `apply` also accepts the hash of a `stash` or `files` recovery capture).',
     ),
     restoreIndex: z
       .boolean()
@@ -155,12 +165,20 @@ export const gitStashTool = tool('git_stash', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -169,13 +187,6 @@ export const gitStashTool = tool('git_stash', {
       when: 'Capturing stash commits or at-risk paths failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
-      thrownBy: 'service',
-    },
-    {
-      reason: 'missing_field',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'A field required by the selected stash mode was omitted.',
-      recovery: 'Pass the required field for this mode, or choose a different mode.',
       thrownBy: 'service',
     },
     {
@@ -193,9 +204,17 @@ export const gitStashTool = tool('git_stash', {
       thrownBy: 'service',
     },
     {
+      reason: 'pathspec_no_match',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'Mode push was given paths that match no tracked file.',
+      recovery:
+        'Check the paths against git_status; pass includeUntracked: true to stash untracked files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'stash_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The requested stash entry does not exist.',
+      when: 'The requested stash entry does not exist, or the hash passed to apply is not a stash-shaped commit.',
       recovery: "List available stash entries with git_list_refs { kind: 'stashes' }.",
       thrownBy: 'service',
     },
@@ -235,53 +254,21 @@ export const gitStashTool = tool('git_stash', {
     return result;
   },
   format(result) {
-    const { status } = result;
-    const lines: string[] = [
-      `Stash (${result.mode})`,
-      `Status: branch=${status.branch !== null ? inlineSafe(status.branch) : 'detached'}, isClean=${String(status.isClean)}, staged=${status.stagedCount}, unstaged=${status.unstagedCount}, untracked=${status.untrackedCount}`,
-    ];
+    const lines: string[] = [`Stash (${result.mode})`, renderStatusCounts(result.status)];
 
     if (result.stash !== undefined) {
-      lines.push(
-        `Entry: ${safeCodeSpan(result.stash.selector)} (${safeCodeSpan(result.stash.hash)}) — ${inlineSafe(result.stash.message)}`,
-      );
+      lines.push(`**Entry:** ${renderStashEntry(result.stash)}`);
     }
 
-    if (result.dropped !== undefined && result.dropped.length > 0) {
-      lines.push(`Dropped (${result.dropped.length}):`);
-      for (const item of result.dropped) {
-        lines.push(`- ${safeCodeSpan(item.selector)} (${safeCodeSpan(item.hash)})`);
-      }
-    }
-
-    if (result.conflicts !== undefined && result.conflicts.length > 0) {
-      lines.push(`Conflicts (${result.conflicts.length}):`);
-      for (const c of result.conflicts) {
-        lines.push(`- ${safeCodeSpan(c.kind)} ${inlineSafe(c.path)}`);
-      }
-    }
-
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
-
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('Next steps:');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
+    lines.push(
+      ...renderListSection(
+        'Dropped',
+        (result.dropped ?? []).map((item) => `- ${renderStashEntry(item)}`),
+      ),
+      ...renderConflicts(result.conflicts),
+      ...renderRecoveryCaptures(result.recovery),
+      ...renderNextToolSuggestions(result.nextToolSuggestions),
+    );
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

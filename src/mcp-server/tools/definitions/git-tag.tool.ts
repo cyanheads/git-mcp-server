@@ -7,19 +7,22 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { manageTag } from '@/services/git/operations/local-write-ops.js';
+import { manageTag } from '@/services/git/operations/local-write/manage-tag.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderSigningLines } from '../format/commits.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
   safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 export const gitTagTool = tool('git_tag', {
   title: 'Git Tag',
@@ -131,7 +134,7 @@ export const gitTagTool = tool('git_tag', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -140,13 +143,6 @@ export const gitTagTool = tool('git_tag', {
       when: 'Pinning the previous tag object failed before mutating.',
       recovery:
         "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
-      thrownBy: 'service',
-    },
-    {
-      reason: 'missing_field',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'A field required by the selected tag mode was omitted.',
-      recovery: 'Pass the required field for this mode, or choose a different mode.',
       thrownBy: 'service',
     },
     {
@@ -159,8 +155,9 @@ export const gitTagTool = tool('git_tag', {
     {
       reason: 'tag_exists',
       code: JsonRpcErrorCode.Conflict,
-      when: 'A tag with the same name already exists and force is false.',
-      recovery: 'Pick another tag name, or pass force: true to overwrite the existing tag.',
+      when: 'A tag with the same name already exists and force is false, or an existing tag blocks the name (`v1` blocks `v1/rc`).',
+      recovery:
+        'Pick another tag name, or pass force: true to overwrite a tag of exactly that name.',
       thrownBy: 'service',
     },
     {
@@ -204,26 +201,13 @@ export const gitTagTool = tool('git_tag', {
   },
   format(result) {
     const lines: string[] = [
-      `Tag (${result.mode}): ${inlineSafe(result.tag.name)} -> ${safeCodeSpan(result.tag.target)} (annotated=${String(result.tag.annotated)}, signed=${String(result.tag.signed)})`,
+      `Tag (${result.mode}): ${safeCodeSpan(result.tag.name)} -> ${safeCodeSpan(result.tag.target)} (annotated: ${result.tag.annotated})`,
+      ...renderSigningLines({ signed: result.tag.signed, signingWarning: result.signingWarning }),
     ];
-    if (result.signingWarning !== undefined) {
-      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
-    }
     if (result.previousTarget !== undefined) {
-      lines.push(`Previous target: ${safeCodeSpan(result.previousTarget)}`);
+      lines.push(`**Previous target:** ${safeCodeSpan(result.previousTarget)}`);
     }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
+    lines.push(...renderRecoveryCaptures(result.recovery));
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

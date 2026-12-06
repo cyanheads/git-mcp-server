@@ -6,16 +6,19 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { stageChanges } from '@/services/git/operations/local-write-ops.js';
+import { stageChanges } from '@/services/git/operations/local-write/stage-changes.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderChangeEntry } from '../format/diff-file-stats.js';
+import { renderListSection } from '../format/sections.js';
 import {
-  inlineSafe,
-  nonNegativeIntSchema,
-  optionalNonBlank,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  nonNegativeIntSchema,
+  optionalNonBlank,
   safePathSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
 
 const StagedEntrySchema = z
   .object({
@@ -119,12 +122,20 @@ export const gitAddTool = tool('git_add', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -149,6 +160,14 @@ export const gitAddTool = tool('git_add', {
         'Regenerate the patch from a fresh git_diff and retry; hunks must match the current working tree.',
       thrownBy: 'service',
     },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Reading the index after staging exceeded the server output buffer limit; the staging itself completed.',
+      recovery:
+        'The changes were staged; inspect the index with git_diff { staged: true } or git_status { includeUntracked: false } before staging again.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);
@@ -166,12 +185,9 @@ export const gitAddTool = tool('git_add', {
   },
   format(result) {
     const lines: string[] = [
-      `Staged entries (${result.staged.length}) | Unstaged remaining: ${result.unstagedRemaining} | Untracked remaining: ${result.untrackedRemaining}`,
+      `**Unstaged remaining:** ${result.unstagedRemaining} | **Untracked remaining:** ${result.untrackedRemaining}`,
+      ...renderListSection('Staged', result.staged.map(renderChangeEntry), 'none'),
     ];
-    for (const entry of result.staged) {
-      const fromPart = entry.from !== undefined ? ` (from ${inlineSafe(entry.from)})` : '';
-      lines.push(`- \`${entry.change}\` ${inlineSafe(entry.path)}${fromPart}`);
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

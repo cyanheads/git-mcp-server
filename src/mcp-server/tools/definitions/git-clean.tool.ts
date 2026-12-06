@@ -9,15 +9,15 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isElicitConfirmationMode } from '@/config/server-config.js';
-import { cleanRepository } from '@/services/git/operations/local-write-ops.js';
+import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderListSection } from '../format/sections.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safePathSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema } from '../schemas/input-schemas.js';
 
 const gitCleanBaseFields = {
   path: optionalNonBlank(safePathSchema).describe(
@@ -126,12 +126,20 @@ export const gitCleanTool = tool('git_clean', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -148,6 +156,13 @@ export const gitCleanTool = tool('git_clean', {
       when: 'The user declined or cancelled the interactive confirmation prompt.',
       recovery:
         'The user declined; leave the files or remove them with a narrower paths list after asking again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The list of untracked files exceeded the server output buffer limit; nothing was removed.',
+      recovery: 'Narrow the clean with paths, or leave ignored false, and preview again.',
       thrownBy: 'service',
     },
   ],
@@ -172,20 +187,16 @@ export const gitCleanTool = tool('git_clean', {
   format(result) {
     const action = result.preview ? 'Would remove' : 'Removed';
     const lines: string[] = [
-      `Clean (preview=${String(result.preview)}): ${action} ${result.files.length} file(s), ${result.directories.length} directory(ies)`,
+      `Clean (preview: ${result.preview}): ${action} ${result.files.length} file(s), ${result.directories.length} directory(ies)`,
+      ...renderListSection(
+        'Files',
+        result.files.map((file) => `- ${safeCodeSpan(file)}`),
+      ),
+      ...renderListSection(
+        'Directories',
+        result.directories.map((dir) => `- ${safeCodeSpan(dir)}`),
+      ),
     ];
-    if (result.files.length > 0) {
-      lines.push('Files:');
-      for (const file of result.files) {
-        lines.push(`- ${inlineSafe(file)}`);
-      }
-    }
-    if (result.directories.length > 0) {
-      lines.push('Directories:');
-      for (const dir of result.directories) {
-        lines.push(`- ${inlineSafe(dir)}/`);
-      }
-    }
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

@@ -7,19 +7,21 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { manageBranch } from '@/services/git/operations/local-write-ops.js';
+import { manageBranch } from '@/services/git/operations/local-write/manage-branch.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
   safeBranchOrTagNameSchema,
-  safeCodeSpan,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 export const gitBranchTool = tool('git_branch', {
   title: 'Git Branch',
@@ -126,7 +128,7 @@ export const gitBranchTool = tool('git_branch', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -154,16 +156,16 @@ export const gitBranchTool = tool('git_branch', {
     {
       reason: 'branch_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The named branch or start point does not exist.',
+      when: 'The named branch or start point does not exist, or create has no startPoint and HEAD has no commit yet.',
       recovery: "List available local branches with git_list_refs { kind: 'branches' }.",
       thrownBy: 'service',
     },
     {
       reason: 'branch_exists',
       code: JsonRpcErrorCode.Conflict,
-      when: 'The create or rename target branch already exists without force: true.',
+      when: 'The create or rename target branch already exists without force: true, or an existing branch blocks the name (`a` blocks `a/b`).',
       recovery:
-        'Pick another branch name, or pass force: true (its current tip is returned and pinned).',
+        'Pick another branch name, or pass force: true to overwrite a branch of exactly that name (its current tip is returned and pinned).',
       thrownBy: 'service',
     },
     {
@@ -177,8 +179,9 @@ export const gitBranchTool = tool('git_branch', {
     {
       reason: 'branch_checked_out',
       code: JsonRpcErrorCode.Conflict,
-      when: 'Attempting to delete the current branch or one checked out in a worktree.',
-      recovery: 'Switch away with git_switch, or remove the linked worktree with git_worktree.',
+      when: 'Deleting, or force-overwriting with create or rename, the current branch or one checked out in a worktree.',
+      recovery:
+        'Switch away with git_switch, remove the linked worktree with git_worktree, or move the current branch with git_reset.',
       thrownBy: 'service',
     },
   ],
@@ -200,26 +203,15 @@ export const gitBranchTool = tool('git_branch', {
   },
   format(result) {
     const lines: string[] = [
-      `Branch (${result.mode}): ${inlineSafe(result.branch.name)} (${safeCodeSpan(result.branch.head)})`,
+      `Branch (${result.mode}): ${safeCodeSpan(result.branch.name)} (${safeCodeSpan(result.branch.head)})`,
     ];
     if (result.renamedFrom !== undefined) {
-      lines.push(`Renamed from: ${inlineSafe(result.renamedFrom)}`);
+      lines.push(`**Renamed from:** ${safeCodeSpan(result.renamedFrom)}`);
     }
     if (result.previousHead !== undefined) {
-      lines.push(`Previous head: ${safeCodeSpan(result.previousHead)}`);
+      lines.push(`**Previous HEAD:** ${safeCodeSpan(result.previousHead)}`);
     }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
+    lines.push(...renderRecoveryCaptures(result.recovery));
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

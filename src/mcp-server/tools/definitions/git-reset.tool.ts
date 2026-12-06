@@ -7,19 +7,23 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { resetRepository } from '@/services/git/operations/local-write-ops.js';
+import { resetRepository } from '@/services/git/operations/local-write/reset-repository.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderHeadTransition } from '../format/commits.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptures } from '../format/recovery-captures.js';
+import { renderListSection } from '../format/sections.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
-  RecoveryEntrySchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 export const gitResetTool = tool('git_reset', {
   title: 'Git Reset',
@@ -116,7 +120,7 @@ export const gitResetTool = tool('git_reset', {
       when: 'Another git process held the repository lock across retries.',
       retryable: true,
       recovery:
-        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+        'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
       thrownBy: 'service',
     },
     {
@@ -142,6 +146,14 @@ export const gitResetTool = tool('git_reset', {
         "Stash local changes with git_stash { mode: 'push' } or use mode: 'hard' (changes are captured first).",
       thrownBy: 'service',
     },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Reading repository status or the changed paths exceeded the server output buffer limit, before or after resetting.',
+      recovery:
+        'Check where HEAD points with git_status { includeUntracked: false } before resetting again.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);
@@ -157,29 +169,18 @@ export const gitResetTool = tool('git_reset', {
   },
   format(result) {
     const lines: string[] = [
-      `Reset (${result.mode}): ${safeCodeSpan(result.previousHead || '(unborn)')} -> ${safeCodeSpan(result.head || '(unborn)')}`,
+      `Reset (${result.mode}): ${renderHeadTransition(result.previousHead, result.head)}`,
     ];
     if (result.commitsLeft !== undefined) {
-      lines.push(`Commits left off branch: ${result.commitsLeft}`);
+      lines.push(`**Commits left off branch:** ${result.commitsLeft}`);
     }
-    if (result.filesAffected.length > 0) {
-      lines.push(`Files affected (${result.filesAffected.length}):`);
-      for (const filePath of result.filesAffected) {
-        lines.push(`- ${inlineSafe(filePath)}`);
-      }
-    }
-    if (result.recovery !== undefined && result.recovery.length > 0) {
-      lines.push('Recovery captures:');
-      for (const entry of result.recovery) {
-        const pathsPart =
-          entry.paths !== undefined && entry.paths.length > 0
-            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
-            : '';
-        lines.push(
-          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
-        );
-      }
-    }
+    lines.push(
+      ...renderListSection(
+        'Files affected',
+        result.filesAffected.map((filePath) => `- ${safeCodeSpan(filePath)}`),
+      ),
+      ...renderRecoveryCaptures(result.recovery),
+    );
     return [{ type: 'text', text: lines.join('\n') }];
   },
 });

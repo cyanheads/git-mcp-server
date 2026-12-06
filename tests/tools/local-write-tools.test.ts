@@ -96,7 +96,7 @@ describe('Local write tools (real git)', () => {
         untrackedRemaining: 1,
       });
       expect(getText(trackedRes.content)).toContain('README.md');
-      expect(getText(trackedRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(trackedRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // force: stages .gitignore-matched file.
       const forceRes = await runToolContract(gitAddTool, {
@@ -181,6 +181,49 @@ describe('Local write tools (real git)', () => {
       expect(badPatchRes.isError).toBe(true);
       expect(getErrorData(badPatchRes).data?.reason).toBe('patch_does_not_apply');
     });
+
+    it('keeps leading whitespace in paths for git_add, git_restore, and git_clean', async () => {
+      await repo.writeFile(' leading.txt', 'space\n');
+      await repo.writeFile('leading.txt', 'plain\n');
+
+      const addRes = await runToolContract(gitAddTool, { path: repo.dir, paths: [' leading.txt'] });
+      expect(addRes.isError).not.toBe(true);
+      expect(getStructured(addRes).staged).toEqual([{ path: ' leading.txt', change: 'added' }]);
+
+      const restoreRes = await runToolContract(gitRestoreTool, {
+        path: repo.dir,
+        paths: [' leading.txt'],
+      });
+      expect(getStructured(restoreRes)).toMatchObject({
+        restored: [' leading.txt'],
+        status: { stagedCount: 0 },
+      });
+
+      const cleanRes = await runToolContract(gitCleanTool, {
+        path: repo.dir,
+        paths: [' leading.txt'],
+      });
+      expect(getStructured(cleanRes).files).toEqual([' leading.txt']);
+    });
+
+    it('declares output_limit_exceeded when the post-stage status read overflows, after staging', async () => {
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+      // ~1.1 MB of untracked status output: 4,500 top-level files with 240-character names
+      // (git status collapses an untracked directory to one line, so they sit at the root).
+      await Promise.all(
+        Array.from({ length: 4500 }, (_, i) =>
+          fs.writeFile(path.join(repo.dir, `${String(i).padStart(5, '0')}${'u'.repeat(235)}`), ''),
+        ),
+      );
+      await repo.writeFile('README.md', '# Changed\n');
+
+      const res = await runToolContract(gitAddTool, { path: repo.dir, paths: ['README.md'] });
+      expect(res.isError).toBe(true);
+      expect(getErrorData(res).data?.reason).toBe('output_limit_exceeded');
+      expect(getText(res.content)).toContain('git_diff { staged: true }');
+      expect(repo.git(['diff', '--cached', '--name-only']).trim()).toBe('README.md');
+    });
   });
 
   // ==========================================================================
@@ -210,7 +253,7 @@ describe('Local write tools (real git)', () => {
       expect(rawMsg1).toContain('feat: normalized subject\n\nBody paragraph line');
       expect(rawMsg1).toContain('Signed-off-by:');
       expect(getText(res1.content)).toContain(sc1.commit.hash);
-      expect(getText(res1.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(res1.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Real newline present -> literal \n stays literal!
       await repo.writeFile('b.txt', 'beta\n');
@@ -331,6 +374,103 @@ describe('Local write tools (real git)', () => {
         'feat: bypass hook',
       );
     });
+
+    it('reports hook_rejected for a failing hook whatever it prints', async () => {
+      const hooksDir = path.join(repo.dir, '.git', 'hooks');
+      await fs.writeFile(
+        path.join(hooksDir, 'pre-commit'),
+        '#!/bin/sh\necho "lint: 3 errors"\nexit 2\n',
+        {
+          mode: 0o755,
+        },
+      );
+      await repo.writeFile('a.txt', 'a\n');
+      const loud = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        filesToStage: ['a.txt'],
+        message: 'feat: a',
+      });
+      expect(getErrorData(loud)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'hook_rejected', hookOutput: 'lint: 3 errors' },
+      });
+
+      await fs.writeFile(path.join(hooksDir, 'pre-commit'), '#!/bin/sh\nexit 1\n');
+      const silent = await runToolContract(gitCommitTool, { path: repo.dir, message: 'feat: a' });
+      expect(getErrorData(silent).data).toMatchObject({ reason: 'hook_rejected', hookOutput: '' });
+
+      await fs.rm(path.join(hooksDir, 'pre-commit'));
+      await fs.writeFile(
+        path.join(hooksDir, 'commit-msg'),
+        '#!/bin/sh\necho "subject may not be empty" >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+      const msgHook = await runToolContract(gitCommitTool, { path: repo.dir, message: 'feat: a' });
+      expect(getErrorData(msgHook).data).toMatchObject({
+        reason: 'hook_rejected',
+        hookOutput: 'subject may not be empty',
+      });
+    });
+
+    it('adds message as the body of a fixup commit', async () => {
+      const targetSha = await repo.commitFile('base.txt', 'v1\n', 'feat: base');
+      await repo.writeFile('base.txt', 'v2\n');
+      const res = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        filesToStage: ['base.txt'],
+        fixup: targetSha,
+        message: 'tighten the base',
+      });
+      expect(res.isError).not.toBe(true);
+      expect((getStructured(res).commit as { subject: string }).subject).toBe('fixup! feat: base');
+      expect(repo.git(['log', '-1', '--format=%B'])).toBe(
+        'fixup! feat: base\n\ntighten the base\n\n',
+      );
+    });
+
+    it('rejects amend on an unborn repo before staging, and a message empty after cleanup', async () => {
+      const unbornRepo = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unbornRepo.cleanup);
+      await unbornRepo.writeFile('first.txt', 'x\n');
+      const amendRes = await runToolContract(gitCommitTool, {
+        path: unbornRepo.dir,
+        filesToStage: ['first.txt'],
+        amend: true,
+      });
+      expect(getErrorData(amendRes).data?.reason).toBe('nothing_to_commit');
+      expect(unbornRepo.git(['ls-files', '--cached'])).toBe('');
+
+      await repo.writeFile('c.txt', 'c\n');
+      const emptyRes = await runToolContract(gitCommitTool, {
+        path: repo.dir,
+        filesToStage: ['c.txt'],
+        message: '\\n\\n',
+      });
+      expect(getErrorData(emptyRes).data?.reason).toBe('message_required');
+    });
+
+    it('maps a commit over unresolved conflicts, and an amend mid-merge, to declared reasons', async () => {
+      await repo.commitFile('s.txt', 'v0\n', 'feat: v0');
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('s.txt', 'side\n', 'feat: side');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('s.txt', 'main\n', 'feat: main');
+      expect(() => repo.git(['merge', 'side'])).toThrow();
+
+      const conflicted = await runToolContract(gitCommitTool, { path: repo.dir, message: 'm' });
+      expect(getErrorData(conflicted)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'unresolved_conflicts' },
+      });
+
+      await repo.writeFile('s.txt', 'resolved\n');
+      repo.git(['add', 's.txt']);
+      const amend = await runToolContract(gitCommitTool, { path: repo.dir, amend: true });
+      expect(getErrorData(amend)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'operation_in_progress', operation: 'merge' },
+      });
+    });
   });
 
   // ==========================================================================
@@ -385,7 +525,7 @@ describe('Local write tools (real git)', () => {
       expect(sourceRes.isError).not.toBe(true);
       expect(getStructured(sourceRes).recovery).toBeDefined();
       expect(await fs.readFile(path.join(repo.dir, 'file.txt'), 'utf8')).toBe('version 1\n');
-      expect(getText(sourceRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(sourceRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // 4) Unborn repo (0 commits) unstaging works via git rm --cached
       const unbornRepo = await createTempGitRepo({ initialCommit: false });
@@ -403,6 +543,90 @@ describe('Local write tools (real git)', () => {
         target: 'staged',
         status: { stagedCount: 0, untrackedCount: 1 },
       });
+
+      // 5) Unborn repo: unstaging a file edited after staging keeps the edit.
+      await unbornRepo.writeFile('second.txt', 'staged\n');
+      unbornRepo.git(['add', 'second.txt']);
+      await unbornRepo.writeFile('second.txt', 'edited after staging\n');
+      const editedRes = await runToolContract(gitRestoreTool, {
+        path: unbornRepo.dir,
+        paths: ['second.txt'],
+      });
+      expect(editedRes.isError).not.toBe(true);
+      expect(getStructured(editedRes)).toMatchObject({
+        restored: ['second.txt'],
+        status: { stagedCount: 0, untrackedCount: 2 },
+      });
+      expect(await fs.readFile(path.join(unbornRepo.dir, 'second.txt'), 'utf8')).toBe(
+        'edited after staging\n',
+      );
+
+      // 6) Unborn repo: target both discards a staged file entirely, capturing its edit first.
+      unbornRepo.git(['add', 'second.txt']);
+      await unbornRepo.writeFile('second.txt', 'edited again\n');
+      const bothRes = await runToolContract(gitRestoreTool, {
+        path: unbornRepo.dir,
+        paths: ['second.txt'],
+        target: 'both',
+      });
+      expect(bothRes.isError).not.toBe(true);
+      const bothSc = getStructured(bothRes) as {
+        recovery?: Array<{ hash: string; kind: string }>;
+        restored: string[];
+      };
+      expect(bothSc).toMatchObject({
+        restored: ['second.txt'],
+        status: { stagedCount: 0, untrackedCount: 1 },
+      });
+      await expect(fs.stat(path.join(unbornRepo.dir, 'second.txt'))).rejects.toThrow();
+      expect(unbornRepo.git(['show', `${bothSc.recovery?.[0]?.hash}:second.txt`])).toBe(
+        'edited again\n',
+      );
+    });
+
+    it('lists the paths a restore rewrites, not paths it leaves alone', async () => {
+      const v1Sha = await repo.commitFile('a.txt', 'v1\n', 'feat: a v1');
+      await repo.commitFile('a.txt', 'v2\n', 'feat: a v2');
+      await repo.writeFile('a.txt', 'local\n');
+
+      // a.txt stays " M" (worktree differs from the index) but its content changes.
+      const sourceRes = await runToolContract(gitRestoreTool, {
+        path: repo.dir,
+        paths: ['.'],
+        target: 'worktree',
+        source: v1Sha,
+      });
+      expect(getStructured(sourceRes).restored).toEqual(['a.txt']);
+      expect(await fs.readFile(path.join(repo.dir, 'a.txt'), 'utf8')).toBe('v1\n');
+
+      const noopRes = await runToolContract(gitRestoreTool, {
+        path: repo.dir,
+        paths: ['README.md'],
+        target: 'worktree',
+      });
+      expect(getStructured(noopRes).restored).toEqual([]);
+    });
+
+    it('captures a file the index records as deleted before target both overwrites it', async () => {
+      await repo.commitFile('f.txt', 'committed\n', 'feat: f');
+      repo.git(['rm', '--cached', '--quiet', '--', 'f.txt']);
+      await repo.writeFile('f.txt', 'local only\n');
+
+      const res = await runToolContract(gitRestoreTool, {
+        path: repo.dir,
+        paths: ['f.txt'],
+        target: 'both',
+      });
+      expect(res.isError).not.toBe(true);
+      expect(await fs.readFile(path.join(repo.dir, 'f.txt'), 'utf8')).toBe('committed\n');
+      const sc = getStructured(res) as {
+        recovery?: Array<{ hash: string; kind: string; paths?: string[] }>;
+        restored: string[];
+      };
+      expect(sc.restored).toEqual(['f.txt']);
+      const capture = sc.recovery?.find((r) => r.kind === 'files');
+      expect(capture?.paths).toEqual(['f.txt']);
+      expect(repo.git(['show', `${capture!.hash}:f.txt`])).toBe('local only\n');
     });
   });
 
@@ -461,8 +685,8 @@ describe('Local write tools (real git)', () => {
       expect(hardSc.commitsLeft).toBe(2);
       expect(hardSc.recovery?.some((r) => r.kind === 'files')).toBe(true);
       expect(hardSc.recovery?.some((r) => r.kind === 'tip' && r.hash === c3)).toBe(true);
-      expect(getText(hardRes.content)).toContain('Commits left off branch: 2');
-      expect(getText(hardRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(hardRes.content)).toContain('**Commits left off branch:** 2');
+      expect(getText(hardRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // merge reset back to c2 cleanly
       const mergeRes = await runToolContract(gitResetTool, {
@@ -472,6 +696,8 @@ describe('Local write tools (real git)', () => {
       });
       expect(mergeRes.isError).not.toBe(true);
       expect(getStructured(mergeRes).head).toBe(c2);
+      // Moving forward leaves no commit behind, so no tip is pinned.
+      expect(getStructured(mergeRes).commitsLeft).toBeUndefined();
 
       // keep reset with conflicting local edit to f2.txt (which differs between c2 and c1) -> local_changes_conflict
       await repo.writeFile('f2.txt', 'conflicting unstaged edit\n');
@@ -483,6 +709,25 @@ describe('Local write tools (real git)', () => {
       expect(keepErr.isError).toBe(true);
       expect(getErrorData(keepErr).code).toBe(JsonRpcErrorCode.Conflict);
       expect(getErrorData(keepErr).data?.reason).toBe('local_changes_conflict');
+    });
+
+    it('captures files a hard reset writes over at paths the index records as deleted or renamed away', async () => {
+      await repo.commitFile('deleted.txt', 'committed d\n', 'feat: d');
+      await repo.commitFile('moved.txt', 'line1\nline2\nline3\nline4\n', 'feat: m');
+      repo.git(['rm', '--cached', '--quiet', '--', 'deleted.txt']);
+      await repo.writeFile('deleted.txt', 'local d\n');
+      repo.git(['mv', 'moved.txt', 'renamed.txt']);
+      await repo.writeFile('moved.txt', 'local m\n');
+
+      const res = await runToolContract(gitResetTool, { path: repo.dir, mode: 'hard' });
+      expect(res.isError).not.toBe(true);
+      expect(await fs.readFile(path.join(repo.dir, 'deleted.txt'), 'utf8')).toBe('committed d\n');
+      const capture = (
+        getStructured(res).recovery as Array<{ hash: string; kind: string; paths?: string[] }>
+      ).find((r) => r.kind === 'files');
+      expect(capture?.paths?.toSorted()).toEqual(['deleted.txt', 'moved.txt']);
+      expect(repo.git(['show', `${capture!.hash}:deleted.txt`])).toBe('local d\n');
+      expect(repo.git(['show', `${capture!.hash}:moved.txt`])).toBe('local m\n');
     });
   });
 
@@ -596,10 +841,58 @@ describe('Local write tools (real git)', () => {
         notice?: string;
       };
       expect(conflictSc.conflicts).toEqual([{ path: 'conflict.txt', kind: 'both-modified' }]);
-      expect(conflictSc.nextToolSuggestions.length).toBeGreaterThan(0);
+      expect(conflictSc.nextToolSuggestions.map((s) => s.toolName)).toEqual([
+        'git_diff',
+        'git_add',
+        'git_reset',
+      ]);
       expect(conflictSc.notice).toBeTruthy();
       expect(getText(conflictPop.content)).toContain('conflict.txt');
-      expect(getText(conflictPop.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(conflictPop.content)).toContain(`**Repository:** \`${repo.dir}\``);
+    });
+
+    it('applies a pinned stash by hash, rejects a non-stash commit, and declares an unmatched push pathspec', async () => {
+      await repo.writeFile('README.md', '# Dropped work\n');
+      await runToolContract(gitStashTool, {
+        path: repo.dir,
+        mode: 'push',
+        message: '-dash message',
+      });
+      const drop = await runToolContract(gitStashTool, { path: repo.dir, mode: 'drop' });
+      const pinned = (getStructured(drop).recovery as Array<{ hash: string }>)[0]?.hash ?? '';
+      expect(repo.git(['log', '-1', '--format=%s', pinned]).trim()).toBe('On main: -dash message');
+
+      const restored = await runToolContract(gitStashTool, {
+        path: repo.dir,
+        mode: 'apply',
+        stash: pinned,
+      });
+      expect(restored.isError).not.toBe(true);
+      expect(getStructured(restored)).toMatchObject({
+        mode: 'apply',
+        stash: { selector: pinned, hash: pinned },
+      });
+      expect(await fs.readFile(path.join(repo.dir, 'README.md'), 'utf8')).toBe('# Dropped work\n');
+
+      const head = repo.git(['rev-parse', 'HEAD']).trim();
+      const notStash = await runToolContract(gitStashTool, {
+        path: repo.dir,
+        mode: 'apply',
+        stash: head,
+      });
+      expect(getErrorData(notStash).code).toBe(JsonRpcErrorCode.NotFound);
+      expect(getErrorData(notStash).data).toMatchObject({ reason: 'stash_not_found', stash: head });
+
+      const noMatch = await runToolContract(gitStashTool, {
+        path: repo.dir,
+        mode: 'push',
+        paths: ['no-such-file.txt'],
+      });
+      expect(getErrorData(noMatch).code).toBe(JsonRpcErrorCode.NotFound);
+      expect(getErrorData(noMatch).data?.reason).toBe('pathspec_no_match');
+      expect(getErrorData(noMatch).data?.recovery).toEqual({
+        hint: 'Check the paths against git_status; pass includeUntracked: true to stash untracked files.',
+      });
     });
   });
 
@@ -668,7 +961,7 @@ describe('Local write tools (real git)', () => {
       expect(cleanAllSc.directories).toContain('untracked-dir');
       await expect(fs.stat(path.join(repo.dir, 'untracked-dir'))).rejects.toThrow();
       await expect(fs.stat(path.join(repo.dir, 'ignored.tmp'))).rejects.toThrow();
-      expect(getText(cleanAll.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(cleanAll.content)).toContain(`**Repository:** \`${repo.dir}\``);
     });
   });
 });
