@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/git-mcp-server",
-  "description": "Clone, commit, diff, branch, rebase, stash, tag, and manage worktrees in local git repos via MCP.",
+  "description": "Clone, commit, diff, branch, merge, rebase, cherry-pick, stash, tag, and worktrees in local repos.",
   "repository": {
     "url": "https://github.com/cyanheads/git-mcp-server",
     "source": "github"
@@ -21,6 +21,95 @@
           "format": "string",
           "isRequired": false,
           "default": "info"
+        },
+        {
+          "name": "GIT_BASE_DIR",
+          "description": "Restrict all git operations and paths to this directory tree (absolute, or relative to launch directory).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_SIGN_COMMITS",
+          "description": "Commit and tag signing policy: unset uses git config; 'true' signs with unsigned fallback; 'false' disables signing.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_AUTHOR_NAME",
+          "description": "Override git author name (aliases: GIT_USERNAME, GIT_USER). Falls back to git config.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_AUTHOR_EMAIL",
+          "description": "Override git author email (aliases: GIT_EMAIL, GIT_USER_EMAIL). Falls back to git config.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_COMMITTER_NAME",
+          "description": "Override git committer name (falls back to GIT_USERNAME/GIT_USER, then git config).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_COMMITTER_EMAIL",
+          "description": "Override git committer email (falls back to GIT_EMAIL/GIT_USER_EMAIL, then git config).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_WRAPUP_INSTRUCTIONS_PATH",
+          "description": "Path to a custom markdown file returned by git_wrapup_instructions (unreadable file fails startup).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_MAX_COMMAND_TIMEOUT_MS",
+          "description": "Timeout per git command invocation in milliseconds (minimum 1000).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "60000"
+        },
+        {
+          "name": "GIT_MAX_BUFFER_SIZE_MB",
+          "description": "Maximum captured stdout buffer per git command in megabytes (1–256).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "10"
+        },
+        {
+          "name": "GIT_READ_ONLY",
+          "description": "When 'true', expose only the 9 read-only tools and disable all write tools and the git_wrapup prompt.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
+        },
+        {
+          "name": "GIT_PROTECTED_BRANCHES",
+          "description": "Comma-separated branch glob patterns requiring confirmation for force-push or remote branch delete.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "main,master,production,prod,develop,dev"
+        },
+        {
+          "name": "GIT_ELICIT_CONFIRMATION",
+          "description": "When 'true', confirm git_clean and protected-branch pushes via interactive MCP elicitation instead of confirmed: true.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
         }
       ],
       "transport": {
@@ -62,6 +151,12 @@
           "default": "/mcp"
         },
         {
+          "name": "MCP_PUBLIC_URL",
+          "description": "Public origin override for deployments behind a TLS-terminating reverse proxy (e.g. https://mcp.example.com).",
+          "format": "string",
+          "isRequired": false
+        },
+        {
           "name": "MCP_AUTH_MODE",
           "description": "Authentication mode to use: 'none', 'jwt', or 'oauth'.",
           "format": "string",
@@ -74,6 +169,95 @@
           "format": "string",
           "isRequired": false,
           "default": "info"
+        },
+        {
+          "name": "GIT_BASE_DIR",
+          "description": "Restrict all git operations and paths to this directory tree (absolute, or relative to launch directory).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_SIGN_COMMITS",
+          "description": "Commit and tag signing policy: unset uses git config; 'true' signs with unsigned fallback; 'false' disables signing.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_AUTHOR_NAME",
+          "description": "Override git author name (aliases: GIT_USERNAME, GIT_USER). Falls back to git config.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_AUTHOR_EMAIL",
+          "description": "Override git author email (aliases: GIT_EMAIL, GIT_USER_EMAIL). Falls back to git config.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_COMMITTER_NAME",
+          "description": "Override git committer name (falls back to GIT_USERNAME/GIT_USER, then git config).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_COMMITTER_EMAIL",
+          "description": "Override git committer email (falls back to GIT_EMAIL/GIT_USER_EMAIL, then git config).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_WRAPUP_INSTRUCTIONS_PATH",
+          "description": "Path to a custom markdown file returned by git_wrapup_instructions (unreadable file fails startup).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "GIT_MAX_COMMAND_TIMEOUT_MS",
+          "description": "Timeout per git command invocation in milliseconds (minimum 1000).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "60000"
+        },
+        {
+          "name": "GIT_MAX_BUFFER_SIZE_MB",
+          "description": "Maximum captured stdout buffer per git command in megabytes (1–256).",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "10"
+        },
+        {
+          "name": "GIT_READ_ONLY",
+          "description": "When 'true', expose only the 9 read-only tools and disable all write tools and the git_wrapup prompt.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
+        },
+        {
+          "name": "GIT_PROTECTED_BRANCHES",
+          "description": "Comma-separated branch glob patterns requiring confirmation for force-push or remote branch delete.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "main,master,production,prod,develop,dev"
+        },
+        {
+          "name": "GIT_ELICIT_CONFIRMATION",
+          "description": "When 'true', confirm git_clean and protected-branch pushes via interactive MCP elicitation instead of confirmed: true.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
         }
       ],
       "transport": {

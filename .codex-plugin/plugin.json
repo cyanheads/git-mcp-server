@@ -1,11 +1,11 @@
 {
   "name": "git-mcp-server",
   "version": "2.15.3",
-  "description": "Clone, commit, diff, branch, rebase, stash, tag, and manage worktrees in local git repos via MCP.",
+  "description": "Clone, commit, diff, branch, merge, rebase, cherry-pick, stash, tag, and manage worktrees in local git repos via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/git-mcp-server#readme",
   "repository": "https://github.com/cyanheads/git-mcp-server",
@@ -15,6 +15,7 @@
     "ai-integration",
     "automation",
     "branch",
+    "bun",
     "cherry-pick",
     "clone",
     "commit",
@@ -36,6 +37,8 @@
     "reset",
     "stash",
     "status",
+    "stdio",
+    "streamable-http",
     "tag",
     "typescript",
     "version-control",
@@ -44,9 +47,9 @@
   "mcpServers": "./.codex-plugin/mcp.json",
   "interface": {
     "displayName": "git-mcp-server",
-    "shortDescription": "Local Git repository operations over MCP.",
-    "longDescription": "Clone, commit, diff, branch, merge, rebase, cherry-pick, stash, tag, and manage worktrees in local git repos via MCP. STDIO or Streamable HTTP.",
-    "developerName": "Casey Hand",
+    "shortDescription": "Clone, commit, diff, branch, merge, rebase, cherry-pick, stash, tag, and manage worktrees in local git repos via MCP. STDIO or Streamable HTTP.",
+    "longDescription": "Drive local git repositories end to end over MCP using the system git binary (git >= 2.24) with 30 tools, a working-directory resource, a session wrap-up prompt, and a bundled git-guide skill. Covers repository orientation, budgeted diffs, hunk staging, commits with signature read-back, history and blame inspection, branching, declarative interactive rebase plans, conflict-aware merge/cherry-pick/revert workflows, remote sync, and linked worktrees for parallel agent sessions. Built for safety and recoverability: three-layer argument validation, optional GIT_BASE_DIR realpath containment, non-expiring recovery captures pinned under refs/git-mcp-server/recovery/, confirmation gates on git_clean and protected-branch pushes, and optional GIT_READ_ONLY and GIT_ELICIT_CONFIRMATION modes.",
+    "developerName": "cyanheads",
     "category": "Developer Tools",
     "capabilities": ["Read", "Write"],
     "websiteURL": "https://github.com/cyanheads/git-mcp-server",

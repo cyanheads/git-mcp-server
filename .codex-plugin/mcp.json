@@ -4,6 +4,20 @@
     "args": ["-y", "@cyanheads/git-mcp-server"],
     "env": {
       "MCP_TRANSPORT_TYPE": "stdio"
-    }
+    },
+    "env_vars": [
+      "GIT_BASE_DIR",
+      "GIT_SIGN_COMMITS",
+      "GIT_AUTHOR_NAME",
+      "GIT_AUTHOR_EMAIL",
+      "GIT_COMMITTER_NAME",
+      "GIT_COMMITTER_EMAIL",
+      "GIT_WRAPUP_INSTRUCTIONS_PATH",
+      "GIT_MAX_COMMAND_TIMEOUT_MS",
+      "GIT_MAX_BUFFER_SIZE_MB",
+      "GIT_READ_ONLY",
+      "GIT_PROTECTED_BRANCHES",
+      "GIT_ELICIT_CONFIRMATION"
+    ]
   }
 }

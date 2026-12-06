@@ -1,7 +1,7 @@
 # Developer Protocol
 
-**Server:** git-mcp-server
-**Version:** 0.1.0
+**Server:** @cyanheads/git-mcp-server
+**Version:** 2.15.3
 **Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
@@ -11,25 +11,12 @@
 
 ---
 
-## First Session
-
-This project was just scaffolded with `bunx @cyanheads/mcp-ts-core init`. You're holding a production-grade MCP framework with the hard parts already solved — error handling, telemetry, auth, transport, validation, lifecycle. What's missing is the **domain**. Your job: design the tool, resource, and service surface with the user, then implement it as small pure handlers that throw — the framework catches, classifies, and instruments the rest. Design before code; the user's first messages set direction, so wait for them before scaffolding definitions.
-
-> **Remove this section** from CLAUDE.md / AGENTS.md after completing these steps. The skills and conventions below remain — this block is one-time onboarding only.
-
-1. **Get your bearings.** Take stock of the project tree, the skills in `framework-skills/`, and the tools/MCP servers available. Light tool use is fine for context-building — you're mapping the territory, not committing yet.
-2. **Read the framework docs** — `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` (builders, Context, errors, exports, conventions)
-3. **Run the `setup` skill** — read `framework-skills/setup/SKILL.md` and follow its checklist (project orientation, agent protocol file selection, echo definition cleanup, skill sync)
-4. **Design the server** — read `framework-skills/design-mcp-server/SKILL.md` and work through it with the user to map the domain into tools, resources, and services before scaffolding
-
----
-
 ## What's Next?
 
 When the user asks what's next or needs direction, suggest options based on the current project state. Common next steps:
 
 1. **Re-run the `setup` skill** — ensures CLAUDE.md, skills, structure, and metadata are populated and up to date with the current codebase
-2. **Run the `design-mcp-server` skill** — if the tool/resource surface hasn't been mapped yet, work through domain design
+2. **Run the `design-mcp-server` skill** — if the tool/resource surface needs review or expansion
 3. **Add tools/resources/prompts** — scaffold new definitions using the `add-tool`, `add-app-tool`, `add-resource`, `add-prompt` skills
 4. **Add services** — scaffold domain service integrations using the `add-service` skill
 5. **Add tests** — scaffold tests for existing definitions using the `add-test` skill
@@ -45,13 +32,24 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 
 ## Core Rules
 
-- **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
+- **Logic throws, framework catches.** Tool/resource handlers are pure — throw on failure, no `try/catch`. Plain `Error` is fine; the framework catches, classifies, and formats. Use typed `ctx.fail()` or error factories (`notFound()`, `validationError()`, etc.) when the error code matters.
 - **Use `ctx.log`** for request-scoped logging. No `console` calls.
-- **Use `ctx.state`** for tenant-scoped storage. Never access persistence directly.
+- **Use `ctx.state`** for tenant-scoped storage (such as HTTP session working directories and single-use elicitation approval records). Never access persistence directly.
 - **Need input the caller didn't supply?** `return ctx.requestInput(...)` and read `ctx.inputs` when the handler is re-entered. Never `await` for user input mid-handler.
-- **Secrets in env vars only** — never hardcoded.
+- **Secrets in env vars only** — never hardcoded. Credentials embedded in git URLs are redacted from every output, enrichment, log, and error message.
 - **Cut noise.** Add only what earns its place: no speculative generality, no guards for states the framework already prevents (Zod-validated params, classified errors), no abstraction until a third caller proves it, no option nothing sets.
 - **Close the loop on issues.** When implementing work tracked by a GitHub issue, comment on the issue with what landed and close it. Do both — a comment without a close leaves stale issues open; a close without a comment leaves no record of what shipped. The comment is for future readers — state the concrete changes, not the conversation that produced them.
+
+### Git Domain Rules
+
+- **Real-git tests only — no mocked git CLI.** Every test runs against real temporary repositories on disk (and local bare remotes for remote operations) with an isolated `GIT_CONFIG_GLOBAL` so host git config (`commit.gpgSign`, aliases, `diff.external`, hooks) never leaks into test runs.
+- **Git version floor (`git >= 2.24`).** Startup probes `git --version` and requires `>= 2.24` for `--end-of-options`. Newer features gate per call: `worktree list -z` requires `>= 2.36` (falls back to newline-delimited porcelain on older git), and `git_merge` preview (`merge-tree --write-tree`) requires `>= 2.38` (throws `git_version_unsupported` on older git).
+- **Three-layer argument safety.** Every user-supplied positional value passes (1) Zod schema validation rejecting leading `-` (and leading `+` on branch/tag/remote names), (2) per-subcommand flag allow-lists in `src/services/git/git-runner.ts`, and (3) option delimiters (`--end-of-options` on subcommands that accept it alongside `--`, or `--` alone on pathspec-only commands like `add`, `restore`, `clean`, and `blame`).
+- **Recoverable by construction.** Destructive operations capture at-risk state before mutating and pin non-expiring commits/objects under `refs/git-mcp-server/recovery/`. If capture fails (`capture_failed`), the mutation does not run.
+- **Two operational feature modes:**
+  - `GIT_READ_ONLY=true`: registers only 9 read tools (`git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, `git_changelog_analyze`), wraps `git_wrapup_instructions` and all 20 write tools in `disabledTool()`, and omits the `git_wrapup` prompt. Recovery hints and suggestions must never name disabled tools in read-only mode.
+  - `GIT_ELICIT_CONFIRMATION=true`: omits `confirmed` from `git_clean` and `git_push` schemas, requires human confirmation via `ctx.requestInput` / `inputRequired.elicit` bound to a single-use `ctx.state` record, and configures `createApp({ sessionMode: { default: 'stateful', require: 'stateful' } })`.
+- **Flat multi-mode inputs.** Multi-mode tools (`git_list_refs`, `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools) use a flat `z.object` with a `mode` or `kind` enum discriminator and enforce per-arm fields in the handler (`missing_field`, `invalid_combination`) — never a `z.discriminatedUnion` root.
 
 ---
 
@@ -60,36 +58,59 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 ### Tool
 
 ```ts
-import { tool, z } from '@cyanheads/mcp-ts-core';
+import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { getRepositoryStatus } from '@/services/git/operations/shared-ops.js';
+import { resolveRepository } from '@/services/git/working-directory.js';
+import {
+  optionalNonBlank,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safePathSchema,
+} from '../schemas/common.js';
 
-export const searchItems = tool('search_items', {
-  description: 'Search inventory items by query.',
-  annotations: { readOnlyHint: true },
+export const gitStatusTool = tool('git_status', {
+  title: 'Git Status',
+  description:
+    'Inspect working-tree status, branch and upstream divergence, stash count, conflicted files, and any merge, rebase, cherry-pick, or revert currently in progress.',
+  annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
+  auth: ['tool:git:read'],
   input: z.object({
-    query: z.string().describe('Search terms'),
-    limit: z.number().int().min(1).max(100).default(10).describe('Max results (1–100)'),
+    path: optionalNonBlank(safePathSchema).describe('Repository path (omit to use session repo).'),
+    includeUntracked: z.boolean().default(true).describe('Include untracked files in status.'),
   }),
   output: z.object({
-    items: z.array(z.object({
-      id: z.string().describe('Item ID'),
-      name: z.string().describe('Item name'),
-    })).describe('Matching items'),
+    branch: z.string().nullable().describe('Current branch name, or null when detached.'),
+    head: z.string().nullable().describe('Current HEAD SHA, or null in an unborn repo.'),
+    isClean: z.boolean().describe('True when no staged, unstaged, conflicted, or untracked files exist.'),
+    nextToolSuggestions: nextToolSuggestionsSchema,
   }),
-  auth: ['inventory:read'],
+  enrichment: { resolvedRepo: ResolvedRepoEnrichmentSchema.optional() },
+  enrichmentTrailer: { resolvedRepo: resolvedRepoEnrichmentTrailer },
+  errors: [
+    {
+      reason: 'not_a_repository',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The path exists but is not inside a git repository.',
+      recovery: 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.',
+      thrownBy: 'service',
+    },
+  ],
 
   async handler(input, ctx) {
-    const items = await findItems(input.query, input.limit);
-    ctx.log.info('Search completed', { query: input.query, count: items.length });
-    return { items };
+    const repo = await resolveRepository(ctx, input.path);
+    ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
+    const status = await getRepositoryStatus(repo, ctx, { includeUntracked: input.includeUntracked });
+    ctx.log.info('Repository status collected', { branch: status.branch, isClean: status.isClean });
+    return { branch: status.branch, head: status.head, isClean: status.isClean, nextToolSuggestions: [] };
   },
 
   // format() populates content[] — the markdown twin of structuredContent.
   // Different clients read different surfaces (Claude Code → structuredContent,
   // Claude Desktop → content[]); both must carry the same data.
-  // Enforced at lint time: every field in `output` must appear in the rendered text.
   format: (result) => [{
     type: 'text',
-    text: result.items.map(i => `**${i.id}**: ${i.name}`).join('\n'),
+    text: `**Branch:** ${result.branch ?? '(detached HEAD)'} | **HEAD:** \`${result.head ?? '(unborn)'}\` | **Clean:** ${result.isClean}`,
   }],
 });
 ```
@@ -98,16 +119,27 @@ export const searchItems = tool('search_items', {
 
 ```ts
 import { resource, z } from '@cyanheads/mcp-ts-core';
-import { notFound } from '@cyanheads/mcp-ts-core/errors';
+import { tryResolveRepository } from '@/services/git/working-directory.js';
 
-export const itemData = resource('inventory://{itemId}', {
-  description: 'Fetch an inventory item by ID.',
-  params: z.object({ itemId: z.string().describe('Item identifier') }),
-  auth: ['inventory:read'],
-  async handler(params, ctx) {
-    const item = await ctx.state.get(`item/${params.itemId}`);
-    if (!item) throw notFound(`Item ${params.itemId} not found`, { itemId: params.itemId });
-    return item;
+export const workingDirectoryResource = resource('git://working-directory', {
+  name: 'working-directory',
+  title: 'Working Directory',
+  description:
+    'Return the currently resolved session repository root and how it was resolved, or null with a note when no repository is active.',
+  mimeType: 'application/json',
+  auth: ['resource:git:read'],
+  cacheHint: { cacheScope: 'private' },
+  output: z.object({
+    root: z.string().nullable().describe('Normalized absolute repository root, or null when unset.'),
+    source: z.enum(['argument', 'session', 'client-root', 'launch-directory']).optional().describe('Resolution source.'),
+    note: z.string().optional().describe('Guidance note when root is null.'),
+  }),
+  async handler(_params, ctx) {
+    const repo = await tryResolveRepository(ctx);
+    if (repo === null) {
+      return { root: null, note: 'No repository is currently set. Call git_set_working_dir first.' };
+    }
+    return { root: repo.root, source: repo.source };
   },
 });
 ```
@@ -115,16 +147,20 @@ export const itemData = resource('inventory://{itemId}', {
 ### Prompt
 
 ```ts
-import { prompt, z } from '@cyanheads/mcp-ts-core';
+import { completable, prompt, z } from '@cyanheads/mcp-ts-core';
 
-export const reviewCode = prompt('review_code', {
-  description: 'Review code for issues and best practices.',
+export const gitWrapupPrompt = prompt('git_wrapup', {
+  title: 'Git Wrap-up',
+  description: 'Drive a complete git wrap-up using git_wrapup_instructions, git_diff, git_commit, and git_tag.',
   args: z.object({
-    code: z.string().describe('Code to review'),
-    language: z.string().optional().describe('Programming language'),
+    changelogPath: z.string().optional().describe('Path to flat changelog file (defaults to CHANGELOG.md).'),
+    createTag: completable(
+      z.string().describe("Include annotated release tag step ('true' or 'false')."),
+      (partial) => (['true', 'false'] as const).filter((opt) => opt.startsWith(partial)),
+    ).optional(),
   }),
   generate: (args) => [
-    { role: 'user', content: { type: 'text', text: `Review this ${args.language ?? ''} code:\n${args.code}` } },
+    { role: 'user', content: { type: 'text', text: `Run git wrap-up (changelog: ${args.changelogPath ?? 'CHANGELOG.md'}).` } },
   ],
 });
 ```
@@ -132,63 +168,49 @@ export const reviewCode = prompt('review_code', {
 ### Server config
 
 ```ts
-// src/config/server-config.ts — lazy-parsed, separate from framework config
+// src/config/server-config.ts — parsed via parseEnvConfig, separate from framework config
 import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
-const ServerConfigSchema = z.object({
-  apiKey: z.string().describe('External API key'),
-  maxResults: z.coerce.number().default(100),
-  verboseLogging: z.stringbool().default(false).describe('Enable verbose logging'),
+const RawServerConfigSchema = z.object({
+  baseDir: z.string().optional(),
+  signCommits: z.stringbool().optional(),
+  maxCommandTimeoutMs: z.coerce.number().int().min(1000).default(60_000),
+  maxBufferSizeMb: z.coerce.number().int().min(1).max(256).default(10),
+  readOnly: z.stringbool().default(false),
+  protectedBranches: z.string().default('main,master,production,prod,develop,dev'),
+  elicitConfirmation: z.stringbool().default(false),
 });
-
-let _config: z.infer<typeof ServerConfigSchema> | undefined;
-export function getServerConfig() {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
-    apiKey: 'MY_API_KEY',
-    maxResults: 'MY_MAX_RESULTS',
-    verboseLogging: 'MY_VERBOSE_LOGGING',
-  });
-  return _config;
-}
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`MY_API_KEY`) not the path (`apiKey`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import, such as a module-scope `disabledTool()` gate, exits on the raw stack instead.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`GIT_MAX_COMMAND_TIMEOUT_MS`) not the path (`maxCommandTimeoutMs`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when `initServerConfig()` runs in `setup()`; import-time readers (`isReadOnlyMode()`, `isElicitConfirmationMode()`) parse only their single boolean flag for conditional tool/prompt/schema registration.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
-### Server identity and instructions
-
-`createApp()` accepts optional identity fields forwarded to the SDK's `initialize` response and the server manifest (`/.well-known/mcp.json`):
+### Server identity, instructions, and session posture
 
 ```ts
 await createApp({
-  name: 'my-mcp-server',
-  title: 'My Server',                         // human-readable display name
-  websiteUrl: 'https://github.com/owner/repo', // canonical homepage URL
-  description: 'One-line description.',        // wins over MCP_SERVER_DESCRIPTION
-  icons: [{ src: 'https://example.com/icon.png', sizes: ['48x48'], mimeType: 'image/png' }],
-  instructions: 'Use shortcut alpha for the most common case.', // session-level context
+  name: 'git-mcp-server',
+  title: 'git-mcp-server', // must match the unscoped package name — enforced by lint:packaging
+  tools: getToolDefinitions(readOnly),
+  resources: allResourceDefinitions,
+  prompts: getPromptDefinitions(readOnly),
+  instructions: buildServerInstructions({ readOnly, elicitConfirmation, statelessHttp }),
+  skills: 'skills',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
+  ...(elicitConfirmation
+    ? { sessionMode: { default: 'stateful' as const, require: 'stateful' as const } }
+    : {}),
+  async setup(core) {
+    initServerConfig();
+    initWorkingDirectory(core.config);
+    await initGitRunner();
+  },
 });
 ```
 
-`instructions` is optional server-level orientation, sent on every `initialize` as session-level context. Use it for deployment guidance (connection aliases, regional notes, scope hints) instead of repeating the same context across tool descriptions. Client adoption is uneven, but there's no downside when set.
-
-### Session posture and shutdown
-
-Two more `createApp()` options shape how the server runs rather than how it presents itself:
-
-```ts
-await createApp({
-  sessionMode: 'stateless',          // or { default: 'stateful', require: 'stateful' }
-  setup(core) { startMyWatcher(core.config); },
-  async teardown() { await stopMyWatcher(); },
-});
-```
-
-`sessionMode` declares the HTTP session posture in `src/` instead of leaving it to a deployment's `MCP_SESSION_MODE`, which still wins whenever it carries a meaningful value (an empty string and an unsubstituted `${…}` placeholder read as unset and fall through to the option). Add `require: 'stateful'` when a tool asks the caller for input mid-handler via `ctx.requestInput`: startup then fails with a `ConfigurationError` rather than serving a mode in which a 2025-era client can never answer the prompt. Stdio is never refused.
-
-`teardown(core)` is the `setup()` counterpart — release a watcher, socket, or non-`unref()`'d timer there. It runs after the transport stops and before the logger closes, on every shutdown path, and a signal-triggered shutdown then exits the process explicitly (0, or 1 if a step never settles within the framework's 10 s ceiling).
+`instructions` is built dynamically in `src/config/instructions.ts` (every variant strictly under 2,048 characters) and sent on every `initialize`. `sessionMode` is left to the operator unless `GIT_ELICIT_CONFIRMATION=true`, which enforces `stateful` so interactive confirmation prompts via `ctx.requestInput` work over HTTP (stdio is never refused).
 
 ---
 
@@ -199,14 +221,13 @@ Handlers receive a unified `ctx` object. Key properties:
 | Property | Description |
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
-| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Accepts any JSON-serializable value; reads return its JSON form (a `Date` comes back as an ISO string). |
-| `ctx.requestInput` | Suspend and ask the caller for more input — `return ctx.requestInput({ inputRequests: { key: inputRequired.elicit({ message, requestedSchema }) } })`. Never returns; the handler is re-entered with the answers. Always present. |
-| `ctx.inputs` | The request's responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to what the client declared (`elicitation` and its form/url modes, `sampling`, `roots`). Client-supplied: a consent gate trusts only a `ctx.state` record it stored when it asked, bound to the operation, caller, and target (see the `api-context` skill). |
-| `ctx.clientCapabilities` | What the client declared for this request, `undefined` when no view exists. Decides whether to ask for optional context (e.g. roots); never a reason to skip a consent prompt. |
-| `ctx.enrich` | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
-| `ctx.content` | Non-text content blocks — `.image(data, mimeType)`, `.audio(data, mimeType)`, or `ctx.content(block)` for a raw block. Prepended to `content[]` after `format()`; never enters `structuredContent`. |
-| `ctx.signal` | `AbortSignal` for cancellation. |
-| `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`. |
+| `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Stores stateful HTTP session working directories and single-use elicitation approval records. |
+| `ctx.requestInput` | Suspend and ask the caller for confirmation (`GIT_ELICIT_CONFIRMATION=true` on `git_clean` and protected-branch `git_push`) — `return ctx.requestInput({ inputRequests: { ... } })`. Never returns; the handler is re-entered with the answers. |
+| `ctx.inputs` | The request's responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to what the client declared (`elicitation`, `roots`). Consent gates trust only a single-use `ctx.state` record bound to the operation and target. |
+| `ctx.clientCapabilities` | What the client declared for this request (`roots`, `elicitation`). Decides whether to inspect client roots; never a reason to skip a consent prompt. |
+| `ctx.enrich` | Success-path agent context (`resolvedRepo`, applied comparison/filters, totals, truncation, notices) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.truncated()`. |
+| `ctx.signal` | `AbortSignal` forwarded to every spawned `git` child process for cancellation. |
+| `ctx.requestId` | Request ID — carried on every log record and returned in error envelopes as `data.requestId`. |
 | `ctx.tenantId` | Tenant ID from JWT; `'default'` for stdio or HTTP with auth off. |
 
 ---
@@ -215,43 +236,11 @@ Handlers receive a unified `ctx` object. Key properties:
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
-
-```ts
-import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-
-errors: [
-  { reason: 'no_match', code: JsonRpcErrorCode.NotFound,
-    when: 'No item matched the query',
-    recovery: 'Broaden the query or check the spelling and try again.' },
-],
-async handler(input, ctx) {
-  const item = await db.find(input.id);
-  if (!item) throw ctx.fail('no_match', `No item ${input.id}`);
-  return item;
-}
-```
+**Typed error contracts.** Every tool declares `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` inline on the definition. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. Service throws carry `data: { reason }` so the framework populates `data.recovery.hint` and `data.retryable` onto the wire automatically. Mark service-thrown reasons with `thrownBy: 'service'` so `error-contract-unthrown` skips them. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 **Declare contracts inline on each tool.** The contract is part of the tool's public surface — one file should give the full picture. Don't extract a shared `errors[]` constant; per-tool repetition is the intended cost of locality.
 
-**Fallback (no contract entry fits):** throw via factories or plain `Error`.
-
-```ts
-// Error factories — explicit code
-import { notFound, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
-throw notFound('Item not found', { itemId });
-throw serviceUnavailable('API unavailable', { url }, { cause: err });
-
-// Plain Error — framework auto-classifies from message patterns
-throw new Error('Item not found');           // → NotFound
-throw new Error('Invalid query format');     // → ValidationError
-
-// McpError — when no factory exists for the code
-import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
-```
-
-See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all available factories, and the contract reference.
+See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all factories, and the contract reference.
 
 ---
 
@@ -261,18 +250,29 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp() entry point
   config/
-    server-config.ts                    # Server-specific env vars (Zod schema)
+    instructions.ts                     # Dynamic server instructions (< 2048 chars)
+    server-config.ts                    # GIT_* env vars (Zod schema), protected-branch globs
   services/
-    [domain]/
-      [domain]-service.ts               # Domain service (init/accessor pattern)
-      types.ts                          # Domain types
+    git/
+      git-runner.ts                     # Subprocess execution, flag allow-list, stderr classification
+      working-directory.ts              # Repo resolution chain, GIT_BASE_DIR realpath containment
+      signing.ts                        # Commit/tag signing policy, fallback, signature read-back
+      recovery.ts                       # Pinned captures under refs/git-mcp-server/recovery/
+      confirmation.ts                   # Argument & MCP elicitation confirmation gates
+      types.ts                          # Shared git domain types
+      operations/                       # Domain operations (read, local-write, sequencer, remote, shared)
+      parsers/                          # Machine-format parsers (porcelain v2, log, diff, blame, refs, push, merge-tree, clean)
   mcp-server/
-    tools/definitions/
-      [tool-name].tool.ts               # Tool definitions
+    tools/
+      definitions/                      # 30 tool definitions (*.tool.ts) + GIT_READ_ONLY barrel
+      schemas/
+        common.ts                       # Shared Zod schemas, safe path/ref/URL validators, formatting helpers
     resources/definitions/
-      [resource-name].resource.ts       # Resource definitions
+      working-directory.resource.ts     # git://working-directory resource
     prompts/definitions/
-      [prompt-name].prompt.ts           # Prompt definitions
+      git-wrapup.prompt.ts              # git_wrapup prompt
+skills/
+  git-guide/SKILL.md                    # Published agent skill — served via createApp({ skills: 'skills' })
 ```
 
 ---
@@ -281,10 +281,10 @@ src/
 
 | What | Convention | Example |
 |:-----|:-----------|:--------|
-| Files | kebab-case with suffix | `search-docs.tool.ts` |
-| Tool/resource/prompt names | snake_case | `search_docs` |
-| Directories | kebab-case | `src/services/doc-search/` |
-| Descriptions | Single string or template literal, no `+` concatenation | `'Search items by query and filter.'` |
+| Files | kebab-case with suffix | `git-status.tool.ts` |
+| Tool/resource/prompt names | snake_case | `git_status` |
+| Directories | kebab-case | `src/services/git/` |
+| Descriptions | Single string or template literal, no `+` concatenation | `'Inspect working-tree status and branch divergence.'` |
 
 ---
 
@@ -299,7 +299,7 @@ Two skill trees live at the project root, written for different readers:
 
 Development skills are modular instructions. Read them directly when a task matches — e.g., `framework-skills/add-tool/SKILL.md` when adding a tool. `bun run list-skills` prints the full registry. Their directory is deliberately not `skills/`: Claude Code and Codex auto-load a plugin's root `skills/`, so a server that ships `.claude-plugin/` or `.codex-plugin/` would hand them to every agent that installs it.
 
-A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree.
+A published skill in root `skills/` reaches plugin installs and the `.mcpb` bundle as-is, ships in the npm package and the Docker image, and reaches MCP clients when the server opts in with `createApp({ skills: 'skills' })`. `lint:packaging` validates the tree. This server publishes `git-guide` (`skills/git-guide/SKILL.md` — parallel worktree isolation, conflict resolution, recovery capture restoration, declarative rebase plans, protected-branch confirmations, and wrap-up/changelog workflows) and serves it over MCP. When a tool change alters behavior the skill describes, update the skill in the same change.
 
 **Agent skill directory:** Copy `framework-skills/` into the directory your agent discovers (Claude Code: `.claude/skills/`, others: equivalent). Skills then load as context without referencing `framework-skills/` paths. After framework updates, run the `maintenance` skill — Phase B re-syncs the agent directory.
 
@@ -357,39 +357,39 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run build` | Compile TypeScript |
 | `bun run rebuild` | Clean + build |
 | `bun run clean` | Remove build artifacts |
-| `bun run devcheck` | Lint + format + typecheck + security + changelog sync |
+| `bun run devcheck` | Lint + format + typecheck + security + packaging + changelog sync |
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
 | `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
-| `bun run tree` | Generate directory structure doc |
+| `bun run tree` | Generate directory structure doc (`docs/tree.md`) |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
 | `bun run format:unsafe` | Also apply Biome's unsafe autofixes — review the diff; they can change behavior |
 | `bun run test` | Run tests (Vitest — use `bun run test`, not `bun test`) |
+| `bun run test:coverage` | Run tests with coverage report |
 | `bun run start:stdio` | Production mode (stdio) |
 | `bun run start:http` | Production mode (HTTP) |
 | `bun run changelog:build` | Regenerate `CHANGELOG.md` from `changelog/*.md` |
 | `bun run changelog:check` | Verify `CHANGELOG.md` is in sync (used by devcheck) |
-| `bun run bundle` | Build, pack, and clean a `.mcpb` for one-click Claude Desktop install |
+| `bun run bundle` | Build, pack, and clean `dist/git-mcp-server.mcpb` for one-click Claude Desktop install |
+| `bun run release:github` | Create GitHub Release from an annotated tag — enforces `v<VERSION>: <subject>` title, attaches `.mcpb` bundle |
 
-**CI is one file.** `.github/workflows/codeql.yml` (scaffolded) is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
+**CI is one file.** `.github/workflows/codeql.yml` is the only GitHub Actions workflow: CodeQL is GitHub-owned end to end, and the file runs only while the repo's CodeQL *default setup* is turned off. Verification — `devcheck`, tests, the release gates — runs locally; don't add a workflow that re-runs it.
 
 ---
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`bun run bundle` produces `dist/git-mcp-server.mcpb` for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings; node-gyp build output beside a `binding.gyp`; build-only package files; and dependency test suites. A bundle built before `.mcpbignore` or `clean-mcpb.ts` changed fails `lint:packaging` until `bun run bundle` rebuilds it. MCPB is stdio-only — HTTP and Docker deployments are unaffected. The `release-and-publish` skill attaches the bundle to the GitHub Release at `releases/latest/download/git-mcp-server.mcpb`, which powers the README install badge.
 
-**Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
-
-**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**Adding an env var requires both files:** `server.json` stdio `environmentVariables[]` (registry discovery) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `bun run lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`. User-supplied variables also go into `.claude-plugin/plugin.json` (`userConfig` + `env`) and `.codex-plugin/mcp.json` (`env_vars`).
 
 ---
 
 ## Changelog
 
-Directory-based, grouped by minor series via the `.x` semver-wildcard convention. Source of truth: `changelog/<major.minor>.x/<version>.md` (e.g. `changelog/0.1.x/0.1.0.md`) — one file per release, shipped in the npm package. At release, author the per-version file with a concrete version and date, then run `npm run changelog:build` to regenerate the rollup. `changelog/template.md` is a **pristine format reference** — never edited or moved; read it for the frontmatter + section layout when scaffolding. `CHANGELOG.md` is a **navigation index** (header + link + summary per version), regenerated by `npm run changelog:build` — devcheck hard-fails on drift; never hand-edit it.
+Directory-based, grouped by minor series via the `.x` semver-wildcard convention. Source of truth: `changelog/<major.minor>.x/<version>.md` (e.g. `changelog/3.0.x/3.0.0.md`) — one file per release, shipped in the npm package. At release, author the per-version file with a concrete version and date, then run `bun run changelog:build` to regenerate the rollup. `changelog/template.md` is a **pristine format reference** — never edited or moved; read it for the frontmatter + section layout when scaffolding. `CHANGELOG.md` is a **navigation index** (header + link + summary per version), regenerated by `bun run changelog:build` — devcheck hard-fails on drift; never hand-edit it.
 
 Each per-version file opens with YAML frontmatter:
 
@@ -400,17 +400,37 @@ breaking: false                            # optional — true flags breaking ch
 security: false                            # optional — true ONLY for a source-code security fix, never a dependency CVE bump
 ---
 
-# 0.1.0 — YYYY-MM-DD
+# 3.0.0 — YYYY-MM-DD
 ...
 ```
 
 `breaking: true` renders a `· ⚠️ Breaking` badge — use it when consumers must update code on upgrade (signature changes, removed APIs, config renames). `security: true` renders a `· 🛡️ Security` badge and pairs with a `## Security` body section — set it only for a security fix in this server's *own source code*, never for a routine dependency or transitive CVE bump (record those under `## Dependencies`). When both are set, badges render `· ⚠️ Breaking · 🛡️ Security`.
 
-`agent-notes` is an optional free-form field for maintenance agents processing the release downstream. Content here won't appear in the rendered CHANGELOG — it's consumed by agents running the `maintenance` skill. Use it for adoption instructions that don't fit the human-facing sections: new files to create, fields to populate, one-time migration steps. Omit entirely when there's nothing to say.
+`agent-notes` is an optional free-form field for maintenance agents processing the release downstream. Content here won't appear in the rendered CHANGELOG — it's consumed by agents running the `maintenance` skill. Omit entirely when there's nothing to say.
 
 **Section order:** the Keep a Changelog sequence — Added, Changed, Deprecated, Removed, Fixed, Security — then `Dependencies` last. Include only sections with entries — don't ship empty headers.
 
 **Tag annotations** render as GitHub Release bodies via `--notes-from-tag`. They must be structured markdown — never a flat comma-separated string. Subject omits the version number (GitHub prepends it). See `changelog/template.md` for the full format reference.
+
+---
+
+## Publishing
+
+**Every release goes through a straight-through release PR** — `git-wrapup`'s "Release PR mode", mode `straight-through`. Verification runs locally (`devcheck`, `rebuild`, `test`); `git-wrapup` lands the commit stack on `release/<version>`, pushes it, and opens the PR (title = the release commit subject, body = the release digest: theme line, `## Changes`, `## Gates`, changelog link last), then `release-and-publish` fast-forwards `main` locally with `git merge --ff-only`, creates the annotated tag on `main`'s tip, pushes `main` and the tag, deletes the branch, and publishes. **Never merge through the GitHub UI or `gh pr merge`**: squash and rebase-merge rewrite the stack (and rebase-merge strips SSH signatures), and a merge commit breaks linear history.
+
+`release-and-publish` here: verification gate (`devcheck`, `rebuild`, `test`), fast-forward merge, tag, push, then npm, the MCP Registry, GHCR, and the `.mcpb` bundle attached to the GitHub Release, halting on the first failure. For reference, the underlying commands are:
+
+```bash
+bun publish --access public
+
+docker buildx build --platform linux/amd64,linux/arm64 \
+  --build-arg APP_VERSION=<version> \
+  -t ghcr.io/cyanheads/git-mcp-server:<version> \
+  -t ghcr.io/cyanheads/git-mcp-server:latest \
+  --push .
+
+mcp-publisher publish
+```
 
 ---
 
@@ -422,28 +442,27 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
-import { getMyService } from '@/services/my-domain/my-service.js';
+import { resolveRepository } from '@/services/git/working-directory.js';
 ```
 
 ---
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type); positive integer inputs use `.min(1)` rather than `.positive()`
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`
 - [ ] JSDoc `@fileoverview` + `@module` on every file
-- [ ] `ctx.log` for logging, `ctx.state` for storage
-- [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch
-- [ ] `format()` renders all data the LLM needs — different clients forward different surfaces (Claude Code → `structuredContent`, Claude Desktop → `content[]`); both must carry the same data
-- [ ] If wrapping external API: raw/domain/output schemas reviewed against real upstream sparsity/nullability before finalizing required vs optional fields
-- [ ] If wrapping external API: normalization and `format()` preserve uncertainty; do not fabricate facts from missing upstream data
-- [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
-- [ ] Registered in `createApp()` arrays (directly or via barrel exports)
-- [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
-- [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
-- [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
-- [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`
+- [ ] `ctx.log` for logging, `ctx.state` for session/approval storage
+- [ ] Handlers throw on failure — typed `ctx.fail()`, error factories, or plain `Error`, no try/catch
+- [ ] `format()` renders all data the LLM needs and fences untrusted repository content (code blocks for diffs/files, blockquotes for messages, flattened newlines inline) — both `structuredContent` and `content[]` carry the same data
+- [ ] Three-layer argument safety preserved on every git subcommand: schema leading-dash/`+` rejection, flag allow-list in `git-runner.ts`, and `--end-of-options` / `--` delimiters
+- [ ] Destructive mutations capture at-risk state under `refs/git-mcp-server/recovery/` before mutating and gate on `capture_failed`
+- [ ] Registered in `getToolDefinitions()`, `allResourceDefinitions`, or `getPromptDefinitions()` with truthful `GIT_READ_ONLY` gating
+- [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing` and real temporary git repositories with isolated `GIT_CONFIG_GLOBAL` (no mocked git CLI)
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = `git-mcp-server`; `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by `git-mcp-server`, `npx -y @cyanheads/git-mcp-server`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): env vars reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = `git-mcp-server` (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
+- [ ] `.codex-plugin/mcp.json` updated — server name key is `git-mcp-server`; every user-supplied `GIT_*` variable is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env`
+- [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by `git-mcp-server`. Every user-supplied `GIT_*` variable is declared under `userConfig` (`type`, `title`, `description`, `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirroring `manifest.json`. Never write `"KEY": ""` into `env`
 - [ ] Any new root dev path has a root-anchored line in `.mcpbignore`; `bun run bundle` and `lint:packaging` pass
-- [ ] If the server publishes a skill in root `skills/`: `lint:packaging` passes, and `field-test` verified every gate and identifier claim in it against live tool behavior
-- [ ] `npm run devcheck` passes
+- [ ] Published `skills/git-guide/SKILL.md` stays in sync with tool behavior and passes `lint:packaging`
+- [ ] `bun run devcheck` passes

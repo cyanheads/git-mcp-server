@@ -9,10 +9,6 @@
 # target instead, the non-native leg of a `--platform linux/amd64,linux/arm64`
 # build runs under QEMU, where bun >= 1.4 aborts with a JavaScriptCore allocator
 # assertion and fails the multi-arch push.
-#
-# The constraint this assumes: the build stage produces platform-independent
-# output. A stage that compiles a native addon needs the target-arch toolchain
-# and cannot cross-compile this way — drop the flag there.
 # ==============================================================================
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.4 AS build
 
@@ -45,8 +41,8 @@ RUN bun run build
 # here can run JavaScript — bunfig.toml's security scanner runs as a Bun
 # program, and so do the OTel and musl-prune scripts — so the stage runs on
 # $BUILDPLATFORM and cross-installs with `--os`/`--cpu`, which pick each
-# platform-specific optional dependency (native bindings such as DuckDB's) for
-# the target. Only `node_modules` leaves this stage.
+# platform-specific optional dependency for the target. Only `node_modules`
+# leaves this stage.
 #
 # A clean image rather than `FROM build`: the build stage's node_modules holds
 # devDependencies.
@@ -99,11 +95,10 @@ RUN --mount=type=cache,target=/root/.bun/install/cache \
     fi
 
 # `--os`/`--cpu` have no libc counterpart, so a native dependency published in
-# glibc and musl variants (DuckDB's bindings, for one) installs both. The
-# runtime image is Debian (glibc) and never loads the musl copy; the script
-# deletes every package whose own `libc` admits only musl. It follows every
-# install, since a later `bun install` restores what it removes. A server on a
-# musl (Alpine) runtime image drops these two lines.
+# glibc and musl variants installs both. The runtime image is Debian (glibc)
+# and never loads the musl copy; the script deletes every package whose own
+# `libc` admits only musl. It follows every install, since a later
+# `bun install` restores what it removes.
 COPY scripts/prune-musl-packages.ts ./scripts/
 RUN bun scripts/prune-musl-packages.ts
 
@@ -114,14 +109,19 @@ RUN rm -rf node_modules/@socketsecurity/bun-security-scanner
 # ==============================================================================
 # Production Stage
 #
-# This stage creates a minimal, optimized, and secure image for running the
-# application. It uses a slim base image and only includes production
-# dependencies and build artifacts. Its only Bun invocations are HEALTHCHECK
-# and CMD, which run on the real target at container start.
+# Minimal Debian-slim image with system `git` installed for executing local git
+# operations. Only production dependencies, compiled `dist/`, and published
+# `skills/` enter this stage. Its only Bun invocations are HEALTHCHECK and CMD,
+# which run on the real target at container start.
 # ==============================================================================
 FROM oven/bun:1.4.4-slim AS production
 
 WORKDIR /usr/src/app
+
+# Install the system git binary (>= 2.24) and CA certificates for HTTPS remotes.
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends git ca-certificates \
+  && rm -rf /var/lib/apt/lists/*
 
 # Set the environment to production for performance.
 ENV NODE_ENV=production
@@ -139,32 +139,13 @@ LABEL org.opencontainers.image.source="https://github.com/cyanheads/git-mcp-serv
 COPY package.json ./
 COPY --from=deps /usr/src/app/node_modules ./node_modules
 
-# Copy the compiled application code from the build stage
+# Copy the compiled application code and published skills from the build stage
 COPY --from=build /usr/src/app/dist ./dist
 COPY --from=build /usr/src/app/skills ./skills
 
-# Mirror CLI (MirrorService adopters only — Tier 3, opt-in):
-# Copy your mirror lifecycle scripts and emit a runtime tsconfig so Bun resolves
-# the @/ path alias against ./dist/ rather than ./src/.
-# See the api-mirror skill for the full recipe.
-#
-# COPY --from=build /usr/src/app/scripts/<your>-mirror-init.ts \
-#                   /usr/src/app/scripts/<your>-mirror-refresh.ts \
-#                   /usr/src/app/scripts/<your>-mirror-verify.ts \
-#                   /usr/src/app/scripts/_mirror-context.ts \
-#                   ./scripts/
-# RUN echo '{"compilerOptions":{"baseUrl":".","paths":{"@/*":["./dist/*"]}}}' > tsconfig.json
-
 # The 'oven/bun' image already provides a non-root user named 'bun'.
-# We will use this existing user for enhanced security.
-
 # Create and set permissions for the log directory, assigning ownership to the 'bun' user.
 RUN mkdir -p /var/log/git-mcp-server && chown -R bun:bun /var/log/git-mcp-server
-
-# Writable data dirs for on-disk SQLite stores (catalog index / observations
-# mirror), owned by the runtime user. Mount a volume over either in production.
-RUN mkdir -p /usr/src/app/.cache /usr/src/app/.mirror \
-  && chown -R bun:bun /usr/src/app/.cache /usr/src/app/.mirror
 
 # Switch to the non-root user
 USER bun

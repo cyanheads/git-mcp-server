@@ -2,11 +2,11 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "git-mcp-server",
   "version": "2.15.3",
-  "description": "Clone, commit, diff, branch, rebase, stash, tag, and manage worktrees in local git repos via MCP.",
+  "description": "Clone, commit, diff, branch, merge, rebase, cherry-pick, stash, tag, and manage worktrees in local git repos via MCP. STDIO or Streamable HTTP.",
   "author": {
-    "name": "Casey Hand",
+    "name": "cyanheads",
     "email": "casey@caseyjhand.com",
-    "url": "https://caseyjhand.com"
+    "url": "https://github.com/cyanheads"
   },
   "homepage": "https://github.com/cyanheads/git-mcp-server#readme",
   "repository": "https://github.com/cyanheads/git-mcp-server",
@@ -16,6 +16,7 @@
     "ai-integration",
     "automation",
     "branch",
+    "bun",
     "cherry-pick",
     "clone",
     "commit",
@@ -37,17 +38,105 @@
     "reset",
     "stash",
     "status",
+    "stdio",
+    "streamable-http",
     "tag",
     "typescript",
     "version-control",
     "worktree"
   ],
+  "userConfig": {
+    "git_base_dir": {
+      "type": "string",
+      "title": "Git Base Directory",
+      "description": "Optional directory path to confine all git operations and paths inside (absolute, or relative to launch directory).",
+      "default": ""
+    },
+    "git_sign_commits": {
+      "type": "string",
+      "title": "Git Sign Commits",
+      "description": "Signing policy for commits and tags: leave blank to use git config, 'true' to force signing with unsigned fallback, or 'false' to never sign.",
+      "default": ""
+    },
+    "git_author_name": {
+      "type": "string",
+      "title": "Git Author Name",
+      "description": "Optional override for git author name (falls back to git config).",
+      "default": ""
+    },
+    "git_author_email": {
+      "type": "string",
+      "title": "Git Author Email",
+      "description": "Optional override for git author email (falls back to git config).",
+      "default": ""
+    },
+    "git_committer_name": {
+      "type": "string",
+      "title": "Git Committer Name",
+      "description": "Optional override for git committer name (falls back to git config).",
+      "default": ""
+    },
+    "git_committer_email": {
+      "type": "string",
+      "title": "Git Committer Email",
+      "description": "Optional override for git committer email (falls back to git config).",
+      "default": ""
+    },
+    "git_wrapup_instructions_path": {
+      "type": "string",
+      "title": "Wrap-up Instructions Path",
+      "description": "Optional path to a custom markdown file returned by git_wrapup_instructions.",
+      "default": ""
+    },
+    "git_max_command_timeout_ms": {
+      "type": "string",
+      "title": "Max Command Timeout (ms)",
+      "description": "Timeout per git command invocation in milliseconds (minimum 1000, default 60000).",
+      "default": ""
+    },
+    "git_max_buffer_size_mb": {
+      "type": "string",
+      "title": "Max Output Buffer (MB)",
+      "description": "Maximum captured stdout buffer per git command in megabytes (1–256, default 10).",
+      "default": ""
+    },
+    "git_read_only": {
+      "type": "string",
+      "title": "Read-Only Mode",
+      "description": "Set 'true' to expose only the 9 read-only tools and disable all write tools and the git_wrapup prompt (default false).",
+      "default": ""
+    },
+    "git_protected_branches": {
+      "type": "string",
+      "title": "Protected Branches",
+      "description": "Comma-separated branch glob patterns requiring confirmation for force-push or remote delete (default: main,master,production,prod,develop,dev).",
+      "default": ""
+    },
+    "git_elicit_confirmation": {
+      "type": "string",
+      "title": "Elicit Confirmation",
+      "description": "Set 'true' to confirm git_clean and protected-branch pushes through interactive MCP elicitation instead of confirmed: true (default false).",
+      "default": ""
+    }
+  },
   "mcpServers": {
     "git-mcp-server": {
       "command": "npx",
       "args": ["-y", "@cyanheads/git-mcp-server"],
       "env": {
-        "MCP_TRANSPORT_TYPE": "stdio"
+        "MCP_TRANSPORT_TYPE": "stdio",
+        "GIT_BASE_DIR": "${user_config.git_base_dir}",
+        "GIT_SIGN_COMMITS": "${user_config.git_sign_commits}",
+        "GIT_AUTHOR_NAME": "${user_config.git_author_name}",
+        "GIT_AUTHOR_EMAIL": "${user_config.git_author_email}",
+        "GIT_COMMITTER_NAME": "${user_config.git_committer_name}",
+        "GIT_COMMITTER_EMAIL": "${user_config.git_committer_email}",
+        "GIT_WRAPUP_INSTRUCTIONS_PATH": "${user_config.git_wrapup_instructions_path}",
+        "GIT_MAX_COMMAND_TIMEOUT_MS": "${user_config.git_max_command_timeout_ms}",
+        "GIT_MAX_BUFFER_SIZE_MB": "${user_config.git_max_buffer_size_mb}",
+        "GIT_READ_ONLY": "${user_config.git_read_only}",
+        "GIT_PROTECTED_BRANCHES": "${user_config.git_protected_branches}",
+        "GIT_ELICIT_CONFIRMATION": "${user_config.git_elicit_confirmation}"
       }
     }
   }

@@ -1,13 +1,12 @@
 name: Bug Report
 description: Report a bug in git-mcp-server
 labels: ["bug"]
-# assignees: ["your-github-username"]  # uncomment to auto-assign new issues
-# The secondary labels listed below must exist in the repo — create each once: gh label create <name>
+assignees: ["cyanheads"]
 body:
   - type: markdown
     attributes:
       value: |
-        **Server bug or framework bug?** File here if a tool returns wrong data, an upstream API call fails, a schema doesn't match reality, or a description misleads the model. If a builder rejects valid input, `createApp()` fails on a valid config, or transport or auth misbehaves regardless of which tool you call, file against [mcp-ts-core](https://github.com/cyanheads/mcp-ts-core/issues) instead. Not sure? File here and it'll get routed.
+        **Server bug or framework bug?** File here if a tool returns wrong data, a git operation fails unexpectedly, a schema doesn't match reality, or a description misleads the model. If a builder rejects valid input, `createApp()` fails on a valid config, or transport or auth misbehaves regardless of which tool you call, file against [mcp-ts-core](https://github.com/cyanheads/mcp-ts-core/issues) instead. Not sure? File here and it'll get routed.
 
         **Do not include secrets, credentials, API keys, tokens, PII, or other sensitive data.** Redact env vars, auth headers, user-identifying information, and internal URLs from all code snippets, logs, and stack traces before submitting. GitHub issues are public and permanent.
 
@@ -22,11 +21,11 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: "Replace the second row. Server: the version from package.json. mcp-ts-core: the installed version, not the ^ range. Runtime: Bun, Node.js, or Cloudflare Workers, with its version. Transport: stdio, HTTP, or Worker. OS is optional."
+      description: "Replace the second row. Server: the version from package.json. mcp-ts-core: the installed version, not the ^ range. Git: output of `git --version`. Runtime: Bun or Node.js, with its version. Transport: stdio or HTTP. OS is optional."
       value: |
-        | Server | mcp-ts-core | Runtime | Transport | OS |
-        |---|---|---|---|---|
-        | 0.1.0 | 0.x.y | Bun 1.4.x | stdio | macOS 15.x |
+        | Server | mcp-ts-core | Git | Runtime | Transport | OS |
+        |---|---|---|---|---|---|
+        | 3.x.y | 0.13.x | git 2.x.y | Bun 1.4.x | stdio | macOS 15.x |
     validations:
       required: true
 
