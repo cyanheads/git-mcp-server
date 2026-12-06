@@ -49,6 +49,7 @@
     "ai-integration",
     "automation",
     "branch",
+    "bun",
     "cherry-pick",
     "clone",
     "commit",
@@ -70,6 +71,8 @@
     "reset",
     "stash",
     "status",
+    "stdio",
+    "streamable-http",
     "tag",
     "typescript",
     "version-control",
@@ -105,6 +108,7 @@
   },
   "dependencies": {
     "@cyanheads/mcp-ts-core": "^0.13.26",
+    "cross-spawn": "^8.0.0",
     "pino-pretty": "^13.2.0",
     "zod": "^4.6.7"
   },
