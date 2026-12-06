@@ -17,6 +17,7 @@ import { gitAddTool } from '@/mcp-server/tools/definitions/git-add.tool.js';
 import { gitBranchTool } from '@/mcp-server/tools/definitions/git-branch.tool.js';
 import { gitCherryPickTool } from '@/mcp-server/tools/definitions/git-cherry-pick.tool.js';
 import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js';
+import { gitDiffTool } from '@/mcp-server/tools/definitions/git-diff.tool.js';
 import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
@@ -710,13 +711,13 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(getText(contRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
     });
 
-    /** Commits `base.txt` on main and on a `side` branch so merging `side` conflicts. */
-    async function createConflictingSide(): Promise<void> {
-      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+    /** Commits `file` on main and on a `side` branch so merging `side` conflicts. */
+    async function createConflictingSide(file = 'base.txt'): Promise<void> {
+      await repo.commitFile(file, 'base\n', 'feat: base');
       repo.git(['checkout', '-b', 'side']);
-      await repo.commitFile('base.txt', 'from side\n', 'feat: side');
+      await repo.commitFile(file, 'from side\n', 'feat: side');
       repo.git(['checkout', 'main']);
-      await repo.commitFile('base.txt', 'from main\n', 'feat: main');
+      await repo.commitFile(file, 'from main\n', 'feat: main');
     }
 
     it('pre-fills the post-preview merge with every start field the preview was called with', async () => {
@@ -813,6 +814,63 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
 
       const cont = await runToolContract(gitMergeTool, { path: repo.dir, mode: 'continue' });
       expect(getErrorData(cont).data?.reason).toBe('no_operation_in_progress');
+    });
+
+    it('suggests a conflicted file named with a leading dash as ./-name, so the suggested calls run as given', async () => {
+      await createConflictingSide('-file.txt');
+
+      const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'side' });
+      const sc = getStructured(start);
+      expect(sc.conflicts).toEqual([{ path: '-file.txt', kind: 'both-modified' }]);
+      const suggestions = sc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      const diffArgs = suggestions.find((s) => s.toolName === 'git_diff')?.args ?? {};
+      const addArgs = suggestions.find((s) => s.toolName === 'git_add')?.args ?? {};
+      expect(diffArgs).toEqual({ path: repo.dir, paths: ['./-file.txt'] });
+      expect(addArgs).toEqual({ path: repo.dir, paths: ['./-file.txt'] });
+
+      const diff = await runToolContract(gitDiffTool, diffArgs);
+      expect(diff.isError).not.toBe(true);
+      expect((getStructured(diff).files as Array<{ path: string }>).map((f) => f.path)).toContain(
+        '-file.txt',
+      );
+      expect(getStructured(diff).patch).toContain('<<<<<<<');
+
+      await repo.writeFile('-file.txt', 'resolved\n');
+      const add = await runToolContract(gitAddTool, addArgs);
+      expect(add.isError).not.toBe(true);
+      expect(getStructured(add).staged).toEqual([{ path: '-file.txt', change: 'modified' }]);
+    });
+
+    it('suggests ./-name for a leading-dash file in a conflicted squash, and the suggested git_add runs as given', async () => {
+      await createConflictingSide('-file.txt');
+
+      const res = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'side',
+        squash: true,
+      });
+      const sc = getStructured(res);
+      expect(sc.result).toBe('conflicts');
+      const suggestions = sc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions.map((s) => s.toolName)).toEqual([
+        'git_diff',
+        'git_add',
+        'git_commit',
+        'git_reset',
+      ]);
+      expect(suggestions[0]?.args).toEqual({ path: repo.dir, paths: ['./-file.txt'] });
+      expect(suggestions[1]?.args).toEqual({ path: repo.dir, paths: ['./-file.txt'] });
+
+      await repo.writeFile('-file.txt', 'resolved\n');
+      const add = await runToolContract(gitAddTool, suggestions[1]?.args ?? {});
+      expect(add.isError).not.toBe(true);
+      expect(getStructured(add).staged).toEqual([{ path: '-file.txt', change: 'modified' }]);
     });
 
     it('drops the commented conflict list from the merge commit message on continue', async () => {
@@ -1614,14 +1672,14 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
   // 7. Sequencer-only state (no CHERRY_PICK_HEAD / REVERT_HEAD)
   // ==========================================================================
   describe('sequencer-only cherry-pick and revert stops', () => {
-    /** Cherry-picks `side~1` (conflicts on a.txt) and `side` (adds b.txt) with noCommit. */
-    async function pickConflictingNoCommitSequence(): Promise<ContractResult> {
-      await repo.commitFile('a.txt', 'base\n', 'feat: a');
+    /** Cherry-picks `side~1` (conflicts on `file`) and `side` (adds b.txt) with noCommit. */
+    async function pickConflictingNoCommitSequence(file = 'a.txt'): Promise<ContractResult> {
+      await repo.commitFile(file, 'base\n', 'feat: a');
       repo.git(['checkout', '-b', 'side']);
-      await repo.commitFile('a.txt', 'side\n', 'feat: side a');
+      await repo.commitFile(file, 'side\n', 'feat: side a');
       await repo.commitFile('b.txt', 'b\n', 'feat: side b');
       repo.git(['checkout', 'main']);
-      await repo.commitFile('a.txt', 'main\n', 'feat: main a');
+      await repo.commitFile(file, 'main\n', 'feat: main a');
       return await runToolContract(gitCherryPickTool, {
         path: repo.dir,
         commits: ['side~1', 'side'],
@@ -1657,6 +1715,28 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(getStructured(continued).result).toBe('continued');
       expect(repo.git(['diff', '--cached', '--name-only']).trim()).toBe('b.txt');
+    });
+
+    it('suggests ./-name for a leading-dash file in a conflicted noCommit sequence, and the suggested git_add runs as given', async () => {
+      const picked = await pickConflictingNoCommitSequence('-a.txt');
+      expect(getStructured(picked).result).toBe('conflicts');
+      const suggestions = getStructured(picked).nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(suggestions.map((s) => s.toolName)).toEqual([
+        'git_diff',
+        'git_add',
+        'git_commit',
+        'git_cherry_pick',
+      ]);
+      expect(suggestions[0]?.args).toEqual({ path: repo.dir, paths: ['./-a.txt'] });
+      expect(suggestions[1]?.args).toEqual({ path: repo.dir, paths: ['./-a.txt'] });
+
+      await repo.writeFile('-a.txt', 'resolved\n');
+      const add = await runToolContract(gitAddTool, suggestions[1]?.args ?? {});
+      expect(add.isError).not.toBe(true);
+      expect(getStructured(add).staged).toEqual([{ path: '-a.txt', change: 'modified' }]);
     });
 
     it('aborts a conflicting noCommit sequence and skips an empty stop in a revert sequence', async () => {

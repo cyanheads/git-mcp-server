@@ -32,7 +32,11 @@ import {
 import type { ConflictEntry, GitRunResult, RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { listCommitsBetween } from '../commit-range.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
-import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
+import {
+  buildSequencerSuggestions,
+  type NextToolSuggestion,
+  toSuggestedPath,
+} from '../next-tool-suggestions.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -215,7 +219,7 @@ function buildCommitFirstSuggestions(
   repoPath: string | undefined,
 ): NextToolSuggestion[] {
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
-  const paths = conflicts.map((c) => c.path);
+  const paths = conflicts.map((c) => toSuggestedPath(c.path));
   return [
     {
       toolName: 'git_diff',

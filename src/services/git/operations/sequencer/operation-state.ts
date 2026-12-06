@@ -21,7 +21,7 @@ import type {
   RecoveryEntry,
   ResolvedRepo,
 } from '../../types.js';
-import type { NextToolSuggestion } from '../next-tool-suggestions.js';
+import { type NextToolSuggestion, toSuggestedPath } from '../next-tool-suggestions.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -163,7 +163,7 @@ export function buildStandaloneConflictSuggestions(
   repoPath: string | undefined,
 ): NextToolSuggestion[] {
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
-  const paths = conflicts.map((c) => c.path);
+  const paths = conflicts.map((c) => toSuggestedPath(c.path));
   return [
     {
       toolName: 'git_diff',
