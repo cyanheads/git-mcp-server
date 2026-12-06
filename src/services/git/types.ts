@@ -95,6 +95,7 @@ export interface DiffFileStat {
   insertions: number;
   path: string;
   truncated?: boolean;
+  unmerged?: boolean;
 }
 
 /** Aggregate file and line totals across a diff. */

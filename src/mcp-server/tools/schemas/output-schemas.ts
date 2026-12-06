@@ -130,5 +130,11 @@ export const DiffFileStatSchema = z
       .boolean()
       .optional()
       .describe('True when omitted from the patch due to maxBytes budget.'),
+    unmerged: z
+      .boolean()
+      .optional()
+      .describe(
+        "True when the path has an unresolved conflict. Its line counts compare the working tree with HEAD's side of the conflict, and are 0 where git reports no such comparison (a staged diff, a binary file).",
+      ),
   })
   .describe('Per-file diff statistics.');

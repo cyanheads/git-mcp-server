@@ -640,6 +640,50 @@ describe('Read tools (real git)', () => {
       expect(filesRes.isError).not.toBe(true);
       expect(getStructured(filesRes).totals).toEqual({ files: 1, insertions: 1100, deletions: 0 });
     });
+
+    it('lists an unmerged path once, marked unmerged, in working-tree and staged diffs during a conflict', async () => {
+      await repo.commitFile('f.txt', 'a\nb\n', 'feat: base');
+      await repo.commitFile('other.txt', 'one\n', 'feat: other');
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('f.txt', 'a\nside\n', 'feat: side');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('f.txt', 'a\nmain\n', 'feat: main');
+      expect(() => repo.git(['merge', 'side'])).toThrow();
+      await repo.writeFile('other.txt', 'two\n');
+
+      // git prints `U f.txt` then `M f.txt` here; the M row compares the working tree with HEAD's side.
+      const res = await runToolContract(gitDiffTool, { path: repo.dir });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res);
+      expect(sc.files).toEqual([
+        {
+          path: 'f.txt',
+          change: 'modified',
+          insertions: 4,
+          deletions: 0,
+          binary: false,
+          unmerged: true,
+        },
+        { path: 'other.txt', change: 'modified', insertions: 1, deletions: 1, binary: false },
+      ]);
+      expect(sc.totals).toEqual({ files: 2, insertions: 5, deletions: 1 });
+      expect(sc.patch).toContain('diff --cc f.txt');
+      expect(getText(res.content)).toContain(
+        '- `modified` `f.txt`: +4/-0 (binary: false, unmerged: true)',
+      );
+
+      const staged = await runToolContract(gitDiffTool, { path: repo.dir, staged: true });
+      expect(getStructured(staged).files).toEqual([
+        {
+          path: 'f.txt',
+          change: 'modified',
+          insertions: 0,
+          deletions: 0,
+          binary: false,
+          unmerged: true,
+        },
+      ]);
+    });
   });
 
   // ==========================================================================

@@ -25,13 +25,14 @@ export function renderChangeEntry(entry: {
 
 /**
  * Renders one file as
- * ``- `change` `path` (from `old`): +ins/-del (binary: bool, excluded: bool, truncated: bool)``,
- * the excluded and truncated flags only when present.
+ * ``- `change` `path` (from `old`): +ins/-del (binary: bool, excluded: bool, truncated: bool, unmerged: bool)``,
+ * the excluded, truncated, and unmerged flags only when present.
  */
 function renderFileStatLine(file: DiffFileStat): string {
   const flags = [`binary: ${file.binary}`];
   if (file.excluded !== undefined) flags.push(`excluded: ${file.excluded}`);
   if (file.truncated !== undefined) flags.push(`truncated: ${file.truncated}`);
+  if (file.unmerged !== undefined) flags.push(`unmerged: ${file.unmerged}`);
   return `${renderChangeEntry(file)}: +${file.insertions}/-${file.deletions} (${flags.join(', ')})`;
 }
 

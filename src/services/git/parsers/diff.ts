@@ -59,6 +59,8 @@ export interface NameStatusEntry {
   change: FileChangeKind;
   from?: string;
   path: string;
+  /** Set on a `U` row: the path has an unresolved conflict. */
+  unmerged?: true;
 }
 
 /**
@@ -160,7 +162,7 @@ export function parseNameStatusZ(stdout: string): NameStatusEntry[] {
       const filePath = tokens[i + 1];
       i += 1;
       if (filePath !== undefined && filePath.length > 0) {
-        entries.push({ path: filePath, change });
+        entries.push({ path: filePath, change, ...(status === 'U' ? { unmerged: true } : {}) });
       }
     }
   }
@@ -169,9 +171,39 @@ export function parseNameStatusZ(stdout: string): NameStatusEntry[] {
 }
 
 /**
+ * git lists an unmerged path twice in a working-tree diff: a `U` row, then,
+ * when the working tree differs from HEAD's side of the conflict (stage 2), a
+ * row comparing the two. Keeps one entry per unmerged path, at its first row's
+ * position, carrying its last row's change and line counts.
+ */
+function collapseUnmergedRows(
+  rows: readonly DiffFileStat[],
+  unmergedPaths: ReadonlySet<string>,
+): DiffFileStat[] {
+  const files: DiffFileStat[] = [];
+  const indexByPath = new Map<string, number>();
+  for (const row of rows) {
+    if (!unmergedPaths.has(row.path)) {
+      files.push(row);
+      continue;
+    }
+    const entry = { ...row, unmerged: true };
+    const index = indexByPath.get(row.path);
+    if (index === undefined) {
+      indexByPath.set(row.path, files.length);
+      files.push(entry);
+    } else {
+      files[index] = entry;
+    }
+  }
+  return files;
+}
+
+/**
  * Merges `--numstat` and `--name-status` arrays into canonical `DiffFileStat[]`
  * records and aggregate `DiffTotals`. Marks generated lock files with
- * `excluded: true` when `excludeGenerated` is enabled.
+ * `excluded: true` when `excludeGenerated` is enabled, and lists an unmerged
+ * path once, with `unmerged: true`.
  */
 export function mergeDiffStats(
   numstat: readonly NumstatEntry[],
@@ -180,13 +212,13 @@ export function mergeDiffStats(
 ): { files: DiffFileStat[]; totals: DiffTotals } {
   const excludeGenerated = options.excludeGenerated ?? false;
   const statusByPath = new Map<string, NameStatusEntry>();
+  const unmergedPaths = new Set<string>();
   for (const entry of nameStatus) {
     statusByPath.set(entry.path, entry);
+    if (entry.unmerged) unmergedPaths.add(entry.path);
   }
 
-  const files: DiffFileStat[] = [];
-  let totalInsertions = 0;
-  let totalDeletions = 0;
+  const rows: DiffFileStat[] = [];
 
   if (numstat.length > 0) {
     for (const stat of numstat) {
@@ -195,10 +227,7 @@ export function mergeDiffStats(
       const change = statusEntry?.change ?? (from !== undefined ? 'renamed' : 'modified');
       const excluded = excludeGenerated && isGeneratedLockFile(stat.path);
 
-      totalInsertions += stat.insertions;
-      totalDeletions += stat.deletions;
-
-      files.push({
+      rows.push({
         path: stat.path,
         ...(from !== undefined ? { from } : {}),
         change,
@@ -211,7 +240,7 @@ export function mergeDiffStats(
   } else {
     for (const statusEntry of nameStatus) {
       const excluded = excludeGenerated && isGeneratedLockFile(statusEntry.path);
-      files.push({
+      rows.push({
         path: statusEntry.path,
         ...(statusEntry.from !== undefined ? { from: statusEntry.from } : {}),
         change: statusEntry.change,
@@ -221,6 +250,14 @@ export function mergeDiffStats(
         ...(excluded ? { excluded: true } : {}),
       });
     }
+  }
+
+  const files = unmergedPaths.size > 0 ? collapseUnmergedRows(rows, unmergedPaths) : rows;
+  let totalInsertions = 0;
+  let totalDeletions = 0;
+  for (const file of files) {
+    totalInsertions += file.insertions;
+    totalDeletions += file.deletions;
   }
 
   return {
