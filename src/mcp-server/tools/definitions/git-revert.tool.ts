@@ -1,0 +1,298 @@
+/**
+ * @fileoverview `git_revert` tool definition — create new commits that invert
+ * one or more existing commits (or ranges) with start, continue, skip, and
+ * abort modes, recovery captures, signing fallback, and structured conflicts.
+ * @module mcp-server/tools/definitions/git-revert
+ */
+
+import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { revertOperation } from '@/services/git/operations/sequencer-ops.js';
+import { resolveRepository } from '@/services/git/working-directory.js';
+import {
+  ConflictEntrySchema,
+  inlineSafe,
+  optionalNonBlank,
+  positiveIntSchema,
+  RecoveryEntrySchema,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeCodeSpan,
+  safePathSchema,
+  safeRefSchema,
+} from '../schemas/common.js';
+
+const CreatedRevertMapSchema = z
+  .object({
+    source: z.string().describe('Original reverted commit SHA or ref.'),
+    hash: z.string().describe('Newly created revert commit SHA on HEAD.'),
+  })
+  .describe('Mapping from reverted source commit to created revert commit.');
+
+export const gitRevertTool = tool('git_revert', {
+  title: 'Git Revert',
+  description:
+    'Revert one or more existing commits or commit ranges by recording new inverse commits (`--no-edit`, `mode: "start"`, default), or `continue`, `skip`, or `abort` an in-progress revert. Conflicts and empty reverts are returned structurally with pre-filled `nextToolSuggestions`.',
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    openWorldHint: false,
+  },
+  auth: ['tool:git:write'],
+  input: z.object({
+    path: optionalNonBlank(safePathSchema).describe(
+      'Repository path (absolute, or relative to the active session repository). Omit to use the active repository.',
+    ),
+    mode: z
+      .enum(['start', 'continue', 'skip', 'abort'])
+      .default('start')
+      .describe(
+        'Revert phase: `start` (default; requires `commits`; optional `mainline`, `noCommit`, `strategy`, `strategyOption`), `continue`, `skip`, or `abort` (no extra fields).',
+      ),
+    commits: z
+      .array(safeRefSchema.describe('Commit SHA, ref, or commit range to revert.'))
+      .min(1)
+      .optional()
+      .describe(
+        'Commits or commit ranges (for example `HEAD~3..HEAD`) to revert in order. Required for `mode: "start"`.',
+      ),
+    mainline: positiveIntSchema()
+      .optional()
+      .describe('For `mode: "start"`, 1-based parent number when reverting a merge commit (`-m`).'),
+    noCommit: z
+      .boolean()
+      .optional()
+      .describe(
+        'For `mode: "start"`, apply inverse changes to index and working tree without committing (`--no-commit`).',
+      ),
+    strategy: z
+      .enum(['ort', 'recursive', 'octopus', 'ours', 'subtree'])
+      .optional()
+      .describe('For `mode: "start"`, merge strategy (`--strategy`).'),
+    strategyOption: z
+      .enum(['ours', 'theirs'])
+      .optional()
+      .describe(
+        'For `mode: "start"`, strategy option (`--strategy-option`) favoring one side on conflicts.',
+      ),
+  }),
+  output: z.object({
+    result: z
+      .enum(['applied', 'conflicts', 'empty', 'continued', 'skipped', 'aborted'])
+      .describe('Outcome of the revert operation.'),
+    created: z
+      .array(CreatedRevertMapSchema)
+      .describe('Revert commits created mapped from their source commits.'),
+    head: z.string().describe('Full commit SHA of HEAD after the operation.'),
+    previousHead: z.string().describe('Full commit SHA of HEAD before the operation.'),
+    conflicts: z
+      .array(ConflictEntrySchema)
+      .optional()
+      .describe('Conflicted files requiring resolution before continuing.'),
+    signed: z
+      .boolean()
+      .optional()
+      .describe('True only when every created revert commit carries a signature header.'),
+    signingWarning: z
+      .string()
+      .optional()
+      .describe('Warning emitted when signing failed and fell back unsigned.'),
+    recovery: z
+      .array(RecoveryEntrySchema)
+      .optional()
+      .describe('Pinned recovery references for at-risk files or aborted conflict resolutions.'),
+    nextToolSuggestions: nextToolSuggestionsSchema.describe(
+      'Pre-filled follow-up tool calls when stopped on conflicts or an empty revert.',
+    ),
+  }),
+  enrichment: {
+    resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+  },
+  enrichmentTrailer: {
+    resolvedRepo: resolvedRepoEnrichmentTrailer,
+  },
+  errors: [
+    {
+      reason: 'no_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No repository path could be resolved from argument, session, client roots, or launch directory.',
+      recovery:
+        "Pass an absolute path, or call git_set_working_dir with the repository's absolute path first.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'More than one client root is a git repository.',
+      recovery:
+        'Pass path naming one of the repositories in data.roots, or call git_set_working_dir with it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'path_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved directory does not exist.',
+      recovery: 'Check the directory exists, then call git_set_working_dir with its absolute path.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'not_a_repository',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved directory is not inside a git repository.',
+      recovery:
+        'Call git_init to create a repository there, or git_set_working_dir with an existing repository.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_base_dir',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The resolved repository lies outside GIT_BASE_DIR.',
+      recovery:
+        'Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'repository_locked',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Another git process held the repository lock across retries.',
+      retryable: true,
+      recovery:
+        'Another git process is using this repository; retry shortly or inspect the reported lock file.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'capture_failed',
+      code: JsonRpcErrorCode.InternalError,
+      when: 'Capturing at-risk files or abort conflict resolutions failed before mutating.',
+      recovery:
+        "Nothing was changed. Check free disk space and write access to the repository's git directory, then retry.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'missing_field',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'commits was omitted for mode start.',
+      recovery: 'Pass commits when starting a revert, or choose mode continue, skip, or abort.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_combination',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Start-only fields were supplied with mode continue, skip, or abort.',
+      recovery: 'Remove the fields in data.fields because they only apply to mode start.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'One or more commits or ranges could not be resolved.',
+      recovery: 'Check the commit SHAs or branch names with git_log and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'local_changes_conflict',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Local uncommitted changes would be overwritten by revert.',
+      recovery:
+        "Commit or stash the changes (git_commit or git_stash { mode: 'push' }), then revert again.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'operation_in_progress',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Another sequencer operation is already in progress.',
+      recovery: 'Finish or abort the active operation first; git_status shows which one is active.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'no_operation_in_progress',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Mode continue, skip, or abort was called with no revert in progress.',
+      recovery: 'Nothing to continue, skip, or abort; inspect repository state with git_status.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'unresolved_conflicts',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Mode continue was called while conflicted files remain unstaged.',
+      recovery: 'Resolve the listed files, stage them with git_add, then continue the revert.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'mainline_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A merge commit was passed without specifying mainline parent number.',
+      recovery: 'Pass mainline: 1 to use the first parent (the branch merged into).',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'signing_failed',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'Git config required commit signing and signing failed.',
+      recovery:
+        'Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing.',
+      thrownBy: 'service',
+    },
+  ],
+  async handler(input, ctx) {
+    const repo = await resolveRepository(ctx, input.path);
+    ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
+    return revertOperation(
+      repo,
+      {
+        mode: input.mode,
+        ...(input.path !== undefined ? { path: input.path } : {}),
+        ...(input.commits !== undefined ? { commits: input.commits } : {}),
+        ...(input.mainline !== undefined ? { mainline: input.mainline } : {}),
+        ...(input.noCommit !== undefined ? { noCommit: input.noCommit } : {}),
+        ...(input.strategy !== undefined ? { strategy: input.strategy } : {}),
+        ...(input.strategyOption !== undefined ? { strategyOption: input.strategyOption } : {}),
+      },
+      ctx,
+    );
+  },
+  format(result) {
+    const lines: string[] = [
+      `Revert (${result.result}): ${safeCodeSpan(result.previousHead || '(unborn)')} -> ${safeCodeSpan(result.head || '(unborn)')}`,
+    ];
+    if (result.signed !== undefined) {
+      lines.push(`Signed: ${String(result.signed)}`);
+    }
+    if (result.signingWarning !== undefined) {
+      lines.push(`Signing warning: ${inlineSafe(result.signingWarning)}`);
+    }
+    if (result.created.length > 0) {
+      lines.push(`Created (${result.created.length}):`);
+      for (const item of result.created) {
+        lines.push(`- ${safeCodeSpan(item.source)} -> ${safeCodeSpan(item.hash)}`);
+      }
+    }
+    if (result.conflicts !== undefined && result.conflicts.length > 0) {
+      lines.push(`Conflicts (${result.conflicts.length}):`);
+      for (const c of result.conflicts) {
+        lines.push(`- ${safeCodeSpan(c.kind)} ${inlineSafe(c.path)}`);
+      }
+    }
+    if (result.recovery !== undefined && result.recovery.length > 0) {
+      lines.push('Recovery captures:');
+      for (const entry of result.recovery) {
+        const pathsPart =
+          entry.paths !== undefined && entry.paths.length > 0
+            ? ` paths=[${entry.paths.map((p) => inlineSafe(p)).join(', ')}]`
+            : '';
+        lines.push(
+          `- [${entry.kind}] ${safeCodeSpan(entry.ref)} -> ${safeCodeSpan(entry.hash)}${pathsPart}`,
+        );
+      }
+    }
+    if (result.nextToolSuggestions.length > 0) {
+      lines.push('Next steps:');
+      for (const s of result.nextToolSuggestions) {
+        lines.push(
+          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
+        );
+      }
+    }
+    return [{ type: 'text', text: lines.join('\n') }];
+  },
+});

@@ -1,0 +1,225 @@
+/**
+ * @fileoverview `git_blame` tool — line-level authorship for a tracked file or
+ * line range with deduplicated commit metadata and pre-validated line bounds.
+ * @module mcp-server/tools/definitions/git-blame
+ */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { isReadOnlyMode } from '@/config/server-config.js';
+import { blameFile } from '@/services/git/operations/read-ops.js';
+import { resolveRepository } from '@/services/git/working-directory.js';
+import {
+  fenceCodeBlock,
+  inlineSafe,
+  optionalNonBlank,
+  positiveIntSchema,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeCodeSpan,
+  safeNoticeEnrichmentTrailer,
+  safePathSchema,
+  safeRefSchema,
+} from '../schemas/common.js';
+
+const BlameCommitSchema = z
+  .object({
+    hash: z.string().describe('Full commit SHA.'),
+    shortHash: z.string().describe('Abbreviated commit SHA.'),
+    author: z.string().describe('Author name.'),
+    authorEmail: z.string().describe('Author email address.'),
+    date: z.string().describe('ISO 8601 author timestamp.'),
+    summary: z.string().describe('First line of the commit message.'),
+  })
+  .describe('Deduplicated commit metadata referenced by blame lines.');
+
+const BlameLineSchema = z
+  .object({
+    line: z.number().int().min(1).describe('1-based line number in the file.'),
+    hash: z.string().describe('Full commit SHA that last modified this line.'),
+    content: z.string().describe('Text content of the line.'),
+  })
+  .describe('Single attributed source line.');
+
+const NOT_A_REPO_RECOVERY = isReadOnlyMode()
+  ? 'Call git_set_working_dir with an existing repository.'
+  : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
+
+export const gitBlameTool = tool('git_blame', {
+  title: 'Git Blame',
+  description:
+    'Show line-by-line authorship for a tracked file or line range, returning commit metadata once per commit and honoring blame.ignoreRevsFile from git config. When startLine and endLine are omitted, defaults to the first limit lines (500 by default) and discloses truncation.',
+  annotations: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  auth: ['tool:git:read'],
+  input: z.object({
+    path: optionalNonBlank(safePathSchema).describe(
+      'Repository path (absolute, or relative to the session repository).',
+    ),
+    filePath: safePathSchema.describe('Repository-relative path of the file to blame.'),
+    startLine: positiveIntSchema()
+      .optional()
+      .describe('1-based starting line number of the range to inspect.'),
+    endLine: positiveIntSchema()
+      .optional()
+      .describe('1-based inclusive ending line number of the range to inspect.'),
+    revision: optionalNonBlank(safeRefSchema).describe(
+      'Commit or ref to blame the file at. Omit to blame the working-tree version.',
+    ),
+    ignoreWhitespace: z.boolean().default(false).describe('Ignore whitespace changes (-w).'),
+    limit: positiveIntSchema(5000)
+      .default(500)
+      .describe('Maximum lines returned when no startLine/endLine range is specified (1–5000).'),
+  }),
+  output: z.object({
+    commits: z
+      .array(BlameCommitSchema)
+      .describe('Deduplicated commit metadata referenced by entries in lines.'),
+    lines: z.array(BlameLineSchema).describe('Per-line commit attribution and content.'),
+    range: z
+      .object({
+        start: z.number().int().min(0).describe('First line number included (0 if file is empty).'),
+        end: z.number().int().min(0).describe('Last line number included (0 if file is empty).'),
+      })
+      .describe('Effective inclusive line range returned.'),
+  }),
+  enrichment: {
+    resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    truncated: z
+      .boolean()
+      .optional()
+      .describe('True when the file exceeded limit and no explicit range was passed.'),
+    shown: z.number().optional().describe('Number of lines returned when truncated.'),
+    cap: z.number().optional().describe('The limit applied when truncated.'),
+    notice: z.string().optional().describe('Truncation or empty-file notice.'),
+  },
+  enrichmentTrailer: {
+    resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
+  },
+  errors: [
+    {
+      reason: 'no_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No path, session repository, client root, or launch repository resolved.',
+      recovery:
+        "Pass an absolute path, or call git_set_working_dir with the repository's absolute path first.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'More than one client root is a git repository.',
+      recovery:
+        'Pass path naming one of the repositories in data.roots, or call git_set_working_dir with it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'path_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved repository path does not exist.',
+      recovery: 'Check the directory exists, then call git_set_working_dir with its absolute path.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'not_a_repository',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The path exists but is not inside a git repository.',
+      recovery: NOT_A_REPO_RECOVERY,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_base_dir',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The resolved repository or filePath lies outside GIT_BASE_DIR.',
+      recovery:
+        'Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'revision does not resolve to a valid commit or ref.',
+      recovery: 'Check the revision name with git_list_refs or git_log.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'file_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The file is not tracked at the requested revision.',
+      recovery:
+        'Check the path with git_status, or find where it moved with git_log { paths, follow: true }.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'line_range_invalid',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested range lies outside the file or startLine > endLine (data.lineCount).',
+      recovery: "Use a range within the file's data.lineCount lines.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'git blame output exceeded the server output buffer limit.',
+      recovery: 'Pass a narrower startLine/endLine range or a smaller limit value.',
+      thrownBy: 'service',
+    },
+  ],
+
+  async handler(input, ctx) {
+    const repo = await resolveRepository(ctx, input.path);
+    ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
+
+    const res = await blameFile(
+      repo,
+      {
+        filePath: input.filePath,
+        ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+        ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+        ...(input.revision !== undefined ? { revision: input.revision } : {}),
+        ignoreWhitespace: input.ignoreWhitespace,
+        limit: input.limit,
+      },
+      ctx,
+    );
+
+    if (res.truncated && res.cap !== undefined) {
+      ctx.enrich.truncated({
+        shown: res.blame.lines.length,
+        cap: res.cap,
+        guidance: `File has ${res.lineCount} lines; showing 1–${res.blame.range.end}. Pass startLine and endLine to inspect further lines.`,
+      });
+    } else if (res.lineCount === 0) {
+      ctx.enrich.notice('File is empty (0 lines).');
+    }
+
+    return res.blame;
+  },
+
+  format(result) {
+    const lines: string[] = [`**Range:** lines ${result.range.start}–${result.range.end}`];
+
+    if (result.commits.length > 0) {
+      lines.push('');
+      lines.push('### Commits');
+      for (const c of result.commits) {
+        lines.push(
+          `- ${safeCodeSpan(c.shortHash)} (${safeCodeSpan(c.hash)}) ${inlineSafe(c.author)} <${inlineSafe(c.authorEmail)}> (${inlineSafe(c.date)}) — ${inlineSafe(c.summary)}`,
+        );
+      }
+    }
+
+    if (result.lines.length > 0) {
+      lines.push('');
+      lines.push('### Lines');
+      const body = result.lines.map((l) => `${l.line} | ${l.hash} | ${l.content}`).join('\n');
+      lines.push(fenceCodeBlock(body));
+    }
+
+    return [{ type: 'text', text: lines.join('\n') }];
+  },
+});

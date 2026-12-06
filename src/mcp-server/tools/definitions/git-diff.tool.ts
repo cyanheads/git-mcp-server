@@ -1,0 +1,271 @@
+/**
+ * @fileoverview `git_diff` tool — compares working tree, index, or arbitrary
+ * refs with per-file numstat/name-status, generated lock-file exclusion,
+ * file-boundary `maxBytes` patch budgeting, and optional untracked file diffs.
+ * @module mcp-server/tools/definitions/git-diff
+ */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { isReadOnlyMode } from '@/config/server-config.js';
+import { diffRepository } from '@/services/git/operations/read-ops.js';
+import { resolveRepository } from '@/services/git/working-directory.js';
+import {
+  DiffFileStatSchema,
+  fenceCodeBlock,
+  nonNegativeIntSchema,
+  optionalNonBlank,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeCodeSpan,
+  safeNoticeEnrichmentTrailer,
+  safePathSchema,
+  safeRefSchema,
+} from '../schemas/common.js';
+
+const NOT_A_REPO_RECOVERY = isReadOnlyMode()
+  ? 'Call git_set_working_dir with an existing repository.'
+  : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
+
+export const gitDiffTool = tool('git_diff', {
+  title: 'Git Diff',
+  description:
+    'Show differences between the working tree, staging index, or two refs, with per-file line statistics and a file-boundary patch byte budget. Excludes common generated lock files from the patch by default while still listing them in files. Supports PR-style merge-base diffs (base + head + mergeBase) and read-only untracked file previews.',
+  annotations: {
+    readOnlyHint: true,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+  auth: ['tool:git:read'],
+  input: z.object({
+    path: optionalNonBlank(safePathSchema).describe(
+      'Repository path (absolute, or relative to the session repository).',
+    ),
+    base: optionalNonBlank(safeRefSchema).describe(
+      'Comparison base ref or commit. Omit to compare working tree vs index (or index vs HEAD when staged is true).',
+    ),
+    head: optionalNonBlank(safeRefSchema).describe(
+      'Comparison head ref or commit. Requires base to also be provided.',
+    ),
+    staged: z
+      .boolean()
+      .default(false)
+      .describe('Compare the staging index instead of the working tree when head is omitted.'),
+    mergeBase: z
+      .boolean()
+      .default(false)
+      .describe(
+        'With base and head, diff from their merge base to head (base...head), matching pull-request diffs.',
+      ),
+    paths: z
+      .array(safePathSchema.describe('Repository-relative file path or pathspec.'))
+      .optional()
+      .describe('Restrict the diff to these repository-relative pathspecs.'),
+    includeUntracked: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include untracked files as additions on working-tree comparisons without modifying the index.',
+      ),
+    ignoreWhitespace: z.boolean().default(false).describe('Ignore whitespace changes (-w).'),
+    contextLines: nonNegativeIntSchema(100)
+      .default(3)
+      .describe('Unified diff context lines around each hunk (0–100).'),
+    detail: z
+      .enum(['files', 'patch'])
+      .default('patch')
+      .describe('Set to "files" for per-file statistics only, or "patch" for full unified hunks.'),
+    excludeGenerated: z
+      .boolean()
+      .default(true)
+      .describe(
+        'Omit generated lock files from the patch body while still listing them in files with excluded: true.',
+      ),
+    maxBytes: z
+      .number()
+      .int()
+      .min(1024)
+      .max(1_048_576)
+      .default(100_000)
+      .describe(
+        'Maximum UTF-8 byte budget for the patch (1024–1048576). Cuts only at file boundaries.',
+      ),
+  }),
+  output: z.object({
+    files: z.array(DiffFileStatSchema).describe('Per-file diff statistics and status metadata.'),
+    patch: z
+      .string()
+      .optional()
+      .describe('Unified diff patch text (omitted when detail is "files").'),
+    totals: z
+      .object({
+        files: z.number().int().min(0).describe('Total changed files.'),
+        insertions: z.number().int().min(0).describe('Total lines inserted.'),
+        deletions: z.number().int().min(0).describe('Total lines deleted.'),
+      })
+      .describe('Aggregate diff totals across all listed files.'),
+    truncatedFiles: z
+      .array(z.string().describe('Path whose patch hunks were omitted by maxBytes.'))
+      .optional()
+      .describe(
+        'Paths whose hunks did not fit within maxBytes; re-run with paths to inspect individually.',
+      ),
+  }),
+  enrichment: {
+    resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    comparison: z
+      .string()
+      .optional()
+      .describe(
+        'Effective comparison performed (for example "working tree vs index" or "main...feature").',
+      ),
+    notice: z.string().optional().describe('Zero-result or truncation guidance notice.'),
+    truncated: z.boolean().optional().describe('True when patch output was cut by maxBytes.'),
+    shown: z.number().optional().describe('Patch bytes included in the response.'),
+    cap: z.number().optional().describe('The maxBytes patch budget applied.'),
+  },
+  enrichmentTrailer: {
+    resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
+  },
+  errors: [
+    {
+      reason: 'no_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No path, session repository, client root, or launch repository resolved.',
+      recovery:
+        "Pass an absolute path, or call git_set_working_dir with the repository's absolute path first.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'More than one client root is a git repository.',
+      recovery:
+        'Pass path naming one of the repositories in data.roots, or call git_set_working_dir with it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'path_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved repository path does not exist.',
+      recovery: 'Check the directory exists, then call git_set_working_dir with its absolute path.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'not_a_repository',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The path exists but is not inside a git repository.',
+      recovery: NOT_A_REPO_RECOVERY,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_base_dir',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The resolved repository or a requested path resolves outside GIT_BASE_DIR.',
+      recovery:
+        'Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ref_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'base or head does not resolve to a git ref or object.',
+      recovery: 'Check the name with git_list_refs (branches or tags) or git_log.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'head_requires_base',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'head or mergeBase was passed without base.',
+      recovery: 'Pass base as well, or omit head to compare against the working tree.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Raw git diff output exceeded the server output buffer limit.',
+      recovery:
+        'Narrow the diff with paths, use detail: "files" first, or pass a smaller maxBytes budget.',
+      thrownBy: 'service',
+    },
+  ],
+
+  async handler(input, ctx) {
+    const repo = await resolveRepository(ctx, input.path);
+    ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
+
+    const res = await diffRepository(
+      repo,
+      {
+        ...(input.base !== undefined ? { base: input.base } : {}),
+        ...(input.head !== undefined ? { head: input.head } : {}),
+        staged: input.staged,
+        mergeBase: input.mergeBase,
+        ...(input.paths !== undefined ? { paths: input.paths } : {}),
+        includeUntracked: input.includeUntracked,
+        ignoreWhitespace: input.ignoreWhitespace,
+        contextLines: input.contextLines,
+        detail: input.detail,
+        excludeGenerated: input.excludeGenerated,
+        maxBytes: input.maxBytes,
+      },
+      ctx,
+    );
+
+    ctx.enrich({ comparison: res.comparison });
+
+    if (res.truncatedShown !== undefined && res.truncatedCap !== undefined) {
+      const guidance =
+        input.maxBytes < 1_048_576
+          ? 'Patch reached maxBytes and omitted whole files listed in truncatedFiles; call git_diff with paths to isolate one file, or raise maxBytes (up to 1048576).'
+          : 'Patch reached the maximum maxBytes limit and omitted whole files listed in truncatedFiles; call git_diff with paths to isolate one file, or use detail: "files".';
+      ctx.enrich.truncated({
+        shown: res.truncatedShown,
+        cap: res.truncatedCap,
+        guidance,
+      });
+    } else if (res.notice !== undefined) {
+      ctx.enrich.notice(res.notice);
+    }
+
+    return res.diff;
+  },
+
+  format(result) {
+    const lines: string[] = [
+      `**Totals:** ${result.totals.files} file(s), +${result.totals.insertions} / -${result.totals.deletions}`,
+    ];
+
+    if (result.files.length > 0) {
+      lines.push('');
+      lines.push('### Files');
+      for (const f of result.files) {
+        const fromPart = f.from !== undefined ? ` (from ${safeCodeSpan(f.from)})` : '';
+        const statPart = f.binary
+          ? `binary: ${f.binary} (+${f.insertions}/-${f.deletions})`
+          : `+${f.insertions}/-${f.deletions}, binary: ${f.binary}`;
+        const flags: string[] = [];
+        if (f.excluded !== undefined) flags.push(`excluded: ${f.excluded}`);
+        if (f.truncated !== undefined) flags.push(`truncated: ${f.truncated}`);
+        const flagPart = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
+        lines.push(`- [${f.change}] ${safeCodeSpan(f.path)}${fromPart}: ${statPart}${flagPart}`);
+      }
+    }
+
+    if (result.truncatedFiles !== undefined && result.truncatedFiles.length > 0) {
+      lines.push('');
+      lines.push('### Truncated files');
+      for (const tf of result.truncatedFiles) {
+        lines.push(`- ${safeCodeSpan(tf)}`);
+      }
+    }
+
+    if (result.patch !== undefined && result.patch.length > 0) {
+      lines.push('');
+      lines.push(fenceCodeBlock(result.patch, 'diff'));
+    }
+
+    return [{ type: 'text', text: lines.join('\n') }];
+  },
+});

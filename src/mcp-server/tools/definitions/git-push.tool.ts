@@ -1,0 +1,307 @@
+/**
+ * @fileoverview MCP tool definition for `git_push` — publish local branches and
+ * tags, configure upstream tracking, or delete remote branches with
+ * protected-branch confirmation gating.
+ * @module mcp-server/tools/definitions/git-push
+ */
+
+import { tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { isElicitConfirmationMode } from '@/config/server-config.js';
+import {
+  fenceCodeBlock,
+  inlineSafe,
+  optionalNonBlank,
+  ResolvedRepoEnrichmentSchema,
+  resolvedRepoEnrichmentTrailer,
+  safeBranchOrTagNameSchema,
+  safeCodeSpan,
+  safePathSchema,
+  safeRemoteNameSchema,
+} from '@/mcp-server/tools/schemas/common.js';
+import { pushRemote } from '@/services/git/operations/remote-ops.js';
+
+const basePushInputFields = {
+  path: optionalNonBlank(safePathSchema).describe(
+    'Repository path (absolute, or relative to the active session repository). Omit to use the active repository.',
+  ),
+  remote: optionalNonBlank(safeRemoteNameSchema).describe(
+    'Configured remote name. Defaults to the upstream remote of the pushed branch, else "origin".',
+  ),
+  branch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
+    'Local branch to push. Defaults to the currently checked-out branch.',
+  ),
+  remoteBranch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
+    'Destination branch name on the remote. Defaults to the same name as branch.',
+  ),
+  setUpstream: z
+    .boolean()
+    .default(false)
+    .describe('Configure upstream tracking (--set-upstream) for the pushed branch.'),
+  force: z
+    .enum(['none', 'with-lease', 'always'])
+    .default('none')
+    .describe(
+      'Force-push mode: "none" (default), "with-lease" (refuses if remote moved since last fetch), or "always" (unconditional force).',
+    ),
+  delete: z
+    .boolean()
+    .default(false)
+    .describe('Delete remoteBranch (defaulting to branch) on the remote instead of pushing.'),
+  tags: z
+    .enum(['none', 'follow', 'all'])
+    .default('none')
+    .describe(
+      'Tag publishing mode: "none" (default), "follow" (annotated tags reachable from pushed commits), or "all" (all local tags).',
+    ),
+  dryRun: z
+    .boolean()
+    .default(false)
+    .describe('Simulate the push (--dry-run) without updating remote refs.'),
+};
+
+const pushInputSchema = isElicitConfirmationMode()
+  ? z.object(basePushInputFields)
+  : z.object({
+      ...basePushInputFields,
+      confirmed: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Required true for force-push or delete targeting a protected branch (GIT_PROTECTED_BRANCHES). Ignored on dryRun.',
+        ),
+    });
+
+export const gitPushTool = tool('git_push', {
+  title: 'Git Push',
+  description:
+    'Publish local commits and tags to a configured remote, set upstream tracking, or delete a remote branch. Force-pushing or deleting a branch matching GIT_PROTECTED_BRANCHES requires explicit confirmation unless dryRun is true. Only configured remote names are accepted.',
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: true,
+    openWorldHint: true,
+  },
+  auth: ['tool:git:write'],
+  input: pushInputSchema,
+  output: z.object({
+    remote: z.string().describe('Configured remote name that was pushed to.'),
+    updates: z
+      .array(
+        z
+          .object({
+            localRef: z
+              .string()
+              .optional()
+              .describe('Local ref pushed (omitted for remote deletions).'),
+            remoteRef: z.string().describe('Destination ref updated on the remote.'),
+            result: z
+              .enum(['new', 'fast-forward', 'forced', 'deleted', 'up-to-date', 'rejected'])
+              .describe('Outcome for this ref update.'),
+            from: z.string().optional().describe('Previous remote SHA when reported by git.'),
+            to: z.string().optional().describe('New remote SHA when reported by git.'),
+            reason: z.string().optional().describe('Rejection summary when result is "rejected".'),
+          })
+          .describe('Per-ref push outcome.'),
+      )
+      .describe('Per-ref push outcomes returned by git.'),
+    upstreamSet: z.boolean().describe('True when upstream tracking was configured by this push.'),
+    dryRun: z
+      .boolean()
+      .describe('True when the push ran in dry-run mode without modifying remote refs.'),
+    remoteMessages: z
+      .array(z.string().describe('Single server hook or banner message line from the remote.'))
+      .optional()
+      .describe('Redacted server-side remote: hook messages emitted during the push.'),
+  }),
+  enrichment: {
+    resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+  },
+  enrichmentTrailer: {
+    resolvedRepo: resolvedRepoEnrichmentTrailer,
+  },
+  errors: [
+    {
+      reason: 'non_fast_forward',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'The remote branch contains commits that the local branch lacks.',
+      recovery:
+        'Call git_fetch, then git_rebase or git_merge against the remote branch, then push again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'remote_tag_exists',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'A pushed tag already exists on the remote pointing at a different object.',
+      recovery:
+        'Tag the release under a new name because moving a published tag breaks clones that already fetched it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'lease_rejected',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Force-with-lease failed because the remote branch moved since the last fetch.',
+      recovery:
+        'Call git_fetch and review the new remote commits before attempting force-with-lease again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'confirmation_required',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Force-push or delete targeted a protected branch without confirmed set to true.',
+      recovery:
+        'Force-pushing or deleting a protected branch rewrites shared history; retry with confirmed true only if intended.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'confirmation_declined',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The user declined or cancelled the interactive confirmation prompt.',
+      recovery:
+        'The user declined the destructive push; push without force or target a different branch.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'remote_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A server-side hook or branch protection rule rejected the push.',
+      recovery:
+        'Read data.remoteMessages from the remote; branch protection usually requires opening a pull request instead.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'no_upstream',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No upstream remote or local branch could be determined for the push.',
+      recovery: 'Pass remote and branch explicitly, or set setUpstream true on the first push.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'remote_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The requested or upstream remote is not configured in this repository.',
+      recovery:
+        'List configured remotes with git_list_refs { kind: "remotes" }, or add one with git_remote.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'auth_failed',
+      code: JsonRpcErrorCode.ConfigurationError,
+      when: 'The remote rejected or never received authentication credentials.',
+      recovery:
+        'Make credentials available to the server process via SSH_AUTH_SOCK or a git credential helper, then retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'remote_unreachable',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'DNS resolution, network connection, or TLS verification failed.',
+      retryable: true,
+      recovery:
+        'Check network connectivity and the remote URL with git_list_refs { kind: "remotes" }, then retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'repository_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The remote host reported that no such repository exists.',
+      recovery:
+        'Check the remote URL; private repositories also report not found when credentials are missing.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'no_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'No repository path could be resolved from arguments, session, client roots, or launch directory.',
+      recovery:
+        'Pass an absolute path, or call git_set_working_dir with the repository path first.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_working_directory',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'More than one MCP client root resolves to a git repository.',
+      recovery:
+        'Pass path naming one of the repositories in data.roots, or call git_set_working_dir.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'path_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved repository path does not exist on disk.',
+      recovery:
+        'Check that the directory exists, then call git_set_working_dir with its absolute path.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'not_a_repository',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'The resolved path exists but is not inside a git repository.',
+      recovery:
+        'Call git_init to create a repository there, or git_set_working_dir with an existing one.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_base_dir',
+      code: JsonRpcErrorCode.Forbidden,
+      when: 'The resolved repository path lies outside GIT_BASE_DIR.',
+      recovery: 'Use a repository path inside GIT_BASE_DIR shown in data.baseDir.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'output_limit_exceeded',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Git output exceeded the server output buffer limit.',
+      recovery: 'Push one branch at a time or avoid tags: "all" when pushing many refs.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'repository_locked',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'Another git process held the repository lock through the retry window.',
+      retryable: true,
+      recovery:
+        'Wait for the other git process to finish and retry, or have a person inspect data.lockFile.',
+      thrownBy: 'service',
+    },
+  ],
+
+  handler(input, ctx) {
+    return pushRemote(input, ctx);
+  },
+
+  format: (result) => {
+    const lines: string[] = [
+      `## Git Push (${inlineSafe(result.remote)})`,
+      `**Dry Run:** ${String(result.dryRun)} | **Upstream Set:** ${String(result.upstreamSet)}`,
+    ];
+
+    if (result.updates.length === 0) {
+      lines.push('**Updates:** none');
+    } else {
+      lines.push(`**Updates (${result.updates.length}):**`);
+      for (const update of result.updates) {
+        const refSpec =
+          update.localRef !== undefined
+            ? `${safeCodeSpan(update.localRef)} -> ${safeCodeSpan(update.remoteRef)}`
+            : safeCodeSpan(update.remoteRef);
+        const range =
+          update.from !== undefined && update.to !== undefined
+            ? ` (${inlineSafe(update.from)}..${inlineSafe(update.to)})`
+            : update.to !== undefined
+              ? ` (${inlineSafe(update.to)})`
+              : update.from !== undefined
+                ? ` (${inlineSafe(update.from)})`
+                : '';
+        const reasonText = update.reason !== undefined ? ` — ${inlineSafe(update.reason)}` : '';
+        lines.push(`- ${refSpec}: ${inlineSafe(update.result)}${range}${reasonText}`);
+      }
+    }
+
+    if (result.remoteMessages !== undefined && result.remoteMessages.length > 0) {
+      lines.push('**Remote Messages:**');
+      lines.push(fenceCodeBlock(result.remoteMessages.join('\n'), 'text'));
+    }
+
+    return [{ type: 'text', text: lines.join('\n') }];
+  },
+});
