@@ -13,11 +13,13 @@ import type { ConflictEntry, InProgressOperationKind } from '../types.js';
 export type NextToolSuggestion = z.infer<typeof nextToolSuggestionSchema>;
 
 /**
- * Writes a repository-relative path as a suggested call's `paths` entry:
- * `safePathSchema` rejects a leading `-`, so `-name` becomes `./-name`.
+ * Writes a repository-relative path as a suggested call's `paths` entry that
+ * names the literal file: `safePathSchema` rejects a leading `-`, and git reads
+ * a leading `:` as pathspec magic, so `-name` and `:name` become `./-name` and
+ * `./:name`.
  */
 export function toSuggestedPath(filePath: string): string {
-  return filePath.startsWith('-') ? `./${filePath}` : filePath;
+  return filePath.startsWith('-') || filePath.startsWith(':') ? `./${filePath}` : filePath;
 }
 
 /** Maps an active sequencer kind to its owning tool name. */

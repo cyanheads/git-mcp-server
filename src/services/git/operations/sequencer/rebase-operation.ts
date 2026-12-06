@@ -11,7 +11,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
@@ -403,6 +403,13 @@ export async function rebaseOperation(
       });
     }
 
+    // Ahead of the clean-tree and ref checks: their recoveries can't help a branch with no commits.
+    if (previousHead.length === 0) {
+      throw validationError('Cannot rebase a branch with no commits yet.', {
+        reason: 'no_commits',
+      });
+    }
+
     const statusBefore = await assertConflictsResolved(repo, 'rebase', ctx, 'start');
     if (statusBefore.staged.length > 0 || statusBefore.unstaged.length > 0) {
       throw conflict(
@@ -432,12 +439,6 @@ export async function rebaseOperation(
             { reason: 'ref_not_found', ref: input.onto },
           )
         : undefined;
-
-    if (previousHead.length === 0) {
-      throw notFound('Cannot rebase a repository with no commits yet.', {
-        reason: 'ref_not_found',
-      });
-    }
 
     let resolvedPlan:
       | Array<{ action: RebasePlanAction; message?: string; sha: string }>

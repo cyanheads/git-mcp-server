@@ -873,6 +873,34 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(getStructured(add).staged).toEqual([{ path: '-file.txt', change: 'modified' }]);
     });
 
+    it('suggests a conflicted file named with a leading colon as ./:name, which git reads literally rather than as pathspec magic', async () => {
+      // `./` keeps the fixture's own `git add` from reading the colon as magic.
+      await createConflictingSide('./:file.txt');
+
+      const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'side' });
+      const sc = getStructured(start);
+      expect(sc.conflicts).toEqual([{ path: ':file.txt', kind: 'both-modified' }]);
+      const suggestions = sc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      const diffArgs = suggestions.find((s) => s.toolName === 'git_diff')?.args ?? {};
+      const addArgs = suggestions.find((s) => s.toolName === 'git_add')?.args ?? {};
+      expect(diffArgs).toEqual({ path: repo.dir, paths: ['./:file.txt'] });
+      expect(addArgs).toEqual({ path: repo.dir, paths: ['./:file.txt'] });
+
+      const diff = await runToolContract(gitDiffTool, diffArgs);
+      expect(diff.isError).not.toBe(true);
+      expect((getStructured(diff).files as Array<{ path: string }>).map((f) => f.path)).toContain(
+        ':file.txt',
+      );
+
+      await repo.writeFile(':file.txt', 'resolved\n');
+      const add = await runToolContract(gitAddTool, addArgs);
+      expect(add.isError).not.toBe(true);
+      expect(getStructured(add).staged).toEqual([{ path: ':file.txt', change: 'modified' }]);
+    });
+
     it('drops the commented conflict list from the merge commit message on continue', async () => {
       await createConflictingSide();
       const start = await runToolContract(gitMergeTool, { path: repo.dir, ref: 'side' });
@@ -959,12 +987,72 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(committed.isError).not.toBe(true);
       expect(repo.git(['log', '-1', '--format=%P']).trim().split(' ')).toHaveLength(2);
     });
+
+    it('reports no_commits for a preview on a branch with no commits, whether or not the target resolves', async () => {
+      const noCommits = {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'no_commits',
+          recovery: {
+            hint: 'Make a first commit on this branch with git_commit, then preview the merge again.',
+          },
+        },
+      };
+
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      try {
+        await unborn.writeFile('f.txt', 'staged\n');
+        unborn.git(['add', 'f.txt']);
+        const fresh = await runToolContract(gitMergeTool, {
+          path: unborn.dir,
+          ref: 'main',
+          preview: true,
+        });
+        expect(getErrorData(fresh)).toMatchObject(noCommits);
+      } finally {
+        await unborn.cleanup();
+      }
+
+      repo.git(['switch', '--orphan', 'fresh']);
+      const orphan = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'main',
+        preview: true,
+      });
+      expect(getErrorData(orphan)).toMatchObject(noCommits);
+    });
   });
 
   // ==========================================================================
   // 5. git_rebase
   // ==========================================================================
   describe('git_rebase', () => {
+    it('reports no_commits for a start on a branch with no commits, ahead of local changes and an unresolved upstream', async () => {
+      const noCommits = {
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'no_commits',
+          recovery: {
+            hint: 'Make a first commit on this branch with git_commit; a branch with no commits has nothing to rebase.',
+          },
+        },
+      };
+
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      try {
+        await unborn.writeFile('f.txt', 'staged\n');
+        unborn.git(['add', 'f.txt']);
+        const fresh = await runToolContract(gitRebaseTool, { path: unborn.dir, upstream: 'main' });
+        expect(getErrorData(fresh)).toMatchObject(noCommits);
+      } finally {
+        await unborn.cleanup();
+      }
+
+      repo.git(['switch', '--orphan', 'fresh']);
+      const orphan = await runToolContract(gitRebaseTool, { path: repo.dir, upstream: 'main' });
+      expect(getErrorData(orphan)).toMatchObject(noCommits);
+    });
+
     it('supports standard rebase, declarative plan (pick/reword/squash/fixup/drop), plan_mismatch, invalid_plan, and autosquash', async () => {
       // 1) Standard rebase
       const base = await repo.commitFile('base.txt', 'base\n', 'feat: base');

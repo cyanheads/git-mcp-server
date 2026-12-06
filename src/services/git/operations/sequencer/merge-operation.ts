@@ -7,7 +7,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { configurationError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { configurationError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   classifyGitStderr,
   getGitRunner,
@@ -139,23 +139,23 @@ export async function mergeOperation(
       );
     }
 
-    const ref = input.ref ?? '';
-    const [previousHead, refSha] = await Promise.all([
-      getHeadSha(repo.root, ctx),
-      requireRefSha(
-        repo.root,
-        `${ref}^{commit}`,
-        ctx,
-        `Merge target "${ref}" could not be resolved.`,
-        { reason: 'ref_not_found', ref },
-      ),
-    ]);
-
+    // A branch with no commits fails first, whether or not the target resolves.
+    const previousHead = await getHeadSha(repo.root, ctx);
     if (previousHead === null) {
-      throw notFound('Cannot preview merge on a repository with no commits yet.', {
-        reason: 'ref_not_found',
-      });
+      throw validationError(
+        'Cannot preview a merge on a branch with no commits yet; merge-tree needs a HEAD commit.',
+        { reason: 'no_commits' },
+      );
     }
+
+    const ref = input.ref ?? '';
+    const refSha = await requireRefSha(
+      repo.root,
+      `${ref}^{commit}`,
+      ctx,
+      `Merge target "${ref}" could not be resolved.`,
+      { reason: 'ref_not_found', ref },
+    );
 
     const res = await runner.exec(
       ['merge-tree', '--write-tree', '--name-only', '-z', '--end-of-options', 'HEAD', refSha],
