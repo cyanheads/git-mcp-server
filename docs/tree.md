@@ -1,6 +1,6 @@
 # git-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 02:33:47
+Generated on: 2026-12-06 03:27:18
 
 ```text
 git-mcp-server/
@@ -40,6 +40,7 @@ git-mcp-server/
 │   ├── 2.7.x/
 │   ├── 2.8.x/
 │   ├── 2.9.x/
+│   ├── 3.0.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -242,6 +243,8 @@ git-mcp-server/
 │   │   ├── argument-injection.test.ts
 │   │   ├── git-runner-and-parsers.test.ts
 │   │   ├── recovery.test.ts
+│   │   ├── security-hardening-batch2.test.ts
+│   │   ├── security-hardening.test.ts
 │   │   ├── signing.test.ts
 │   │   └── working-directory-and-containment.test.ts
 │   ├── smoke/

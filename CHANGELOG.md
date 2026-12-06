@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.0.0](changelog/3.0.x/3.0.0.md) — 2026-12-05 · ⚠️ Breaking · 🛡️ Security
+
+Rebuild on @cyanheads/mcp-ts-core with a redesigned 30-tool surface, pinned recovery captures, declarative rebase plans, three-layer argument safety, and read-only and elicitation modes.
+
 ## [2.15.3](changelog/2.15.x/2.15.3.md) — 2026-08-24
 
 Allow git rev-parse validator probes and leading-dash messages through the strict flag allow-list, fix git_set_working_dir probe error handling, and add full 28-tool stdio argv e2e coverage.
