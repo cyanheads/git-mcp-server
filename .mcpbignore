@@ -1,0 +1,38 @@
+# Paths `mcpb pack` leaves out of the bundle. It reads this file, not
+# .gitignore, so gitignored local files ship unless they are listed here.
+# Anchor every path with a leading "/": an unanchored name also strips the
+# same name inside node_modules/. Root skills/ ships on purpose — it holds the
+# skills this server publishes to installing agents.
+.env*
+.mcpregistry_*
+/.claude/
+/.agents/
+/framework-skills/
+/src/
+/scripts/
+/tests/
+/docs/
+/changelog/
+/coverage/
+/.vitest/
+/node_modules/.vitest-cache/
+/logs/
+/.cache/
+/.github/
+/.vscode/
+/.claude-plugin/
+/.codex-plugin/
+/plugin.json
+/mcp.json
+/CLAUDE.md
+/AGENTS.md
+/Dockerfile
+/.dockerignore
+/.gitattributes
+/devcheck.config.json
+/bun.lock
+/bunfig.toml
+/wrangler.toml
+/biome.json
+/tsconfig*.json
+/vitest.config.ts

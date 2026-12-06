@@ -234,7 +234,7 @@ The server uses a provider-based architecture for git operations:
 
 ## Contributing
 
-Issues and pull requests are welcome. Run checks before submitting:
+Issues are welcome. Run checks before submitting:
 
 ```sh
 npm run devcheck

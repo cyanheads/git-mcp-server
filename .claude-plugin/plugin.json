@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
+  "name": "git-mcp-server",
+  "version": "2.15.3",
+  "description": "Clone, commit, diff, branch, rebase, stash, tag, and manage worktrees in local git repos via MCP.",
+  "author": {
+    "name": "Casey Hand",
+    "email": "casey@caseyjhand.com",
+    "url": "https://caseyjhand.com"
+  },
+  "homepage": "https://github.com/cyanheads/git-mcp-server#readme",
+  "repository": "https://github.com/cyanheads/git-mcp-server",
+  "license": "Apache-2.0",
+  "keywords": [
+    "ai-agent",
+    "ai-integration",
+    "automation",
+    "branch",
+    "cherry-pick",
+    "clone",
+    "commit",
+    "devops",
+    "diff",
+    "fetch",
+    "git",
+    "git-tools",
+    "llm-tools",
+    "log",
+    "mcp",
+    "mcp-server",
+    "merge",
+    "model-context-protocol",
+    "pull",
+    "push",
+    "rebase",
+    "remote",
+    "reset",
+    "stash",
+    "status",
+    "tag",
+    "typescript",
+    "version-control",
+    "worktree"
+  ],
+  "mcpServers": {
+    "git-mcp-server": {
+      "command": "npx",
+      "args": ["-y", "@cyanheads/git-mcp-server"],
+      "env": {
+        "MCP_TRANSPORT_TYPE": "stdio"
+      }
+    }
+  }
+}

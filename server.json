@@ -1,7 +1,7 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.cyanheads/git-mcp-server",
-  "description": "Comprehensive Git MCP server enabling native git tools including clone, commit, worktree, & more.",
+  "description": "Clone, commit, diff, branch, rebase, stash, tag, and manage worktrees in local git repos via MCP.",
   "repository": {
     "url": "https://github.com/cyanheads/git-mcp-server",
     "source": "github"
@@ -12,18 +12,8 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/git-mcp-server",
+      "runtimeHint": "npx",
       "version": "2.15.3",
-      "runtimeHint": "bun",
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "run"
-        },
-        {
-          "type": "positional",
-          "value": "start:stdio"
-        }
-      ],
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
@@ -31,12 +21,6 @@
           "format": "string",
           "isRequired": false,
           "default": "info"
-        },
-        {
-          "name": "GIT_BASE_DIR",
-          "description": "Optional absolute path to restrict all git operations to a specific directory tree. Provides security sandboxing for multi-tenant or shared environments.",
-          "format": "string",
-          "isRequired": false
         }
       ],
       "transport": {
@@ -47,19 +31,15 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/git-mcp-server",
+      "runtimeHint": "npx",
       "version": "2.15.3",
-      "runtimeHint": "bun",
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "run"
-        },
-        {
-          "type": "positional",
-          "value": "start:http"
-        }
-      ],
       "environmentVariables": [
+        {
+          "name": "MCP_TRANSPORT_TYPE",
+          "description": "Selects the HTTP transport.",
+          "format": "string",
+          "value": "http"
+        },
         {
           "name": "MCP_HTTP_HOST",
           "description": "The hostname for the HTTP server.",
@@ -72,7 +52,7 @@
           "description": "The port to run the HTTP server on.",
           "format": "string",
           "isRequired": false,
-          "default": "3015"
+          "default": "3010"
         },
         {
           "name": "MCP_HTTP_ENDPOINT_PATH",
@@ -94,19 +74,12 @@
           "format": "string",
           "isRequired": false,
           "default": "info"
-        },
-        {
-          "name": "GIT_BASE_DIR",
-          "description": "Optional absolute path to restrict all git operations to a specific directory tree. Provides security sandboxing for multi-tenant or shared environments.",
-          "format": "string",
-          "isRequired": false
         }
       ],
       "transport": {
         "type": "streamable-http",
-        "url": "http://localhost:3015/mcp"
+        "url": "http://localhost:3010/mcp"
       }
     }
-  ],
-  "mcpName": "io.github.cyanheads/git-mcp-server"
+  ]
 }

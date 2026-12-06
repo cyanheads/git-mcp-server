@@ -10,6 +10,11 @@ ehthumbs.db
 Thumbs.db
 
 # =============================================================================
+# VERSION CONTROL
+# =============================================================================
+.git/
+
+# =============================================================================
 # IDE AND EDITOR FILES
 # =============================================================================
 .idea/
@@ -159,11 +164,9 @@ coverage/
 # =============================================================================
 # ENVIRONMENT & CONFIGURATION
 # =============================================================================
-.env
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+.env*
+.mcpregistry_github_token
+.mcpregistry_registry_token
 .sample-env
 sample.*
 !sample.template.*
@@ -190,3 +193,4 @@ docs/api/
 repomix-output*
 duckdata/
 .claude
+.agents
