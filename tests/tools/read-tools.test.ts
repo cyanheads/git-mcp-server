@@ -8,6 +8,7 @@
  * @module tests/tools/read-tools.test
  */
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
@@ -112,7 +113,7 @@ describe('Read tools (real git)', () => {
       expect(setText).toContain(repo.dir);
       expect(setText).toContain('chore: initial commit');
       expect(setText).toContain('v0.1.0');
-      expect(setText).toContain(`Repository: ${repo.dir} (argument)`);
+      expect(setText).toContain(`**Repository:** \`${repo.dir}\` (argument)`);
 
       // Subsequent tool call can omit path and resolve from session.
       const statusRes = await runToolContract(gitStatusTool, {});
@@ -121,7 +122,7 @@ describe('Read tools (real git)', () => {
         root: repo.dir,
         source: 'session',
       });
-      expect(getText(statusRes.content)).toContain(`Repository: ${repo.dir} (session)`);
+      expect(getText(statusRes.content)).toContain(`**Repository:** \`${repo.dir}\` (session)`);
 
       // Clear session working directory.
       const clearRes = await runToolContract(gitSetWorkingDirTool, { path: null });
@@ -155,6 +156,32 @@ describe('Read tools (real git)', () => {
       expect(nonRepoErr.data?.reason).toBe('not_a_repository');
       expect(getText(nonRepoRes.content)).toContain('not_a_repository');
     });
+
+    it('sets the session repository and reports a failed snapshot part as a snapshot warning', async () => {
+      await fs.writeFile(path.join(repo.dir, '.git', 'index'), 'garbage\n');
+
+      const res = await runToolContract(gitSetWorkingDirTool, { path: repo.dir });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res) as {
+        root: string | null;
+        snapshot?: Record<string, unknown> & { recentCommits: Array<{ subject: string }> };
+        snapshotWarnings?: string[];
+      };
+      expect(sc.root).toBe(repo.dir);
+      expect(sc.snapshot?.recentCommits[0]?.subject).toBe('chore: initial commit');
+      // A failed status read omits every status field rather than reporting a clean tree.
+      expect(Object.keys(sc.snapshot ?? {}).toSorted()).toEqual([
+        'recentCommits',
+        'recentTags',
+        'remotes',
+      ]);
+      expect(sc.snapshotWarnings).toHaveLength(1);
+      expect(sc.snapshotWarnings?.[0]).toMatch(/^Status snapshot failed: /);
+      const text = getText(res.content);
+      expect(text).toContain('**Snapshot warning:** Status snapshot failed: ');
+      expect(text).not.toContain('**Clean:**');
+      expect(text).not.toContain('**Branch:**');
+    });
   });
 
   // ==========================================================================
@@ -173,7 +200,7 @@ describe('Read tools (real git)', () => {
         conflicts: [],
         stashCount: 0,
       });
-      expect(getText(cleanRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(cleanRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Commit a file with spaces, then rename it and stage the rename + add an untracked file.
       await repo.commitFile('old name.txt', 'hello world\nwith spaces\n', 'feat: file with spaces');
@@ -240,8 +267,8 @@ describe('Read tools (real git)', () => {
       expect(sc.nextToolSuggestions.some((s) => s.toolName === 'git_merge')).toBe(true);
 
       const text = getText(res.content);
-      expect(text).toContain('shared.txt');
-      expect(text).toContain('kind=merge');
+      expect(text).toContain('**Conflicts (1):**\n- `both-modified` `shared.txt`');
+      expect(text).toContain('**In-progress operation:** `merge`');
       expect(text).toContain('git_merge');
     });
   });
@@ -275,7 +302,7 @@ describe('Read tools (real git)', () => {
         headTagged: false,
       });
       expect(sc.nextToolSuggestions.some((s) => s.toolName === 'git_diff')).toBe(true);
-      expect(getText(withRepo.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(withRepo.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // createTag: false omits the tag criterion.
       const noTag = await runToolContract(wrapupTool, { path: repo.dir, createTag: false });
@@ -337,6 +364,77 @@ describe('Read tools (real git)', () => {
           data: { variable: 'GIT_WRAPUP_INSTRUCTIONS_PATH' },
         });
       }
+    });
+
+    it('names the path argument when it does not resolve, and declares outside_base_dir', async () => {
+      const wrapupTool = createGitWrapupInstructionsTool(false);
+      const notRepo = await createTempDir('git-mcp-wrapup-notrepo-');
+      extraCleanups.push(notRepo.cleanup);
+
+      const badPath = await runToolContract(wrapupTool, { path: notRepo.dir });
+      expect(badPath.isError).not.toBe(true);
+      const sc = getStructured(badPath) as { diagnostics?: unknown; notice?: string };
+      expect(sc.diagnostics).toBeUndefined();
+      expect(sc.notice).toBe(
+        'The path argument did not resolve to a git repository; diagnostics omitted. Pass the path of an existing repository to include them.',
+      );
+
+      vi.stubEnv('GIT_BASE_DIR', notRepo.dir);
+      resetServerConfig();
+      const outside = await runToolContract(wrapupTool, { path: repo.dir });
+      expect(outside.isError).toBe(true);
+      expect(getErrorData(outside).code).toBe(JsonRpcErrorCode.Forbidden);
+      expect(getErrorData(outside).data?.reason).toBe('outside_base_dir');
+      expect(getErrorData(outside).data?.recovery).toEqual({
+        hint: `Use a path inside GIT_BASE_DIR (${notRepo.dir}); call git_set_working_dir with a repository under it.`,
+      });
+    });
+
+    it('returns diagnostics with headTagged: false in a repository with no commits', async () => {
+      const wrapupTool = createGitWrapupInstructionsTool(false);
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unborn.cleanup);
+
+      const res = await runToolContract(wrapupTool, { path: unborn.dir });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res) as {
+        diagnostics?: Record<string, unknown>;
+        guidance: string;
+        snapshotWarnings?: string[];
+      };
+      expect(sc.guidance).toContain('# Git Wrap-up');
+      expect(sc.diagnostics).toMatchObject({
+        branch: 'main',
+        isClean: true,
+        headTagged: false,
+        recentCommits: [],
+        recentTags: [],
+      });
+      expect(sc.snapshotWarnings).toBeUndefined();
+      expect(getText(res.content)).toContain('**HEAD tagged:** false');
+    });
+
+    it('omits status diagnostics and their suggestions when the status read fails', async () => {
+      const wrapupTool = createGitWrapupInstructionsTool(false);
+      await fs.writeFile(path.join(repo.dir, '.git', 'index'), 'garbage\n');
+
+      const res = await runToolContract(wrapupTool, { path: repo.dir });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res) as {
+        diagnostics?: Record<string, unknown>;
+        nextToolSuggestions: unknown[];
+        snapshotWarnings?: string[];
+      };
+      expect(Object.keys(sc.diagnostics ?? {}).toSorted()).toEqual([
+        'headTagged',
+        'recentCommits',
+        'recentTags',
+      ]);
+      expect(sc.nextToolSuggestions).toEqual([]);
+      expect(sc.snapshotWarnings?.[0]).toMatch(/^Status snapshot failed: /);
+      const text = getText(res.content);
+      expect(text).toContain('**HEAD tagged:** false');
+      expect(text).not.toContain('**Clean:**');
     });
   });
 
@@ -454,14 +552,93 @@ describe('Read tools (real git)', () => {
       expect(truncSc.truncated).toBe(true);
       const truncatedFiles = truncSc.truncatedFiles as string[] | undefined;
       expect(truncatedFiles && truncatedFiles.length > 0).toBe(true);
-      expect(getText(truncRes.content)).toContain('Truncated files');
-      expect(getText(truncRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(truncRes.content)).toContain(
+        `**Truncated files (${truncatedFiles?.length}):**`,
+      );
+      expect(getText(truncRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // 7) head without base fails with head_requires_base.
       const errRes = await runToolContract(gitDiffTool, { path: repo.dir, head: 'feature' });
       expect(errRes.isError).toBe(true);
       expect(getErrorData(errRes).data?.reason).toBe('head_requires_base');
       expect(getText(errRes.content)).toContain('head_requires_base');
+    });
+
+    it('names the untracked file cap, not maxBytes, when more than 200 untracked files are listed', async () => {
+      for (let i = 0; i < 201; i += 1) {
+        await repo.writeFile(`u-${String(i).padStart(3, '0')}.txt`, 'x\n');
+      }
+
+      const res = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        includeUntracked: true,
+        detail: 'files',
+      });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res);
+      const notice =
+        'Diffed the first 200 untracked files; truncatedFiles lists the remaining 1 without line counts or hunks. Call git_diff with paths to diff them.';
+      expect(sc.truncatedFiles).toEqual(['u-200.txt']);
+      expect(sc.truncated).toBeUndefined();
+      expect(sc.notice).toBe(notice);
+      expect(getText(res.content)).toContain(notice);
+    });
+
+    it('budgets an untracked symlink by its link text, not the size of the file it points to', async () => {
+      await repo.commitFile(
+        'big-target.txt',
+        `${'t'.repeat(99)}\n`.repeat(50),
+        'chore: add big target',
+      );
+      await fs.symlink('big-target.txt', path.join(repo.dir, 'link-to-big'));
+
+      const res = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        includeUntracked: true,
+        maxBytes: 1024,
+      });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res);
+      expect(sc.files).toEqual([
+        { path: 'link-to-big', change: 'added', insertions: 1, deletions: 0, binary: false },
+      ]);
+      expect(sc.patch).toContain('+++ b/link-to-big\n@@ -0,0 +1 @@\n+big-target.txt\n');
+      expect(sc.truncated).toBeUndefined();
+    });
+
+    it('points output_limit_exceeded at paths and detail: "files", which avoid the patch read', async () => {
+      await repo.commitFile('huge.txt', `${'h'.repeat(1023)}\n`.repeat(1100), 'chore: add huge');
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+
+      const patchRes = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'HEAD~1',
+        head: 'HEAD',
+        maxBytes: 1024,
+      });
+      expect(patchRes.isError).toBe(true);
+      expect(getErrorData(patchRes).data).toMatchObject({
+        reason: 'output_limit_exceeded',
+        maxBufferBytes: 1_048_576,
+        recovery: {
+          hint: 'Narrow the diff with paths, or use detail: "files" to list changed files without hunks.',
+        },
+      });
+      // The message states the overflow; the advice is the declared recovery alone.
+      expect(getErrorData(patchRes).message).toBe(
+        'git diff output exceeded the 1 MB output buffer (1048576 bytes).',
+      );
+      expect(getText(patchRes.content)).not.toContain('maxBytes');
+
+      const filesRes = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'HEAD~1',
+        head: 'HEAD',
+        detail: 'files',
+      });
+      expect(filesRes.isError).not.toBe(true);
+      expect(getStructured(filesRes).totals).toEqual({ files: 1, insertions: 1100, deletions: 0 });
     });
   });
 
@@ -603,7 +780,7 @@ describe('Read tools (real git)', () => {
       expect(p2Commits).toHaveLength(2);
       expect(p2Commits[0]?.hash).not.toBe(p1Commits[0]?.hash);
       expect(p2Commits[0]?.hash).not.toBe(p1Commits[1]?.hash);
-      expect(getText(page1.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(page1.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Error: follow_requires_single_path
       const badFollow = await runToolContract(gitLogTool, { path: repo.dir, follow: true });
@@ -627,6 +804,286 @@ describe('Read tools (real git)', () => {
       const emptySc = getStructured(emptyRes);
       expect(emptySc.commits).toEqual([]);
       expect(emptySc.notice).toContain('No commits matched');
+    });
+
+    const subjects = (result: ContractResult): string[] =>
+      ((getStructured(result).commits as Array<{ subject: string }>) ?? []).map((c) => c.subject);
+
+    it('returns an empty history on an unborn HEAD whether revision is omitted or "HEAD"', async () => {
+      const unborn = await createTempGitRepo({ initialCommit: false });
+      extraCleanups.push(unborn.cleanup);
+
+      for (const input of [{ path: unborn.dir }, { path: unborn.dir, revision: 'HEAD' }]) {
+        const res = await runToolContract(gitLogTool, input);
+        expect(res.isError).not.toBe(true);
+        expect(getStructured(res)).toMatchObject({
+          commits: [],
+          notice: 'Repository has no commits yet.',
+        });
+      }
+
+      const missing = await runToolContract(gitLogTool, { path: unborn.dir, revision: 'main~1' });
+      expect(getErrorData(missing).data).toMatchObject({ reason: 'ref_not_found', ref: 'main~1' });
+    });
+
+    it('resolves two- and three-dot ranges, reports the missing side, and pages a range by cursor', async () => {
+      repo.git(['checkout', '-b', 'side']);
+      await repo.commitFile('s1.txt', '1\n', 'feat: side one');
+      await repo.commitFile('s2.txt', '2\n', 'feat: side two');
+      await repo.commitFile('s3.txt', '3\n', 'feat: side three');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('m1.txt', '1\n', 'feat: main one');
+
+      const twoDot = await runToolContract(gitLogTool, { path: repo.dir, revision: 'main..side' });
+      expect(subjects(twoDot)).toEqual(['feat: side three', 'feat: side two', 'feat: side one']);
+
+      const threeDot = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'main...side',
+      });
+      expect(subjects(threeDot).toSorted()).toEqual([
+        'feat: main one',
+        'feat: side one',
+        'feat: side three',
+        'feat: side two',
+      ]);
+
+      // An omitted side means HEAD (main here).
+      const openRight = await runToolContract(gitLogTool, { path: repo.dir, revision: 'side..' });
+      expect(subjects(openRight)).toEqual(['feat: main one']);
+
+      const page1 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'main..side',
+        limit: 2,
+      });
+      expect(subjects(page1)).toEqual(['feat: side three', 'feat: side two']);
+      const page2 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'main..side',
+        limit: 2,
+        cursor: getStructured(page1).nextCursor as string,
+      });
+      expect(subjects(page2)).toEqual(['feat: side one']);
+      expect(getStructured(page2).nextCursor).toBeUndefined();
+
+      const badLeft = await runToolContract(gitLogTool, { path: repo.dir, revision: 'gone..side' });
+      expect(getErrorData(badLeft).data).toMatchObject({ reason: 'ref_not_found', ref: 'gone' });
+      const badRight = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'main..gone',
+      });
+      expect(getErrorData(badRight).data).toMatchObject({ reason: 'ref_not_found', ref: 'gone' });
+      const bothBad = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'left..right',
+      });
+      expect(getErrorData(bothBad).data).toMatchObject({ reason: 'ref_not_found', ref: 'left' });
+
+      const staleCursor = Buffer.from(JSON.stringify({ tip: '0'.repeat(40), offset: 2 })).toString(
+        'base64url',
+      );
+      const stale = await runToolContract(gitLogTool, { path: repo.dir, cursor: staleCursor });
+      expect(getErrorData(stale).data?.reason).toBe('invalid_cursor');
+    });
+
+    it('suggests follow in the zero-result notice only when exactly one path is given', async () => {
+      const single = await runToolContract(gitLogTool, { path: repo.dir, paths: ['gone.txt'] });
+      expect(getStructured(single).notice).toBe(
+        'No commits matched paths=[gone.txt]. Hints: if the file was renamed, set follow: true.',
+      );
+
+      const multi = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        paths: ['gone-a.txt', 'gone-b.txt'],
+      });
+      expect(getStructured(multi).notice).toBe(
+        'No commits matched paths=[gone-a.txt, gone-b.txt].',
+      );
+    });
+
+    it('echoes the applied filters in structuredContent and an Applied filters trailer', async () => {
+      const res = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        paths: ['README.md'],
+        author: 'Test',
+        pickaxe: 'Test Repo',
+        pickaxeRegex: true,
+        noMerges: true,
+      });
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res).appliedFilters).toEqual({
+        revision: 'HEAD',
+        detail: 'summary',
+        limit: 20,
+        paths: ['README.md'],
+        author: 'Test',
+        pickaxe: 'Test Repo',
+        pickaxeRegex: true,
+        noMerges: true,
+      });
+      expect(getText(res.content)).toContain(
+        '**Applied filters:** revision: `HEAD`, detail: summary, limit: 20, paths: `README.md`, author: `Test`, pickaxe: `Test Repo` (regex), noMerges: true',
+      );
+    });
+
+    type StatEntry = { path: string; from?: string; change: string };
+    const statOf = (result: ContractResult, index: number): StatEntry[] =>
+      ((getStructured(result).commits as Array<{ stat?: StatEntry[] }>)[index]?.stat ?? []).map(
+        ({ path: p, from, change }) => ({
+          path: p,
+          ...(from !== undefined ? { from } : {}),
+          change,
+        }),
+      );
+
+    it('labels stat entries added, deleted, renamed, or modified, including a followed file', async () => {
+      await repo.commitFile('old.txt', 'old\n', 'feat: add old');
+      await repo.writeFile('README.md', '# Changed\n');
+      await repo.writeFile('new.txt', 'new\n');
+      repo.git(['rm', '-q', 'old.txt']);
+      repo.git(['add', 'README.md', 'new.txt']);
+      repo.git(['commit', '-m', 'chore: mixed changes']);
+      repo.git(['mv', 'new.txt', 'moved.txt']);
+      repo.git(['commit', '-m', 'refactor: move new']);
+
+      const res = await runToolContract(gitLogTool, { path: repo.dir, detail: 'stat', limit: 2 });
+      expect(statOf(res, 0)).toEqual([{ path: 'moved.txt', from: 'new.txt', change: 'renamed' }]);
+      expect(statOf(res, 1)).toEqual([
+        { path: 'README.md', change: 'modified' },
+        { path: 'new.txt', change: 'added' },
+        { path: 'old.txt', change: 'deleted' },
+      ]);
+
+      const followed = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        paths: ['moved.txt'],
+        follow: true,
+        detail: 'stat',
+      });
+      expect(statOf(followed, 1)).toEqual([{ path: 'new.txt', change: 'added' }]);
+    });
+
+    it('holds both ends of a range still when its left side moves between pages', async () => {
+      repo.git(['branch', 'base']);
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('s1.txt', '1\n', 'feat: side one');
+      await repo.commitFile('s2.txt', '2\n', 'feat: side two');
+      await repo.commitFile('s3.txt', '3\n', 'feat: side three');
+
+      const page1 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'base..side',
+        limit: 2,
+      });
+      expect(subjects(page1)).toEqual(['feat: side three', 'feat: side two']);
+
+      repo.git(['branch', '-f', 'base', 'side~1']);
+      const page2 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'base..side',
+        limit: 2,
+        cursor: getStructured(page1).nextCursor as string,
+      });
+      expect(subjects(page2)).toEqual(['feat: side one']);
+
+      const staleBase = Buffer.from(
+        JSON.stringify({
+          tip: repo.git(['rev-parse', 'side']).trim(),
+          offset: 2,
+          base: { sha: '0'.repeat(40), op: '..' },
+        }),
+      ).toString('base64url');
+      const stale = await runToolContract(gitLogTool, { path: repo.dir, cursor: staleBase });
+      expect(getErrorData(stale).data?.reason).toBe('invalid_cursor');
+    });
+
+    it('reads an SSH signature git cannot check without allowedSignersFile as no-trust-config', async () => {
+      const keyDir = await createTempDir('git-mcp-sshkey-');
+      extraCleanups.push(keyDir.cleanup);
+      const keyPath = path.join(keyDir.dir, 'id_ed25519');
+      execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-q', '-f', keyPath], {
+        stdio: 'pipe',
+      });
+      repo.git(['config', 'gpg.format', 'ssh']);
+      repo.git(['config', 'user.signingkey', keyPath]);
+      await repo.writeFile('signed.txt', 'signed\n');
+      repo.git(['add', 'signed.txt']);
+      repo.git(['commit', '-S', '-m', 'feat: ssh signed']);
+      await repo.commitFile('plain.txt', 'plain\n', 'feat: unsigned');
+
+      const expected = {
+        status: 'no-trust-config',
+        format: 'ssh',
+        detail:
+          'error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification',
+      };
+      const log = await runToolContract(gitLogTool, { path: repo.dir, verifySignatures: true });
+      const signatures = (getStructured(log).commits as Array<{ signature?: unknown }>).map(
+        (c) => c.signature,
+      );
+      expect(signatures).toEqual([{ status: 'unsigned' }, expected, { status: 'unsigned' }]);
+
+      const show = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: 'HEAD~1',
+        detail: 'stat',
+        verifySignature: true,
+      });
+      expect(getStructured(show).signature).toEqual(expected);
+    });
+
+    it('rejects an invalid regex as invalid_pattern and a path outside the repository as outside_repository', async () => {
+      for (const input of [
+        { grep: '(' },
+        { author: '(' },
+        { pickaxe: '(', pickaxeRegex: true },
+        { pickaxe: '(?i)test', pickaxeRegex: true },
+      ]) {
+        const res = await runToolContract(gitLogTool, { path: repo.dir, ...input });
+        expect(getErrorData(res), JSON.stringify(input)).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_pattern',
+            recovery: {
+              hint: 'Fix the regular expression the error message quotes (backslash-escape metacharacters to match them literally), or set pickaxeRegex: false to search pickaxe as plain text.',
+            },
+          },
+        });
+      }
+
+      const outside = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        paths: ['../elsewhere'],
+      });
+      expect(getErrorData(outside)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: {
+          reason: 'outside_repository',
+          recovery: {
+            hint: 'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+          },
+        },
+      });
+    });
+
+    it('matches author as an extended regex with or without grep, and suggests a pickaxe pattern git compiles', async () => {
+      const alternation = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        author: '(Test|Nobody) User',
+      });
+      expect(subjects(alternation)).toEqual(['chore: initial commit']);
+
+      const caseMiss = await runToolContract(gitLogTool, { path: repo.dir, pickaxe: 'test repo' });
+      expect(getStructured(caseMiss).notice).toBe(
+        'No commits matched pickaxe=test repo. Hints: pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes.',
+      );
+      const classes = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        pickaxe: '[Tt]est [Rr]epo',
+        pickaxeRegex: true,
+      });
+      expect(subjects(classes)).toEqual(['chore: initial commit']);
     });
   });
 
@@ -655,7 +1112,7 @@ describe('Read tools (real git)', () => {
       expect(commitStatSc.patch).toBeUndefined();
       expect(((commitStatSc.files as Array<{ path: string }>) ?? [])[0]?.path).toBe('notes.md');
       expect(getText(commitStat.content)).toContain('feat: add notes');
-      expect(getText(commitStat.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(commitStat.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Commit with patch
       const commitPatch = await runToolContract(gitShowTool, {
@@ -726,6 +1183,143 @@ describe('Read tools (real git)', () => {
       expect(missingRef.isError).toBe(true);
       expect(getErrorData(missingRef).data?.reason).toBe('ref_not_found');
     });
+
+    it('reports ref_not_found, not an internal error, for an object this repository does not hold', async () => {
+      const missing = 'a'.repeat(40);
+      repo.git(['update-index', '--add', '--cacheinfo', `160000,${missing},vendor/sub`]);
+      repo.git(['commit', '-m', 'chore: add submodule gitlink']);
+
+      const gitlink = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'vendor/sub',
+      });
+      expect(gitlink.isError).toBe(true);
+      expect(getErrorData(gitlink)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        message: `"HEAD:vendor/sub" resolves to object ${missing}, which is not in this repository: it may be a submodule commit or a commit not fetched yet.`,
+        data: { reason: 'ref_not_found', ref: 'HEAD:vendor/sub' },
+      });
+
+      const unfetched = await runToolContract(gitShowTool, { path: repo.dir, ref: 'b'.repeat(40) });
+      expect(getErrorData(unfetched)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found' },
+      });
+    });
+
+    it('reads a merge commit against its first parent in both files and patch', async () => {
+      repo.git(['switch', '-c', 'side']);
+      await repo.commitFile('side.txt', 'side\n', 'feat: side');
+      repo.git(['switch', 'main']);
+      await repo.commitFile('main.txt', 'main\n', 'feat: main');
+      repo.git(['merge', '--no-ff', '--no-edit', 'side']);
+
+      const res = await runToolContract(gitShowTool, { path: repo.dir });
+      const sc = getStructured(res);
+      expect(sc.files).toEqual([
+        { path: 'side.txt', change: 'added', insertions: 1, deletions: 0, binary: false },
+      ]);
+      expect(sc.patch).toContain('diff --git a/side.txt b/side.txt\nnew file mode 100644\n');
+      expect(sc.patch).toContain('\n+side\n');
+    });
+
+    it('keeps files and patches intact when log.showSignature is set and commits are SSH-signed', async () => {
+      const keyDir = await createTempDir('git-mcp-sshkey-');
+      extraCleanups.push(keyDir.cleanup);
+      const keyPath = path.join(keyDir.dir, 'id_ed25519');
+      execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', '', '-q', '-f', keyPath], {
+        stdio: 'pipe',
+      });
+      repo.git(['config', 'gpg.format', 'ssh']);
+      repo.git(['config', 'user.signingkey', keyPath]);
+      repo.git(['config', 'log.showSignature', 'true']);
+      for (const name of ['one', 'two']) {
+        await repo.writeFile(`${name}.txt`, `${name}\n`);
+        repo.git(['add', `${name}.txt`]);
+        repo.git(['commit', '-S', '-m', `feat: ${name}`]);
+      }
+
+      const show = await runToolContract(gitShowTool, { path: repo.dir, detail: 'stat' });
+      expect(getStructured(show)).toMatchObject({
+        type: 'commit',
+        commit: { subject: 'feat: two' },
+      });
+      expect(getStructured(show).files).toEqual([
+        { path: 'two.txt', change: 'added', insertions: 1, deletions: 0, binary: false },
+      ]);
+
+      const log = await runToolContract(gitLogTool, { path: repo.dir, detail: 'patch', limit: 2 });
+      const commits = getStructured(log).commits as Array<{ subject: string; patch?: string }>;
+      expect(commits.map((c) => c.subject)).toEqual(['feat: two', 'feat: one']);
+      expect(commits[0]?.patch?.endsWith('\n+two\n')).toBe(true);
+      expect(commits[1]?.patch?.endsWith('\n+one\n')).toBe(true);
+      expect(JSON.stringify(log.structuredContent)).not.toContain('No signature');
+
+      const reflog = await runToolContract(gitReflogTool, { path: repo.dir, limit: 2 });
+      const entries = getStructured(reflog).entries as Array<{ hash: string; selector: string }>;
+      expect(entries.map((e) => e.selector)).toEqual(['HEAD@{0}', 'HEAD@{1}']);
+      expect(entries[0]?.hash).toBe(repo.git(['rev-parse', 'HEAD']).trim());
+      expect(JSON.stringify(reflog.structuredContent)).not.toContain('No signature');
+    });
+
+    it('stops offering a larger maxBytes at its ceiling, and shows the start of a blob larger than the output buffer', async () => {
+      await repo.commitFile('large.txt', `${'l'.repeat(1023)}\n`.repeat(1100), 'chore: add large');
+
+      const atCeiling = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'large.txt',
+        maxBytes: 1_048_576,
+      });
+      expect(atCeiling.isError).not.toBe(true);
+      expect(getStructured(atCeiling)).toMatchObject({
+        type: 'blob',
+        size: 1_126_400,
+        truncated: true,
+        shown: 1_048_576,
+        cap: 1_048_576,
+        notice:
+          'File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; git_show cannot return the rest.',
+      });
+
+      // 1,126,400 bytes is over the 1 MB buffer, which a read of the whole blob would exceed.
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+      const overBuffer = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'large.txt',
+        maxBytes: 1024,
+      });
+      expect(overBuffer.isError).not.toBe(true);
+      expect(getStructured(overBuffer)).toMatchObject({
+        type: 'blob',
+        binary: false,
+        size: 1_126_400,
+        content: `${'l'.repeat(1023)}\n`,
+        truncated: true,
+        shown: 1024,
+        cap: 1024,
+        notice:
+          'File content exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more.',
+      });
+    });
+
+    it('stops reading a blob past maxBytes without splitting a multi-byte character', async () => {
+      // 10,000 bytes of two-byte characters; byte 9001 falls inside the 4501st.
+      await repo.commitFile('accents.txt', 'é'.repeat(5000), 'feat: accents');
+
+      const res = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'accents.txt',
+        maxBytes: 9001,
+      });
+      expect(getStructured(res)).toMatchObject({
+        size: 10_000,
+        content: 'é'.repeat(4500),
+        truncated: true,
+        shown: 9000,
+        cap: 9001,
+      });
+    });
   });
 
   // ==========================================================================
@@ -750,7 +1344,7 @@ describe('Read tools (real git)', () => {
       expect(lines.map((l) => l.line)).toEqual([3, 4, 5]);
       expect(lines[0]?.content).toBe('line 3');
       expect(getText(rangeRes.content)).toContain('lines 3–5');
-      expect(getText(rangeRes.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(rangeRes.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Limit truncation when range is omitted
       const limitRes = await runToolContract(gitBlameTool, {
@@ -785,6 +1379,73 @@ describe('Read tools (real git)', () => {
       expect(missingFile.isError).toBe(true);
       expect(getErrorData(missingFile).data?.reason).toBe('file_not_found');
     });
+
+    it('reports file_not_found for a directory path at a revision', async () => {
+      await repo.commitFile('src/a.txt', 'a\n', 'feat: add src');
+
+      const res = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'src',
+        revision: 'HEAD',
+      });
+      expect(res.isError).toBe(true);
+      expect(getErrorData(res)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'file_not_found', filePath: 'src', revision: 'HEAD' },
+      });
+    });
+
+    it('separates a file over the output buffer from blame output that overflows it', async () => {
+      await repo.commitFile('huge.txt', `${'h'.repeat(1023)}\n`.repeat(1100), 'chore: add huge');
+      // ~60 KB of short lines whose porcelain blame (a header line per line) passes 1 MB.
+      await repo.commitFile('many.txt', 'x\n'.repeat(30_000), 'chore: add many lines');
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+      const hint =
+        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine range, or without a range a smaller limit.';
+
+      const workingTree = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 1,
+        endLine: 3,
+      });
+      expect(getErrorData(workingTree)).toMatchObject({
+        message:
+          'File "huge.txt" (1126400 bytes) exceeds the 1048576-byte output buffer limit, so it cannot be blamed at any line range.',
+        data: { reason: 'output_limit_exceeded', sizeBytes: 1_126_400, recovery: { hint } },
+      });
+
+      const atRevision = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 1,
+        endLine: 3,
+        revision: 'HEAD',
+      });
+      expect(getErrorData(atRevision)).toMatchObject({
+        message: 'git cat-file output exceeded the 1 MB output buffer (1048576 bytes).',
+        data: { reason: 'output_limit_exceeded', subcommand: 'cat-file', recovery: { hint } },
+      });
+
+      const wide = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'many.txt',
+        startLine: 1,
+        endLine: 30_000,
+      });
+      expect(getErrorData(wide)).toMatchObject({
+        message: 'git blame output exceeded the 1 MB output buffer (1048576 bytes).',
+        data: { reason: 'output_limit_exceeded', subcommand: 'blame', recovery: { hint } },
+      });
+      const narrow = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'many.txt',
+        startLine: 1,
+        endLine: 100,
+      });
+      expect(narrow.isError).not.toBe(true);
+    });
   });
 
   // ==========================================================================
@@ -805,7 +1466,7 @@ describe('Read tools (real git)', () => {
       expect(entries1[0]?.selector).toBe('HEAD@{0}');
       expect(p1Sc.nextCursor).toBeTruthy();
       expect(getText(page1.content)).toContain('HEAD@{0}');
-      expect(getText(page1.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(page1.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       const page2 = await runToolContract(gitReflogTool, {
         path: repo.dir,
@@ -823,6 +1484,41 @@ describe('Read tools (real git)', () => {
       });
       expect(missingRef.isError).toBe(true);
       expect(getErrorData(missingRef).data?.reason).toBe('ref_not_found');
+    });
+
+    it('returns an empty page with a notice for a ref that has no reflog', async () => {
+      repo.git(['tag', 'v-light']);
+      const res = await runToolContract(gitReflogTool, { path: repo.dir, ref: 'v-light' });
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res)).toMatchObject({
+        entries: [],
+        notice: 'No reflog entries recorded for v-light.',
+      });
+      expect(getText(res.content)).toContain('No reflog entries returned.');
+    });
+
+    it('dates each entry by when the ref moved, not by the commit it moved to', async () => {
+      await repo.writeFile('old.txt', 'old\n');
+      repo.git(['add', 'old.txt']);
+      repo.git(['commit', '--no-gpg-sign', '-m', 'feat: old'], {
+        GIT_COMMITTER_DATE: '2020-01-01T00:00:00Z',
+      });
+      await repo.commitFile('new.txt', 'new\n', 'feat: new');
+      repo.git(['reset', '--hard', 'HEAD~1'], { GIT_COMMITTER_DATE: '2024-06-01T12:00:00Z' });
+
+      const page1 = await runToolContract(gitReflogTool, { path: repo.dir, limit: 1 });
+      expect(getStructured(page1).entries).toMatchObject([
+        { selector: 'HEAD@{0}', action: 'reset', date: '2024-06-01T12:00:00Z' },
+      ]);
+
+      const page2 = await runToolContract(gitReflogTool, {
+        path: repo.dir,
+        limit: 1,
+        cursor: getStructured(page1).nextCursor as string,
+      });
+      expect(getStructured(page2).entries).toMatchObject([
+        { selector: 'HEAD@{1}', action: 'commit', message: 'feat: new' },
+      ]);
     });
   });
 
@@ -875,7 +1571,7 @@ describe('Read tools (real git)', () => {
       expect(branchNames).toContain('main');
       expect(branchNames).toContain('release/1.0');
       expect(branchNames).toContain('origin/main');
-      expect(getText(allBranches.content)).toContain(`Repository: ${repo.dir}`);
+      expect(getText(allBranches.content)).toContain(`**Repository:** \`${repo.dir}\``);
 
       const remoteOnly = await runToolContract(gitListRefsTool, {
         path: repo.dir,
@@ -968,6 +1664,84 @@ describe('Read tools (real git)', () => {
       expect(badCombo.isError).toBe(true);
       expect(getErrorData(badCombo).data?.reason).toBe('invalid_combination');
     });
+
+    it('pages a listing by cursor with truncation disclosure and rejects a malformed cursor', async () => {
+      repo.git(['branch', 'b-one']);
+      repo.git(['branch', 'b-two']);
+
+      const page1 = await runToolContract(gitListRefsTool, { path: repo.dir, limit: 2 });
+      const sc1 = getStructured(page1);
+      expect((sc1.branches as Array<{ name: string }>).map((b) => b.name)).toEqual([
+        'b-one',
+        'b-two',
+      ]);
+      expect(sc1).toMatchObject({ totalCount: 3, truncated: true, shown: 2, cap: 2 });
+      expect(sc1.notice).toBe('Showing 2 of 3 branches; pass nextCursor to read the next page.');
+
+      const page2 = await runToolContract(gitListRefsTool, {
+        path: repo.dir,
+        limit: 2,
+        cursor: sc1.nextCursor as string,
+      });
+      const sc2 = getStructured(page2);
+      expect((sc2.branches as Array<{ name: string }>).map((b) => b.name)).toEqual(['main']);
+      expect(sc2.totalCount).toBe(3);
+      expect(sc2.truncated).toBeUndefined();
+      expect(sc2.nextCursor).toBeUndefined();
+
+      const bad = await runToolContract(gitListRefsTool, {
+        path: repo.dir,
+        cursor: 'not-a-cursor',
+      });
+      expect(getErrorData(bad).data?.reason).toBe('invalid_cursor');
+    });
+
+    it('explains empty listings per kind and rejects unresolvable filter refs', async () => {
+      const notices: Array<[Record<string, unknown>, string | undefined]> = [
+        [{ kind: 'tags', pattern: 'nope*' }, 'No tags matched the filter; drop it to list all.'],
+        [{ kind: 'remotes' }, 'No remotes are configured in this repository.'],
+        [
+          { kind: 'recovery', tool: 'git_reset' },
+          'No recovery captures matched tool "git_reset"; drop the tool filter to list all.',
+        ],
+        [{ kind: 'branches', scope: 'remote' }, undefined],
+      ];
+      for (const [input, notice] of notices) {
+        const res = await runToolContract(gitListRefsTool, { path: repo.dir, ...input });
+        expect(res.isError).not.toBe(true);
+        expect(getStructured(res)).toMatchObject({ totalCount: 0 });
+        expect(getStructured(res).notice).toBe(notice);
+      }
+
+      for (const input of [
+        { kind: 'branches', contains: 'no-such-ref' },
+        { kind: 'tags', pointsAt: 'no-such-ref' },
+      ] as const) {
+        const res = await runToolContract(gitListRefsTool, { path: repo.dir, ...input });
+        expect(getErrorData(res).data).toMatchObject({
+          reason: 'ref_not_found',
+          ref: 'no-such-ref',
+        });
+      }
+    });
+
+    it('names the filters that narrow git output in the output_limit_exceeded recovery hint', async () => {
+      const msgDir = await createTempDir('git-mcp-big-tag-');
+      extraCleanups.push(msgDir.cleanup);
+      const msgFile = path.join(msgDir.dir, 'msg.txt');
+      await fs.writeFile(msgFile, `big tag\n\n${'x'.repeat(1_200_000)}\n`, 'utf8');
+      repo.git(['tag', '-a', 'v-big', '-F', msgFile]);
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+
+      const res = await runToolContract(gitListRefsTool, { path: repo.dir, kind: 'tags' });
+      expect(getErrorData(res).data).toMatchObject({
+        reason: 'output_limit_exceeded',
+        recovery: {
+          hint: 'Narrow the listing with scope, merged, notMerged, contains, or pointsAt; pattern and limit filter only after git lists every ref.',
+        },
+      });
+    });
   });
 
   // ==========================================================================
@@ -1030,7 +1804,7 @@ describe('Read tools (real git)', () => {
 
       const text = getText(res.content);
       expect(text).toContain('feat!: breaking api change');
-      expect(text).toContain(`Repository: ${repo.dir}`);
+      expect(text).toContain(`**Repository:** \`${repo.dir}\``);
 
       // Invalid sinceTag -> ref_not_found
       const badTag = await runToolContract(gitChangelogAnalyzeTool, {
@@ -1040,6 +1814,39 @@ describe('Read tools (real git)', () => {
       });
       expect(badTag.isError).toBe(true);
       expect(getErrorData(badTag).data?.reason).toBe('ref_not_found');
+    });
+
+    it('reports a detached HEAD, caps commits at maxCommits, and points a bad branch at the branch listing', async () => {
+      await repo.commitFile('a.txt', 'a\n', 'feat: a');
+      repo.git(['checkout', '--detach', 'HEAD']);
+
+      const res = await runToolContract(gitChangelogAnalyzeTool, {
+        path: repo.dir,
+        reviewTypes: ['quality'],
+        maxCommits: 1,
+      });
+      expect(res.isError).not.toBe(true);
+      const sc = getStructured(res);
+      expect(sc.branch).toBeNull();
+      expect((sc.commits as Array<{ subject: string }>).map((c) => c.subject)).toEqual(['feat: a']);
+      expect(sc).toMatchObject({ commitsTruncated: true, truncated: true, shown: 1, cap: 1 });
+      expect(sc.notice).toBe(
+        'Commits capped at maxCommits=1; raise maxCommits or pass sinceTag to inspect more.',
+      );
+      expect(getText(res.content)).toContain('**Branch:** (detached HEAD)');
+
+      const badBranch = await runToolContract(gitChangelogAnalyzeTool, {
+        path: repo.dir,
+        reviewTypes: ['gaps'],
+        branch: 'no-such-branch',
+      });
+      expect(getErrorData(badBranch).data).toMatchObject({
+        reason: 'ref_not_found',
+        ref: 'no-such-branch',
+      });
+      expect(getErrorData(badBranch).data?.recovery).toMatchObject({
+        hint: expect.stringContaining('git_list_refs { kind: "branches" } for branch'),
+      });
     });
   });
 });

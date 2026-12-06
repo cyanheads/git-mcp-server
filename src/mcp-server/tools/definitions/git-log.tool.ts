@@ -1,31 +1,39 @@
 /**
  * @fileoverview `git_log` tool — commit history with revision ranges, path
  * filtering, rename tracking, author/grep/pickaxe search, signature
- * verification, and tip-anchored cursor pagination.
+ * verification, and cursor pagination pinned to the commits the first page resolved.
  * @module mcp-server/tools/definitions/git-log
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { logRepository } from '@/services/git/operations/read-ops.js';
+import { logRepository } from '@/services/git/operations/read/log-repository.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitIdentityLines, renderRefsSuffix, renderSignature } from '../format/commits.js';
+import { renderFileStatList } from '../format/diff-file-stats.js';
 import {
   blockquoteLines,
-  CommitPersonSchema,
-  DiffFileStatSchema,
   fenceCodeBlock,
   inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
+  safeCodeSpan,
+} from '../format/markdown-safety.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  SignatureSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import {
+  CommitPersonSchema,
+  DiffFileStatSchema,
+  SignatureSchema,
+} from '../schemas/output-schemas.js';
 
 const LogCommitOutputSchema = z
   .object({
@@ -45,7 +53,7 @@ const LogCommitOutputSchema = z
     stat: z
       .array(DiffFileStatSchema)
       .optional()
-      .describe('Per-file numstat entries when detail is "stat".'),
+      .describe('Per-file line counts and change kinds when detail is "stat".'),
     patch: z.string().optional().describe('Unified commit diff when detail is "patch".'),
     signature: SignatureSchema.optional().describe(
       'Cryptographic signature verification result when verifySignatures is true.',
@@ -82,7 +90,7 @@ const NOT_A_REPO_RECOVERY = isReadOnlyMode()
 export const gitLogTool = tool('git_log', {
   title: 'Git Log',
   description:
-    'Inspect commit history with revision ranges, path and rename filtering, author/message/pickaxe search, date bounds, optional file stats or patches, optional signature verification, and tip-anchored cursor pagination. Output size is governed by limit and detail.',
+    'Inspect commit history with revision ranges, path and rename filtering, author/message/pickaxe search, date bounds, optional file stats or patches, optional signature verification, and cursor pagination that holds still while branches move. Output size is governed by limit and detail.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -107,7 +115,7 @@ export const gitLogTool = tool('git_log', {
         'Track history across file renames (--follow). Requires exactly one entry in paths.',
       ),
     author: optionalNonBlank(z.string().trim().min(1)).describe(
-      'Filter commits whose author name or email matches this substring or regex.',
+      'Filter commits whose author name or email matches this substring or extended regular expression.',
     ),
     grep: optionalNonBlank(z.string().trim().min(1)).describe(
       'Filter commits whose message matches this extended regular expression.',
@@ -134,7 +142,7 @@ export const gitLogTool = tool('git_log', {
       .enum(['summary', 'stat', 'patch'])
       .default('summary')
       .describe(
-        'Commit detail level: "summary" (metadata only), "stat" (per-file line counts), or "patch" (full diffs).',
+        'Commit detail level: "summary" (metadata only), "stat" (per-file line counts and change kinds), or "patch" (full diffs). A merge commit carries no stat or patch unless firstParent is true (git 2.31+); git_show reads any merge against its first parent.',
       ),
     verifySignatures: z
       .boolean()
@@ -142,7 +150,7 @@ export const gitLogTool = tool('git_log', {
       .describe('Verify GPG/SSH signatures on each commit (slower).'),
     limit: positiveIntSchema(500).default(20).describe('Maximum commits per page (1–500).'),
     cursor: optionalNonBlank(z.string().trim().min(1).max(512)).describe(
-      'Opaque pagination cursor from a previous nextCursor response. Anchored to the original tip SHA.',
+      'Opaque pagination cursor from a previous nextCursor response. It pins the commits the first page resolved (both ends of a range), so later pages hold still while branches move.',
     ),
   }),
   output: z.object({
@@ -163,28 +171,28 @@ export const gitLogTool = tool('git_log', {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
     notice: safeNoticeEnrichmentTrailer,
     appliedFilters: {
-      render(filters) {
-        if (!filters) return '';
+      render(filters: z.infer<typeof AppliedFiltersEnrichmentSchema>) {
         const parts = [
-          `revision=${inlineSafe(filters.revision)}`,
-          `detail=${filters.detail}`,
-          `limit=${filters.limit}`,
+          `revision: ${safeCodeSpan(filters.revision)}`,
+          `detail: ${filters.detail}`,
+          `limit: ${filters.limit}`,
         ];
-        if (filters.paths) parts.push(`paths=${filters.paths.map(inlineSafe).join(',')}`);
-        if (filters.follow) parts.push('follow=true');
-        if (filters.author) parts.push(`author=${inlineSafe(filters.author)}`);
-        if (filters.grep) parts.push(`grep=${inlineSafe(filters.grep)}`);
-        if (filters.pickaxe) {
-          parts.push(
-            `pickaxe${filters.pickaxeRegex ? '(regex)' : ''}=${inlineSafe(filters.pickaxe)}`,
-          );
+        if (filters.paths) {
+          parts.push(`paths: ${filters.paths.map((p) => safeCodeSpan(p)).join(', ')}`);
         }
-        if (filters.since) parts.push(`since=${inlineSafe(filters.since)}`);
-        if (filters.until) parts.push(`until=${inlineSafe(filters.until)}`);
-        if (filters.noMerges) parts.push('noMerges=true');
-        if (filters.firstParent) parts.push('firstParent=true');
-        if (filters.verifySignatures) parts.push('verifySignatures=true');
-        return `Filters: ${parts.join(', ')}`;
+        if (filters.follow) parts.push('follow: true');
+        if (filters.author) parts.push(`author: ${safeCodeSpan(filters.author)}`);
+        if (filters.grep) parts.push(`grep: ${safeCodeSpan(filters.grep)}`);
+        if (filters.pickaxe) {
+          const mode = filters.pickaxeRegex ? ' (regex)' : '';
+          parts.push(`pickaxe: ${safeCodeSpan(filters.pickaxe)}${mode}`);
+        }
+        if (filters.since) parts.push(`since: ${safeCodeSpan(filters.since)}`);
+        if (filters.until) parts.push(`until: ${safeCodeSpan(filters.until)}`);
+        if (filters.noMerges) parts.push('noMerges: true');
+        if (filters.firstParent) parts.push('firstParent: true');
+        if (filters.verifySignatures) parts.push('verifySignatures: true');
+        return `**Applied filters:** ${parts.join(', ')}`;
       },
     },
   },
@@ -235,6 +243,22 @@ export const gitLogTool = tool('git_log', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_pattern',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'author, grep, or pickaxe with pickaxeRegex is not a valid POSIX extended regular expression.',
+      recovery:
+        'Fix the regular expression the error message quotes (backslash-escape metacharacters to match them literally), or set pickaxeRegex: false to search pickaxe as plain text.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'follow_requires_single_path',
       code: JsonRpcErrorCode.ValidationError,
       when: 'follow was true with zero or more than one path in paths.',
@@ -244,7 +268,7 @@ export const gitLogTool = tool('git_log', {
     {
       reason: 'invalid_cursor',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The pagination cursor failed to decode or its anchored tip commit no longer exists.',
+      when: 'The pagination cursor failed to decode, or a commit it pins no longer exists.',
       recovery: 'Call git_log again without cursor to restart from the first page.',
       thrownBy: 'service',
     },
@@ -303,51 +327,18 @@ export const gitLogTool = tool('git_log', {
     }
 
     for (const c of result.commits) {
-      const refsPart =
-        c.refs !== undefined && c.refs.length > 0
-          ? ` (${c.refs.map((r) => inlineSafe(r)).join(', ')})`
-          : '';
-      lines.push(`### ${safeCodeSpan(c.shortHash)} ${inlineSafe(c.subject)}${refsPart}`);
-      lines.push(`**Hash:** ${safeCodeSpan(c.hash)}`);
       lines.push(
-        `**Author:** ${inlineSafe(c.author.name)} <${inlineSafe(c.author.email)}> (${inlineSafe(c.author.date)})`,
+        `### ${safeCodeSpan(c.shortHash)} ${inlineSafe(c.subject)}${renderRefsSuffix(c.refs)}`,
       );
-      if (c.committer !== undefined) {
-        lines.push(
-          `**Committer:** ${inlineSafe(c.committer.name)} <${inlineSafe(c.committer.email)}> (${inlineSafe(c.committer.date)})`,
-        );
-      }
-      if (c.parents.length > 0) {
-        lines.push(`**Parents:** ${c.parents.map((p) => safeCodeSpan(p)).join(', ')}`);
-      }
+      lines.push(...renderCommitIdentityLines(c));
       if (c.signature !== undefined) {
-        const sigParts = [`status=${c.signature.status}`];
-        if (c.signature.format !== undefined)
-          sigParts.push(`format=${inlineSafe(c.signature.format)}`);
-        if (c.signature.signer !== undefined)
-          sigParts.push(`signer=${inlineSafe(c.signature.signer)}`);
-        if (c.signature.key !== undefined) sigParts.push(`key=${inlineSafe(c.signature.key)}`);
-        if (c.signature.detail !== undefined)
-          sigParts.push(`detail=${inlineSafe(c.signature.detail)}`);
-        lines.push(`**Signature:** ${sigParts.join(', ')}`);
+        lines.push(renderSignature(c.signature));
       }
       if (c.body !== undefined) {
         lines.push('');
         lines.push(blockquoteLines(c.body));
       }
-      if (c.stat !== undefined && c.stat.length > 0) {
-        lines.push('**Files:**');
-        for (const f of c.stat) {
-          const fromPart = f.from !== undefined ? ` (from ${safeCodeSpan(f.from)})` : '';
-          const flags: string[] = [];
-          if (f.excluded !== undefined) flags.push(`excluded: ${f.excluded}`);
-          if (f.truncated !== undefined) flags.push(`truncated: ${f.truncated}`);
-          const flagPart = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
-          lines.push(
-            `- [${f.change}] ${safeCodeSpan(f.path)}${fromPart}: +${f.insertions}/-${f.deletions}, binary: ${f.binary}${flagPart}`,
-          );
-        }
-      }
+      lines.push(...renderFileStatList(c.stat));
       if (c.patch !== undefined && c.patch.length > 0) {
         lines.push('');
         lines.push(fenceCodeBlock(c.patch, 'diff'));

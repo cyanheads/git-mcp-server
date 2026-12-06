@@ -8,19 +8,23 @@
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { analyzeChangelog } from '@/services/git/operations/read-ops.js';
+import { analyzeChangelog } from '@/services/git/operations/read/analyze-changelog.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitLine, renderTagLine } from '../format/commits.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
+import { renderBranchName } from '../format/repository-state.js';
+import { renderListSection, spaced } from '../format/sections.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
 
 const ReviewTypeSchema = z
   .enum(['security', 'features', 'storyline', 'gaps', 'breaking_changes', 'quality'])
@@ -157,7 +161,8 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'sinceTag or branch does not resolve to a valid ref.',
-      recovery: 'List tags with git_list_refs { kind: "tags" }.',
+      recovery:
+        'Check the name with git_list_refs { kind: "tags" } for sinceTag or git_list_refs { kind: "branches" } for branch.',
       thrownBy: 'service',
     },
     {
@@ -190,11 +195,11 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       const notes: string[] = [];
       if (res.commitsTruncated) {
         notes.push(
-          `Commits capped at maxCommits=${res.maxCommits}; raise maxCommits or pass sinceTag to inspect more.`,
+          `Commits capped at maxCommits=${input.maxCommits}; raise maxCommits or pass sinceTag to inspect more.`,
         );
       }
       if (res.tagsTruncated) {
-        notes.push(`Tags capped at maxTags=${res.maxTags}; raise maxTags to inspect older tags.`);
+        notes.push(`Tags capped at maxTags=${input.maxTags}; raise maxTags to inspect older tags.`);
       }
       ctx.enrich({
         ...(res.commitsTruncated ? { commitsTruncated: true } : {}),
@@ -202,7 +207,7 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       });
       ctx.enrich.truncated({
         shown: res.commitsTruncated ? res.commits.length : res.tags.length,
-        cap: res.commitsTruncated ? res.maxCommits : res.maxTags,
+        cap: res.commitsTruncated ? input.maxCommits : input.maxTags,
         guidance: notes.join(' '),
       });
     }
@@ -217,45 +222,15 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
   },
 
   format(result) {
-    const branchLabel = result.branch !== null ? inlineSafe(result.branch) : '(detached HEAD)';
-    const lines: string[] = [result.guidance, '', '---', `**Branch:** ${branchLabel}`];
-
-    lines.push('');
-    lines.push(`### Commits (${result.commits.length})`);
-    if (result.commits.length === 0) {
-      lines.push('No commits found in the selected range.');
-    }
-    for (const c of result.commits) {
-      const refsPart =
-        c.refs !== undefined && c.refs.length > 0
-          ? ` (${c.refs.map((r) => inlineSafe(r)).join(', ')})`
-          : '';
-      lines.push(
-        `- ${safeCodeSpan(c.shortHash)} (${safeCodeSpan(c.hash)}) ${inlineSafe(c.subject)}${refsPart} — ${inlineSafe(c.author)} (${inlineSafe(c.date)})`,
-      );
-    }
-
-    lines.push('');
-    lines.push(`### Tags (${result.tags.length})`);
-    if (result.tags.length === 0) {
-      lines.push('No tags found.');
-    }
-    for (const t of result.tags) {
-      const meta: string[] = [`target ${safeCodeSpan(t.target)}`];
-      if (t.date !== undefined) meta.push(inlineSafe(t.date));
-      const subj = t.subject !== undefined ? ` — ${inlineSafe(t.subject)}` : '';
-      lines.push(`- ${safeCodeSpan(t.name)} (${meta.join(', ')})${subj}`);
-    }
-
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('');
-      lines.push('### Next tool suggestions');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
+    const lines: string[] = [
+      result.guidance,
+      '',
+      '---',
+      `**Branch:** ${renderBranchName(result.branch)}`,
+      ...spaced(renderListSection('Commits', result.commits.map(renderCommitLine), 'none')),
+      ...spaced(renderListSection('Tags', result.tags.map(renderTagLine), 'none')),
+      ...spaced(renderNextToolSuggestions(result.nextToolSuggestions)),
+    ];
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

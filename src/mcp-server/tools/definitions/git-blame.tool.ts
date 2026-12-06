@@ -7,20 +7,22 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { blameFile } from '@/services/git/operations/read-ops.js';
+import { blameFile } from '@/services/git/operations/read/blame-file.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitLine } from '../format/commits.js';
+import { fenceCodeBlock } from '../format/markdown-safety.js';
+import { renderListSection, spaced } from '../format/sections.js';
 import {
-  fenceCodeBlock,
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
 
 const BlameCommitSchema = z
   .object({
@@ -140,6 +142,14 @@ export const gitBlameTool = tool('git_blame', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'filePath resolves outside the repository.',
+      recovery:
+        'Pass filePath relative to the repository root and inside it, or set path to the repository holding that file.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'revision does not resolve to a valid commit or ref.',
@@ -149,7 +159,7 @@ export const gitBlameTool = tool('git_blame', {
     {
       reason: 'file_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The file is not tracked at the requested revision.',
+      when: 'filePath is not a tracked file at the requested revision (a directory or submodule path included).',
       recovery:
         'Check the path with git_status, or find where it moved with git_log { paths, follow: true }.',
       thrownBy: 'service',
@@ -164,8 +174,9 @@ export const gitBlameTool = tool('git_blame', {
     {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'git blame output exceeded the server output buffer limit.',
-      recovery: 'Pass a narrower startLine/endLine range or a smaller limit value.',
+      when: 'The file, or git blame output for the requested range, exceeded the server output buffer (data.maxBufferBytes).',
+      recovery:
+        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine range, or without a range a smaller limit.',
       thrownBy: 'service',
     },
   ],
@@ -203,19 +214,12 @@ export const gitBlameTool = tool('git_blame', {
   format(result) {
     const lines: string[] = [`**Range:** lines ${result.range.start}–${result.range.end}`];
 
-    if (result.commits.length > 0) {
-      lines.push('');
-      lines.push('### Commits');
-      for (const c of result.commits) {
-        lines.push(
-          `- ${safeCodeSpan(c.shortHash)} (${safeCodeSpan(c.hash)}) ${inlineSafe(c.author)} <${inlineSafe(c.authorEmail)}> (${inlineSafe(c.date)}) — ${inlineSafe(c.summary)}`,
-        );
-      }
-    }
+    const commitLines = result.commits.map((c) => renderCommitLine({ ...c, subject: c.summary }));
+    lines.push(...spaced(renderListSection('Commits', commitLines)));
 
     if (result.lines.length > 0) {
       lines.push('');
-      lines.push('### Lines');
+      lines.push('**Lines:**');
       const body = result.lines.map((l) => `${l.line} | ${l.hash} | ${l.content}`).join('\n');
       lines.push(fenceCodeBlock(body));
     }

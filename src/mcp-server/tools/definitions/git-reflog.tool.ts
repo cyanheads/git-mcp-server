@@ -8,19 +8,20 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { reflogEntries } from '@/services/git/operations/read-ops.js';
+import { reflogEntries } from '@/services/git/operations/read/reflog-entries.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { inlineSafe, safeCodeSpan } from '../format/markdown-safety.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
 
 const ReflogEntrySchema = z
   .object({
@@ -180,7 +181,7 @@ export function createGitReflogTool(readOnly = isReadOnlyMode()) {
       for (const e of result.entries) {
         const msgPart = e.message.length > 0 ? `: ${inlineSafe(e.message)}` : '';
         lines.push(
-          `- ${safeCodeSpan(e.selector)} ${safeCodeSpan(e.shortHash)} (${safeCodeSpan(e.hash)}) **${inlineSafe(e.action)}**${msgPart} (${inlineSafe(e.date)})`,
+          `- ${safeCodeSpan(e.selector)} ${safeCodeSpan(e.shortHash)} (${safeCodeSpan(e.hash)}) ${safeCodeSpan(e.action)}${msgPart} (${inlineSafe(e.date)})`,
         );
       }
 

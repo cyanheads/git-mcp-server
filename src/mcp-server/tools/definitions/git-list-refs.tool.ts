@@ -8,21 +8,25 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { listRefs } from '@/services/git/operations/read-ops.js';
+import { listRefs } from '@/services/git/operations/read/list-refs.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderTagLine } from '../format/commits.js';
+import { blockquoteLines, inlineSafe, safeCodeSpan } from '../format/markdown-safety.js';
+import { renderRecoveryCaptureLine } from '../format/recovery-captures.js';
+import { renderRemoteSummary, renderStashEntry } from '../format/repository-state.js';
+import { renderListSection, spaced } from '../format/sections.js';
 import {
-  blockquoteLines,
-  inlineSafe,
-  optionalNonBlank,
-  positiveIntSchema,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
   safePathSchema,
   safePositionalString,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
 
 const BranchRefSchema = z
   .object({
@@ -233,13 +237,6 @@ export const gitListRefsTool = tool('git_list_refs', {
       thrownBy: 'service',
     },
     {
-      reason: 'missing_field',
-      code: JsonRpcErrorCode.ValidationError,
-      when: 'A field required by the chosen kind is absent (data.field, data.mode).',
-      recovery: 'Pass data.field, which this mode requires, or choose a different mode.',
-      thrownBy: 'service',
-    },
-    {
       reason: 'invalid_combination',
       code: JsonRpcErrorCode.ValidationError,
       when: 'One or more supplied fields do not apply to the chosen kind (data.fields).',
@@ -264,7 +261,8 @@ export const gitListRefsTool = tool('git_list_refs', {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'git ref listing output exceeded the server output buffer limit.',
-      recovery: 'Narrow the listing with pattern, scope, or contains, or reduce limit.',
+      recovery:
+        'Narrow the listing with scope, merged, notMerged, contains, or pointsAt; pattern and limit filter only after git lists every ref.',
       thrownBy: 'service',
     },
   ],
@@ -273,7 +271,7 @@ export const gitListRefsTool = tool('git_list_refs', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const res = await listRefs(
+    const { totalCount, shown, cap, truncated, notice, ...listing } = await listRefs(
       repo,
       {
         kind: input.kind,
@@ -290,117 +288,61 @@ export const gitListRefsTool = tool('git_list_refs', {
       ctx,
     );
 
-    ctx.enrich.total(res.totalCount);
-    if (res.truncated) {
+    ctx.enrich.total(totalCount);
+    if (truncated) {
       ctx.enrich.truncated({
-        shown: res.shown,
-        cap: res.cap,
-        guidance: `Showing ${res.shown} of ${res.totalCount} ${res.kind}; pass nextCursor to read the next page.`,
+        shown,
+        cap,
+        guidance: `Showing ${shown} of ${totalCount} ${listing.kind}; pass nextCursor to read the next page.`,
       });
-    } else if (res.notice !== undefined) {
-      ctx.enrich.notice(res.notice);
+    } else if (notice !== undefined) {
+      ctx.enrich.notice(notice);
     }
 
-    return {
-      kind: res.kind,
-      ...(res.branches !== undefined ? { branches: res.branches } : {}),
-      ...(res.tags !== undefined ? { tags: res.tags } : {}),
-      ...(res.remotes !== undefined ? { remotes: res.remotes } : {}),
-      ...(res.stashes !== undefined ? { stashes: res.stashes } : {}),
-      ...(res.recovery !== undefined ? { recovery: res.recovery } : {}),
-      ...(res.worktrees !== undefined ? { worktrees: res.worktrees } : {}),
-      ...(res.nextCursor !== undefined ? { nextCursor: res.nextCursor } : {}),
-    };
+    return listing;
   },
 
   format(result) {
     const lines: string[] = [`**Ref kind:** ${result.kind}`];
 
     if (result.branches !== undefined) {
-      lines.push('');
-      lines.push('### Branches');
-      if (result.branches.length === 0) {
-        lines.push('No branches listed.');
-      }
-      for (const b of result.branches) {
+      const branchLines = result.branches.map((b) => {
         const meta: string[] = [`current: ${b.current}`, `head: ${safeCodeSpan(b.head)}`];
-        if (b.remote !== undefined) meta.push(`remote: ${inlineSafe(b.remote)}`);
+        if (b.remote !== undefined) meta.push(`remote: ${safeCodeSpan(b.remote)}`);
         if (b.upstream !== undefined) meta.push(`upstream: ${safeCodeSpan(b.upstream)}`);
         if (b.ahead !== undefined) meta.push(`ahead: ${b.ahead}`);
         if (b.behind !== undefined) meta.push(`behind: ${b.behind}`);
-        if (b.upstreamGone !== undefined) meta.push(`upstreamGone: ${b.upstreamGone}`);
+        if (b.upstreamGone !== undefined) meta.push(`upstream gone: ${b.upstreamGone}`);
         meta.push(inlineSafe(b.date));
-        lines.push(`- ${safeCodeSpan(b.name)} (${meta.join(', ')}) — ${inlineSafe(b.subject)}`);
-      }
+        return `- ${safeCodeSpan(b.name)} (${meta.join(', ')}) — ${inlineSafe(b.subject)}`;
+      });
+      lines.push(...spaced(renderListSection('Branches', branchLines, 'none')));
     }
 
     if (result.tags !== undefined) {
-      lines.push('');
-      lines.push('### Tags');
-      if (result.tags.length === 0) {
-        lines.push('No tags listed.');
-      }
-      for (const t of result.tags) {
-        const meta: string[] = [
-          `target: ${inlineSafe(t.targetType)} ${safeCodeSpan(t.target)}`,
-          `annotated: ${t.annotated}`,
-        ];
-        if (t.tagger !== undefined) meta.push(`tagger: ${inlineSafe(t.tagger)}`);
-        if (t.date !== undefined) meta.push(inlineSafe(t.date));
-        const subj = t.subject !== undefined ? ` — ${inlineSafe(t.subject)}` : '';
-        lines.push(`- ${safeCodeSpan(t.name)} (${meta.join(', ')})${subj}`);
-        if (t.body !== undefined) {
-          lines.push(blockquoteLines(t.body));
-        }
-      }
+      const tagLines = result.tags.map((t) =>
+        t.body !== undefined ? `${renderTagLine(t)}\n${blockquoteLines(t.body)}` : renderTagLine(t),
+      );
+      lines.push(...spaced(renderListSection('Tags', tagLines, 'none')));
     }
 
     if (result.remotes !== undefined) {
-      lines.push('');
-      lines.push('### Remotes');
-      if (result.remotes.length === 0) {
-        lines.push('No remotes configured.');
-      }
-      for (const r of result.remotes) {
-        lines.push(
-          `- **${inlineSafe(r.name)}** — fetch: ${safeCodeSpan(r.fetchUrl)} | push: ${safeCodeSpan(r.pushUrl)}`,
-        );
-      }
+      const remoteLines = result.remotes.map((r) => `- ${renderRemoteSummary(r)}`);
+      lines.push(...spaced(renderListSection('Remotes', remoteLines, 'none')));
     }
 
     if (result.stashes !== undefined) {
-      lines.push('');
-      lines.push('### Stashes');
-      if (result.stashes.length === 0) {
-        lines.push('No stashes listed.');
-      }
-      for (const s of result.stashes) {
-        lines.push(
-          `- ${safeCodeSpan(s.selector)} (${safeCodeSpan(s.hash)}, branch ${safeCodeSpan(s.branch)}, ${inlineSafe(s.date)}) — ${inlineSafe(s.message)}`,
-        );
-      }
+      const stashLines = result.stashes.map((s) => `- ${renderStashEntry(s)}`);
+      lines.push(...spaced(renderListSection('Stashes', stashLines, 'none')));
     }
 
     if (result.recovery !== undefined) {
-      lines.push('');
-      lines.push('### Recovery Captures');
-      if (result.recovery.length === 0) {
-        lines.push('No recovery captures listed.');
-      }
-      for (const r of result.recovery) {
-        lines.push(
-          `- ${safeCodeSpan(r.ref)} (${safeCodeSpan(r.hash)}, kind=${r.kind}, tool=${inlineSafe(r.tool)}, ${inlineSafe(r.date)}) — ${inlineSafe(r.subject)}`,
-        );
-      }
+      const recoveryLines = result.recovery.map(renderRecoveryCaptureLine);
+      lines.push(...spaced(renderListSection('Recovery captures', recoveryLines, 'none')));
     }
 
     if (result.worktrees !== undefined) {
-      lines.push('');
-      lines.push('### Worktrees');
-      if (result.worktrees.length === 0) {
-        lines.push('No worktrees listed.');
-      }
-      for (const w of result.worktrees) {
+      const worktreeLines = result.worktrees.map((w) => {
         const meta: string[] = [
           `head: ${safeCodeSpan(w.head)}`,
           `current: ${w.current}`,
@@ -410,14 +352,14 @@ export const gitListRefsTool = tool('git_list_refs', {
           `prunable: ${w.prunable}`,
         ];
         if (w.branch !== undefined) meta.push(`branch: ${safeCodeSpan(w.branch)}`);
-        if (w.lockReason !== undefined) meta.push(`lockReason: ${inlineSafe(w.lockReason)}`);
-        lines.push(`- ${safeCodeSpan(w.path)} (${meta.join(', ')})`);
-      }
+        if (w.lockReason !== undefined) meta.push(`lock reason: ${inlineSafe(w.lockReason)}`);
+        return `- ${safeCodeSpan(w.path)} (${meta.join(', ')})`;
+      });
+      lines.push(...spaced(renderListSection('Worktrees', worktreeLines, 'none')));
     }
 
     if (result.nextCursor !== undefined) {
-      lines.push('');
-      lines.push(`**Next cursor:** ${safeCodeSpan(result.nextCursor)}`);
+      lines.push('', `**Next cursor:** ${safeCodeSpan(result.nextCursor)}`);
     }
 
     return [{ type: 'text', text: lines.join('\n') }];

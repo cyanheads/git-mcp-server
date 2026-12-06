@@ -8,20 +8,23 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { diffRepository } from '@/services/git/operations/read-ops.js';
+import { diffRepository } from '@/services/git/operations/read/diff-repository.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderFileStatList } from '../format/diff-file-stats.js';
+import { fenceCodeBlock, safeCodeSpan } from '../format/markdown-safety.js';
+import { renderListSection, spaced } from '../format/sections.js';
 import {
-  DiffFileStatSchema,
-  fenceCodeBlock,
-  nonNegativeIntSchema,
-  optionalNonBlank,
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
+} from '../schemas/enrichment.js';
+import {
+  nonNegativeIntSchema,
+  optionalNonBlank,
   safePathSchema,
   safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/input-schemas.js';
+import { DiffFileStatSchema } from '../schemas/output-schemas.js';
 
 const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
@@ -105,10 +108,14 @@ export const gitDiffTool = tool('git_diff', {
       })
       .describe('Aggregate diff totals across all listed files.'),
     truncatedFiles: z
-      .array(z.string().describe('Path whose patch hunks were omitted by maxBytes.'))
+      .array(
+        z
+          .string()
+          .describe('Path whose patch hunks were omitted by maxBytes or the untracked file cap.'),
+      )
       .optional()
       .describe(
-        'Paths whose hunks did not fit within maxBytes; re-run with paths to inspect individually.',
+        'Paths whose hunks did not fit within maxBytes, plus untracked files past the first 200 (listed without line counts); re-run with paths to inspect individually.',
       ),
   }),
   enrichment: {
@@ -168,6 +175,14 @@ export const gitDiffTool = tool('git_diff', {
       thrownBy: 'service',
     },
     {
+      reason: 'outside_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A paths entry resolves outside the repository.',
+      recovery:
+        'Pass paths relative to the repository root that stay inside it, or set path to the repository holding those files.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'base or head does not resolve to a git ref or object.',
@@ -184,9 +199,9 @@ export const gitDiffTool = tool('git_diff', {
     {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Raw git diff output exceeded the server output buffer limit.',
+      when: 'Raw git diff output exceeded the server output buffer (data.maxBufferBytes) before maxBytes could trim it.',
       recovery:
-        'Narrow the diff with paths, use detail: "files" first, or pass a smaller maxBytes budget.',
+        'Narrow the diff with paths, or use detail: "files" to list changed files without hunks.',
       thrownBy: 'service',
     },
   ],
@@ -223,7 +238,7 @@ export const gitDiffTool = tool('git_diff', {
       ctx.enrich.truncated({
         shown: res.truncatedShown,
         cap: res.truncatedCap,
-        guidance,
+        guidance: res.notice === undefined ? guidance : `${guidance} ${res.notice}`,
       });
     } else if (res.notice !== undefined) {
       ctx.enrich.notice(res.notice);
@@ -237,29 +252,15 @@ export const gitDiffTool = tool('git_diff', {
       `**Totals:** ${result.totals.files} file(s), +${result.totals.insertions} / -${result.totals.deletions}`,
     ];
 
-    if (result.files.length > 0) {
-      lines.push('');
-      lines.push('### Files');
-      for (const f of result.files) {
-        const fromPart = f.from !== undefined ? ` (from ${safeCodeSpan(f.from)})` : '';
-        const statPart = f.binary
-          ? `binary: ${f.binary} (+${f.insertions}/-${f.deletions})`
-          : `+${f.insertions}/-${f.deletions}, binary: ${f.binary}`;
-        const flags: string[] = [];
-        if (f.excluded !== undefined) flags.push(`excluded: ${f.excluded}`);
-        if (f.truncated !== undefined) flags.push(`truncated: ${f.truncated}`);
-        const flagPart = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
-        lines.push(`- [${f.change}] ${safeCodeSpan(f.path)}${fromPart}: ${statPart}${flagPart}`);
-      }
-    }
-
-    if (result.truncatedFiles !== undefined && result.truncatedFiles.length > 0) {
-      lines.push('');
-      lines.push('### Truncated files');
-      for (const tf of result.truncatedFiles) {
-        lines.push(`- ${safeCodeSpan(tf)}`);
-      }
-    }
+    lines.push(
+      ...spaced(renderFileStatList(result.files)),
+      ...spaced(
+        renderListSection(
+          'Truncated files',
+          (result.truncatedFiles ?? []).map((tf) => `- ${safeCodeSpan(tf)}`),
+        ),
+      ),
+    );
 
     if (result.patch !== undefined && result.patch.length > 0) {
       lines.push('');

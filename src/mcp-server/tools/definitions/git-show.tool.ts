@@ -8,23 +8,28 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
-import { showObject } from '@/services/git/operations/read-ops.js';
+import { showObject } from '@/services/git/operations/read/show-object.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitIdentityLines, renderRefsSuffix, renderSignature } from '../format/commits.js';
+import { renderFileStatList } from '../format/diff-file-stats.js';
 import {
   blockquoteLines,
-  CommitPersonSchema,
-  DiffFileStatSchema,
   fenceCodeBlock,
   inlineSafe,
-  optionalNonBlank,
+  safeCodeSpan,
+} from '../format/markdown-safety.js';
+import { renderListSection, spaced } from '../format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  SignatureSchema,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import {
+  CommitPersonSchema,
+  DiffFileStatSchema,
+  SignatureSchema,
+} from '../schemas/output-schemas.js';
 
 const ShowCommitSchema = z
   .object({
@@ -69,6 +74,8 @@ const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
   : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
 
+const MAX_BYTES = 1_048_576;
+
 export const gitShowTool = tool('git_show', {
   title: 'Git Show',
   description:
@@ -103,7 +110,7 @@ export const gitShowTool = tool('git_show', {
       .number()
       .int()
       .min(1024)
-      .max(1_048_576)
+      .max(MAX_BYTES)
       .default(100_000)
       .describe('Maximum UTF-8 byte budget for commit patches or blob content (1024–1048576).'),
   }),
@@ -115,7 +122,9 @@ export const gitShowTool = tool('git_show', {
     files: z
       .array(DiffFileStatSchema)
       .optional()
-      .describe('Per-file diff statistics when type is "commit".'),
+      .describe(
+        'Per-file diff statistics when type is "commit". A merge or stash, like its patch, is compared with its first parent.',
+      ),
     patch: z
       .string()
       .optional()
@@ -190,8 +199,9 @@ export const gitShowTool = tool('git_show', {
     {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'ref does not resolve to any object in the repository.',
-      recovery: 'Check the name with git_list_refs or git_log.',
+      when: 'ref does not resolve, or names an object this repository does not hold (a submodule commit or an unfetched commit).',
+      recovery:
+        'Check the name with git_list_refs or git_log; for a submodule commit, call git_show with path set to the submodule checkout.',
       thrownBy: 'service',
     },
     {
@@ -205,9 +215,8 @@ export const gitShowTool = tool('git_show', {
     {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Object or diff output exceeded the server output buffer limit.',
-      recovery:
-        'Pass detail: "stat" to inspect changed files without hunks, or pass a smaller maxBytes budget.',
+      when: 'A commit patch exceeded the server output buffer (data.maxBufferBytes) before maxBytes could trim it.',
+      recovery: 'Pass detail: "stat" to list a commit\'s changed files without hunks.',
       thrownBy: 'service',
     },
   ],
@@ -216,7 +225,7 @@ export const gitShowTool = tool('git_show', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const res = await showObject(
+    const { truncatedShown, truncatedCap, ...result } = await showObject(
       repo,
       {
         ...(input.ref !== undefined ? { ref: input.ref } : {}),
@@ -228,47 +237,21 @@ export const gitShowTool = tool('git_show', {
       ctx,
     );
 
-    if (res.truncatedShown !== undefined && res.truncatedCap !== undefined) {
-      ctx.enrich.truncated({
-        shown: res.truncatedShown,
-        cap: res.truncatedCap,
-        guidance:
-          res.type === 'commit'
-            ? 'Commit patch exceeded maxBytes; call git_diff with paths on the commit parent range to read omitted files.'
-            : 'File content exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more.',
-      });
-    } else if (res.binary) {
+    if (truncatedShown !== undefined && truncatedCap !== undefined) {
+      const guidance =
+        result.type === 'commit'
+          ? 'Commit patch exceeded maxBytes; call git_diff with paths on the commit parent range to read omitted files.'
+          : input.maxBytes < MAX_BYTES
+            ? 'File content exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more.'
+            : 'File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; git_show cannot return the rest.';
+      ctx.enrich.truncated({ shown: truncatedShown, cap: truncatedCap, guidance });
+    } else if (result.binary) {
       ctx.enrich.notice(
         'Binary blob content is omitted from text output; size reports byte length.',
       );
     }
 
-    const commit = res.commit
-      ? {
-          hash: res.commit.hash,
-          shortHash: res.commit.shortHash,
-          subject: res.commit.subject,
-          ...(res.commit.body !== undefined ? { body: res.commit.body } : {}),
-          author: res.commit.author,
-          ...(res.commit.committer !== undefined ? { committer: res.commit.committer } : {}),
-          parents: res.commit.parents,
-          ...(res.commit.refs !== undefined ? { refs: res.commit.refs } : {}),
-        }
-      : undefined;
-
-    return {
-      type: res.type,
-      hash: res.hash,
-      ...(commit !== undefined ? { commit } : {}),
-      ...(res.tag !== undefined ? { tag: res.tag } : {}),
-      ...(res.files !== undefined ? { files: res.files } : {}),
-      ...(res.patch !== undefined ? { patch: res.patch } : {}),
-      ...(res.content !== undefined ? { content: res.content } : {}),
-      ...(res.binary !== undefined ? { binary: res.binary } : {}),
-      ...(res.size !== undefined ? { size: res.size } : {}),
-      ...(res.entries !== undefined ? { entries: res.entries } : {}),
-      ...(res.signature !== undefined ? { signature: res.signature } : {}),
-    };
+    return result;
   },
 
   format(result) {
@@ -276,24 +259,11 @@ export const gitShowTool = tool('git_show', {
 
     if (result.commit !== undefined) {
       const c = result.commit;
-      const refsPart =
-        c.refs !== undefined && c.refs.length > 0
-          ? ` (${c.refs.map((r) => inlineSafe(r)).join(', ')})`
-          : '';
       lines.push('');
-      lines.push(`### Commit ${safeCodeSpan(c.shortHash)} ${inlineSafe(c.subject)}${refsPart}`);
-      lines.push(`**Hash:** ${safeCodeSpan(c.hash)}`);
       lines.push(
-        `**Author:** ${inlineSafe(c.author.name)} <${inlineSafe(c.author.email)}> (${inlineSafe(c.author.date)})`,
+        `### Commit ${safeCodeSpan(c.shortHash)} ${inlineSafe(c.subject)}${renderRefsSuffix(c.refs)}`,
       );
-      if (c.committer !== undefined) {
-        lines.push(
-          `**Committer:** ${inlineSafe(c.committer.name)} <${inlineSafe(c.committer.email)}> (${inlineSafe(c.committer.date)})`,
-        );
-      }
-      if (c.parents.length > 0) {
-        lines.push(`**Parents:** ${c.parents.map((p) => safeCodeSpan(p)).join(', ')}`);
-      }
+      lines.push(...renderCommitIdentityLines(c));
       if (c.body !== undefined) {
         lines.push('');
         lines.push(blockquoteLines(c.body));
@@ -315,45 +285,22 @@ export const gitShowTool = tool('git_show', {
     }
 
     if (result.signature !== undefined) {
-      const sig = result.signature;
-      const parts = [`status=${sig.status}`];
-      if (sig.format !== undefined) parts.push(`format=${inlineSafe(sig.format)}`);
-      if (sig.signer !== undefined) parts.push(`signer=${inlineSafe(sig.signer)}`);
-      if (sig.key !== undefined) parts.push(`key=${inlineSafe(sig.key)}`);
-      if (sig.detail !== undefined) parts.push(`detail=${inlineSafe(sig.detail)}`);
       lines.push('');
-      lines.push(`**Signature:** ${parts.join(', ')}`);
+      lines.push(renderSignature(result.signature));
     }
 
-    if (result.files !== undefined && result.files.length > 0) {
-      lines.push('');
-      lines.push('### Files');
-      for (const f of result.files) {
-        const fromPart = f.from !== undefined ? ` (from ${safeCodeSpan(f.from)})` : '';
-        const flags: string[] = [];
-        if (f.excluded !== undefined) flags.push(`excluded: ${f.excluded}`);
-        if (f.truncated !== undefined) flags.push(`truncated: ${f.truncated}`);
-        const flagPart = flags.length > 0 ? ` [${flags.join(', ')}]` : '';
-        lines.push(
-          `- [${f.change}] ${safeCodeSpan(f.path)}${fromPart}: +${f.insertions}/-${f.deletions}, binary: ${f.binary}${flagPart}`,
-        );
-      }
-    }
+    lines.push(...spaced(renderFileStatList(result.files)));
 
     if (result.patch !== undefined && result.patch.length > 0) {
       lines.push('');
       lines.push(fenceCodeBlock(result.patch, 'diff'));
     }
 
-    if (result.entries !== undefined && result.entries.length > 0) {
-      lines.push('');
-      lines.push('### Tree entries');
-      for (const e of result.entries) {
-        lines.push(
-          `- ${safeCodeSpan(e.mode)} ${inlineSafe(e.type)} ${safeCodeSpan(e.hash)} ${inlineSafe(e.name)}`,
-        );
-      }
-    }
+    const entryLines = (result.entries ?? []).map(
+      (e) =>
+        `- ${safeCodeSpan(e.mode)} ${inlineSafe(e.type)} ${safeCodeSpan(e.hash)} ${safeCodeSpan(e.name)}`,
+    );
+    lines.push(...spaced(renderListSection('Tree entries', entryLines)));
 
     if (result.size !== undefined || result.binary !== undefined) {
       const meta: string[] = [];

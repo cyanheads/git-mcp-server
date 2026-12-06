@@ -7,22 +7,26 @@
 import { nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig, isReadOnlyMode } from '@/config/server-config.js';
-import {
-  buildSequencerSuggestions,
-  getRepositoryStatus,
-} from '@/services/git/operations/shared-ops.js';
+import { buildSequencerSuggestions } from '@/services/git/operations/next-tool-suggestions.js';
+import { getRepositoryStatus } from '@/services/git/operations/repository-status.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
+import { renderChangeEntry } from '../format/diff-file-stats.js';
+import { safeCodeSpan } from '../format/markdown-safety.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
 import {
-  ConflictEntrySchema,
-  InProgressOperationSchema,
-  inlineSafe,
-  optionalNonBlank,
+  renderBranchHead,
+  renderConflicts,
+  renderInProgressOperation,
+  renderTracking,
+} from '../format/repository-state.js';
+import { renderListSection, spaced } from '../format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
-  safePathSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema } from '../schemas/input-schemas.js';
+import { ConflictEntrySchema, InProgressOperationSchema } from '../schemas/output-schemas.js';
 
 const FileChangeEnum = z
   .enum(['added', 'modified', 'deleted', 'renamed', 'copied', 'type-changed'])
@@ -163,24 +167,24 @@ export const gitStatusTool = tool('git_status', {
       includeUntracked: input.includeUntracked,
     });
 
+    const { operation, conflicts } = status;
+    // Read-only mode registers no continue/abort tools to suggest, so it reports the operation in a notice instead.
     const readOnly = getServerConfig().readOnly;
-    let nextToolSuggestions =
-      status.operation !== undefined
-        ? buildSequencerSuggestions(status.operation.kind, status.conflicts, input.path)
-        : [];
-
-    if (status.operation !== undefined && readOnly) {
-      nextToolSuggestions = [];
+    if (operation !== undefined && readOnly) {
       const stepInfo =
-        status.operation.step !== undefined && status.operation.total !== undefined
-          ? ` (step ${status.operation.step} of ${status.operation.total})`
+        operation.step !== undefined && operation.total !== undefined
+          ? ` (step ${operation.step} of ${operation.total})`
           : '';
       const conflictNote =
-        status.conflicts.length > 0 ? ` with ${status.conflicts.length} conflicted file(s)` : '';
+        conflicts.length > 0 ? ` with ${conflicts.length} conflicted file(s)` : '';
       ctx.enrich.notice(
-        `A ${status.operation.kind} is currently in progress${stepInfo}${conflictNote}. Write operations are disabled in read-only mode.`,
+        `A ${operation.kind} is currently in progress${stepInfo}${conflictNote}. Write operations are disabled in read-only mode.`,
       );
     }
+    const nextToolSuggestions =
+      operation !== undefined && !readOnly
+        ? buildSequencerSuggestions(operation.kind, conflicts, input.path)
+        : [];
 
     ctx.log.info('Repository status collected', {
       branch: status.branch,
@@ -188,101 +192,38 @@ export const gitStatusTool = tool('git_status', {
       staged: status.staged.length,
       unstaged: status.unstaged.length,
       untracked: status.untracked.length,
-      conflicts: status.conflicts.length,
-      operation: status.operation?.kind,
+      conflicts: conflicts.length,
+      operation: operation?.kind,
     });
 
     return {
-      branch: status.branch,
-      head: status.head,
-      ...(status.upstream !== undefined ? { upstream: status.upstream } : {}),
-      ...(status.ahead !== undefined ? { ahead: status.ahead } : {}),
-      ...(status.behind !== undefined ? { behind: status.behind } : {}),
-      ...(status.upstreamGone !== undefined ? { upstreamGone: status.upstreamGone } : {}),
-      isClean: status.isClean,
-      staged: status.staged,
+      ...status,
       unstaged: status.unstaged.map((u) => ({ path: u.path, change: u.change })),
-      untracked: status.untracked,
-      conflicts: status.conflicts,
-      stashCount: status.stashCount,
-      ...(status.operation !== undefined ? { operation: status.operation } : {}),
       nextToolSuggestions,
     };
   },
 
   format(result) {
-    const lines: string[] = [];
-    const branchText = result.branch !== null ? inlineSafe(result.branch) : '(detached HEAD)';
-    const headText = result.head !== null ? safeCodeSpan(result.head) : '`(unborn)`';
-    lines.push(`**Branch:** ${branchText} | **HEAD:** ${headText}`);
-
-    if (
-      result.upstream !== undefined ||
-      result.ahead !== undefined ||
-      result.behind !== undefined ||
-      result.upstreamGone !== undefined
-    ) {
-      const tracking: string[] = [];
-      if (result.upstream !== undefined) tracking.push(`upstream ${safeCodeSpan(result.upstream)}`);
-      if (result.ahead !== undefined) tracking.push(`ahead ${result.ahead}`);
-      if (result.behind !== undefined) tracking.push(`behind ${result.behind}`);
-      if (result.upstreamGone !== undefined) tracking.push(`upstreamGone: ${result.upstreamGone}`);
-      lines.push(`**Tracking:** ${tracking.join(', ')}`);
-    }
+    const lines: string[] = [renderBranchHead(result), ...renderTracking(result)];
 
     lines.push(`**Clean:** ${result.isClean} | **Stashes:** ${result.stashCount}`);
 
     if (result.operation !== undefined) {
-      const op = result.operation;
-      const opParts = [`kind=${op.kind}`];
-      if (op.step !== undefined) opParts.push(`step=${op.step}`);
-      if (op.total !== undefined) opParts.push(`total=${op.total}`);
-      if (op.onto !== undefined) opParts.push(`onto=${inlineSafe(op.onto)}`);
-      lines.push(`**In-progress operation:** ${opParts.join(', ')}`);
+      lines.push(renderInProgressOperation(result.operation));
     }
 
-    if (result.conflicts.length > 0) {
-      lines.push('');
-      lines.push('### Conflicts');
-      for (const c of result.conflicts) {
-        lines.push(`- ${safeCodeSpan(c.path)} (${c.kind})`);
-      }
-    }
-
-    if (result.staged.length > 0) {
-      lines.push('');
-      lines.push('### Staged');
-      for (const s of result.staged) {
-        const fromPart = s.from !== undefined ? ` (from ${safeCodeSpan(s.from)})` : '';
-        lines.push(`- [${s.change}] ${safeCodeSpan(s.path)}${fromPart}`);
-      }
-    }
-
-    if (result.unstaged.length > 0) {
-      lines.push('');
-      lines.push('### Unstaged');
-      for (const u of result.unstaged) {
-        lines.push(`- [${u.change}] ${safeCodeSpan(u.path)}`);
-      }
-    }
-
-    if (result.untracked.length > 0) {
-      lines.push('');
-      lines.push('### Untracked');
-      for (const f of result.untracked) {
-        lines.push(`- ${safeCodeSpan(f)}`);
-      }
-    }
-
-    if (result.nextToolSuggestions.length > 0) {
-      lines.push('');
-      lines.push('### Next tool suggestions');
-      for (const s of result.nextToolSuggestions) {
-        lines.push(
-          `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-        );
-      }
-    }
+    lines.push(
+      ...spaced(renderConflicts(result.conflicts)),
+      ...spaced(renderListSection('Staged', result.staged.map(renderChangeEntry))),
+      ...spaced(renderListSection('Unstaged', result.unstaged.map(renderChangeEntry))),
+      ...spaced(
+        renderListSection(
+          'Untracked',
+          result.untracked.map((f) => `- ${safeCodeSpan(f)}`),
+        ),
+      ),
+      ...spaced(renderNextToolSuggestions(result.nextToolSuggestions)),
+    );
 
     return [{ type: 'text', text: lines.join('\n') }];
   },

@@ -6,22 +6,27 @@
  */
 
 import { disabledTool, nextToolSuggestionsSchema, tool, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig, isReadOnlyMode } from '@/config/server-config.js';
 import { getGitRunner } from '@/services/git/git-runner.js';
-import {
-  gatherRepoSnapshot,
-  type NextToolSuggestion,
-} from '@/services/git/operations/shared-ops.js';
+import type { NextToolSuggestion } from '@/services/git/operations/next-tool-suggestions.js';
+import { gatherRepoSnapshot } from '@/services/git/operations/repo-snapshot.js';
 import { tryResolveRepository } from '@/services/git/working-directory.js';
+import { renderCommitLine, renderTagLine } from '../format/commits.js';
+import { inlineSafe } from '../format/markdown-safety.js';
+import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
 import {
-  inlineSafe,
-  optionalNonBlank,
+  renderBranchName,
+  renderTracking,
+  renderWorkingTreeCounts,
+} from '../format/repository-state.js';
+import { renderListSection, spaced } from '../format/sections.js';
+import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
-  safeCodeSpan,
   safeNoticeEnrichmentTrailer,
-  safePathSchema,
-} from '../schemas/common.js';
+} from '../schemas/enrichment.js';
+import { optionalNonBlank, safePathSchema } from '../schemas/input-schemas.js';
 
 /** Builds the default goals-strict, mechanism-generic wrap-up protocol updated for 3.0.0 tools. */
 function buildDefaultWrapupProtocol(createTag: boolean): string {
@@ -96,18 +101,32 @@ const DiagnosticsTagSchema = z
 
 const WrapupDiagnosticsSchema = z
   .object({
-    branch: z.string().nullable().describe('Current branch name, or null when detached.'),
-    isClean: z.boolean().describe('True when the working tree and index have no changes.'),
-    stagedCount: z.number().int().min(0).describe('Number of staged changes.'),
-    unstagedCount: z.number().int().min(0).describe('Number of unstaged tracked changes.'),
-    untrackedCount: z.number().int().min(0).describe('Number of untracked files.'),
+    branch: z
+      .string()
+      .nullable()
+      .optional()
+      .describe('Current branch name, or null when detached.'),
+    isClean: z
+      .boolean()
+      .optional()
+      .describe('True when the working tree and index have no changes.'),
+    stagedCount: z.number().int().min(0).optional().describe('Number of staged changes.'),
+    unstagedCount: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe('Number of unstaged tracked changes.'),
+    untrackedCount: z.number().int().min(0).optional().describe('Number of untracked files.'),
     ahead: z.number().int().min(0).optional().describe('Commits ahead of upstream.'),
     behind: z.number().int().min(0).optional().describe('Commits behind upstream.'),
     headTagged: z.boolean().describe('True when at least one tag already points at HEAD.'),
     recentCommits: z.array(DiagnosticsCommitSchema).describe('Up to 5 recent commits.'),
     recentTags: z.array(DiagnosticsTagSchema).describe('Up to 3 recent tags by creator date.'),
   })
-  .describe('Live repository diagnostics gathered to orient the wrap-up workflow.');
+  .describe(
+    'Live repository diagnostics gathered to orient the wrap-up workflow. When the status read fails, branch, the counts, and tracking are omitted and snapshotWarnings names the failure.',
+  );
 
 /** Builds the `git_wrapup_instructions` tool definition, wrapped in `disabledTool()` when read-only. */
 export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
@@ -156,12 +175,29 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
       resolvedRepo: resolvedRepoEnrichmentTrailer,
       notice: safeNoticeEnrichmentTrailer,
       snapshotWarnings: {
-        render(warnings) {
-          if (!warnings || warnings.length === 0) return '';
-          return warnings.map((w) => `Snapshot warning: ${inlineSafe(w)}`).join('\n');
+        render(warnings: string[]) {
+          return warnings.map((w) => `**Snapshot warning:** ${inlineSafe(w)}`).join('\n');
         },
       },
     },
+    errors: [
+      {
+        reason: 'ambiguous_working_directory',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'No path or session repository is set and more than one client root is a git repository.',
+        recovery:
+          'Pass path naming one of the repositories in data.roots, or call git_set_working_dir with it.',
+        thrownBy: 'service',
+      },
+      {
+        reason: 'outside_base_dir',
+        code: JsonRpcErrorCode.Forbidden,
+        when: 'The resolved repository lies outside GIT_BASE_DIR.',
+        recovery:
+          'Use a path inside GIT_BASE_DIR (data.baseDir); call git_set_working_dir with a repository under it.',
+        thrownBy: 'service',
+      },
+    ],
 
     async handler(input, ctx) {
       const serverConfig = getServerConfig();
@@ -171,7 +207,9 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
       const repo = await tryResolveRepository(ctx, input.path);
       if (repo === null) {
         ctx.enrich.notice(
-          'No git repository resolved for this call; diagnostics omitted. Pass path or call git_set_working_dir to include repository diagnostics.',
+          input.path !== undefined
+            ? 'The path argument did not resolve to a git repository; diagnostics omitted. Pass the path of an existing repository to include them.'
+            : 'No git repository resolved for this call; diagnostics omitted. Pass path or call git_set_working_dir to include repository diagnostics.',
         );
         return {
           guidance,
@@ -181,10 +219,14 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
 
       ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-      const runner = getGitRunner();
-      const [snapshotRes, headTagRes] = await Promise.all([
-        gatherRepoSnapshot(repo, ctx),
-        runner.exec(
+      const { snapshot, warnings } = await gatherRepoSnapshot(repo, ctx);
+      const { branch, isClean, stagedCount, unstagedCount, untrackedCount, ahead, behind } =
+        snapshot;
+
+      // An unborn HEAD (head === null) has no tag pointing at it, and `--points-at=HEAD` exits 129 there.
+      let headTagged = false;
+      if (snapshot.head !== null) {
+        const headTagRes = await getGitRunner().exec(
           [
             'for-each-ref',
             '--points-at=HEAD',
@@ -195,11 +237,9 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
           ],
           { cwd: repo.root, allowNonZeroExit: [128] },
           ctx,
-        ),
-      ]);
-
-      const { snapshot, warnings } = snapshotRes;
-      const headTagged = headTagRes.exitCode === 0 && headTagRes.stdout.trim().length > 0;
+        );
+        headTagged = headTagRes.exitCode === 0 && headTagRes.stdout.trim().length > 0;
+      }
 
       if (warnings.length > 0) {
         ctx.enrich({ snapshotWarnings: warnings });
@@ -208,36 +248,32 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
       const pathArg = input.path !== undefined ? { path: input.path } : {};
       const nextToolSuggestions: NextToolSuggestion[] = [];
 
-      if (snapshot.unstagedCount > 0) {
+      // Counts are absent when the status read failed; nothing is suggested from them then.
+      if ((unstagedCount ?? 0) > 0) {
         nextToolSuggestions.push({
           toolName: 'git_diff',
           reason: 'Review unstaged working-tree changes before planning commits.',
           args: { ...pathArg },
         });
       }
-      if (snapshot.stagedCount > 0) {
+      if ((stagedCount ?? 0) > 0) {
         nextToolSuggestions.push({
           toolName: 'git_diff',
           reason: 'Review staged index changes before committing.',
           args: { ...pathArg, staged: true },
         });
       }
-      if (snapshot.untrackedCount > 0 && snapshot.unstagedCount === 0) {
+      if ((untrackedCount ?? 0) > 0 && unstagedCount === 0) {
         nextToolSuggestions.push({
           toolName: 'git_diff',
           reason: 'Review untracked files before planning commits.',
           args: { ...pathArg, includeUntracked: true },
         });
       }
-      if (
-        snapshot.isClean &&
-        snapshot.upstream !== undefined &&
-        snapshot.ahead !== undefined &&
-        snapshot.ahead > 0
-      ) {
+      if (isClean && snapshot.upstream !== undefined && ahead !== undefined && ahead > 0) {
         nextToolSuggestions.push({
           toolName: 'git_log',
-          reason: `Review the ${snapshot.ahead} local commit(s) ahead of ${snapshot.upstream}.`,
+          reason: `Review the ${ahead} local commit(s) ahead of ${snapshot.upstream}.`,
           args: { ...pathArg, revision: `${snapshot.upstream}..HEAD` },
         });
       }
@@ -245,13 +281,13 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
       return {
         guidance,
         diagnostics: {
-          branch: snapshot.branch,
-          isClean: snapshot.isClean,
-          stagedCount: snapshot.stagedCount,
-          unstagedCount: snapshot.unstagedCount,
-          untrackedCount: snapshot.untrackedCount,
-          ...(snapshot.ahead !== undefined ? { ahead: snapshot.ahead } : {}),
-          ...(snapshot.behind !== undefined ? { behind: snapshot.behind } : {}),
+          ...(branch !== undefined ? { branch } : {}),
+          ...(isClean !== undefined ? { isClean } : {}),
+          ...(stagedCount !== undefined ? { stagedCount } : {}),
+          ...(unstagedCount !== undefined ? { unstagedCount } : {}),
+          ...(untrackedCount !== undefined ? { untrackedCount } : {}),
+          ...(ahead !== undefined ? { ahead } : {}),
+          ...(behind !== undefined ? { behind } : {}),
           headTagged,
           recentCommits: snapshot.recentCommits,
           recentTags: snapshot.recentTags,
@@ -265,56 +301,21 @@ export function createGitWrapupInstructionsTool(readOnly = isReadOnlyMode()) {
 
       if (result.diagnostics !== undefined) {
         const d = result.diagnostics;
-        const branchLabel = d.branch !== null ? inlineSafe(d.branch) : '(detached HEAD)';
-        lines.push('');
-        lines.push('---');
-        lines.push('## Repository Diagnostics');
+        const { branch, isClean } = d;
+        const headLine = `**HEAD tagged:** ${d.headTagged}`;
         lines.push(
-          `**Branch:** ${branchLabel} | **Clean:** ${d.isClean} | **HEAD tagged:** ${d.headTagged}`,
+          '',
+          '---',
+          '## Repository Diagnostics',
+          branch !== undefined ? `**Branch:** ${renderBranchName(branch)} | ${headLine}` : headLine,
+          ...(isClean !== undefined ? [renderWorkingTreeCounts({ ...d, isClean })] : []),
+          ...renderTracking(d),
+          ...spaced(renderListSection('Recent commits', d.recentCommits.map(renderCommitLine))),
+          ...spaced(renderListSection('Recent tags', d.recentTags.map(renderTagLine))),
         );
-        lines.push(
-          `**Staged:** ${d.stagedCount} | **Unstaged:** ${d.unstagedCount} | **Untracked:** ${d.untrackedCount}`,
-        );
-        if (d.ahead !== undefined || d.behind !== undefined) {
-          const parts: string[] = [];
-          if (d.ahead !== undefined) parts.push(`ahead ${d.ahead}`);
-          if (d.behind !== undefined) parts.push(`behind ${d.behind}`);
-          lines.push(`**Divergence:** ${parts.join(', ')}`);
-        }
-
-        if (d.recentCommits.length > 0) {
-          lines.push('');
-          lines.push('### Recent commits');
-          for (const c of d.recentCommits) {
-            lines.push(
-              `- ${safeCodeSpan(c.shortHash)} (${safeCodeSpan(c.hash)}) ${inlineSafe(c.subject)} — ${inlineSafe(c.author)} (${inlineSafe(c.date)})`,
-            );
-          }
-        }
-
-        if (d.recentTags.length > 0) {
-          lines.push('');
-          lines.push('### Recent tags');
-          for (const t of d.recentTags) {
-            const meta: string[] = [];
-            if (t.date !== undefined) meta.push(inlineSafe(t.date));
-            if (t.subject !== undefined) meta.push(inlineSafe(t.subject));
-            lines.push(
-              `- ${safeCodeSpan(t.name)}${meta.length > 0 ? ` — ${meta.join(' — ')}` : ''}`,
-            );
-          }
-        }
       }
 
-      if (result.nextToolSuggestions.length > 0) {
-        lines.push('');
-        lines.push('### Next tool suggestions');
-        for (const s of result.nextToolSuggestions) {
-          lines.push(
-            `- ${safeCodeSpan(s.toolName)} ${safeCodeSpan(JSON.stringify(s.args))} — ${inlineSafe(s.reason)}`,
-          );
-        }
-      }
+      lines.push(...spaced(renderNextToolSuggestions(result.nextToolSuggestions)));
 
       return [{ type: 'text', text: lines.join('\n') }];
     },
