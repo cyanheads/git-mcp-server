@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.0.1](changelog/3.0.x/3.0.1.md) — 2026-12-06 · 🛡️ Security
+
+Security fixes: GIT_BASE_DIR containment now checks local clone sources and remote URLs as git opens them, and embedded repositories are refused. Also fixes bare-repository errors, duplicate unmerged diff entries, no_commits on an unborn branch, colon-leading suggested paths, and tag.forceSignAnnotated.
+
 ## [3.0.0](changelog/3.0.x/3.0.0.md) — 2026-12-05 · ⚠️ Breaking · 🛡️ Security
 
 Rebuild on @cyanheads/mcp-ts-core with a redesigned 30-tool surface, pinned recovery captures, declarative rebase plans, three-layer argument safety, and read-only and elicitation modes.

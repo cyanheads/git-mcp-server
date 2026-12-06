@@ -1,7 +1,7 @@
 # Developer Protocol
 
 **Server:** @cyanheads/git-mcp-server
-**Version:** 3.0.0
+**Version:** 3.0.1
 **Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0

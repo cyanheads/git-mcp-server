@@ -6,14 +6,14 @@
     "url": "https://github.com/cyanheads/git-mcp-server",
     "source": "github"
   },
-  "version": "3.0.0",
+  "version": "3.0.1",
   "packages": [
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/git-mcp-server",
       "runtimeHint": "npx",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "environmentVariables": [
         {
           "name": "MCP_LOG_LEVEL",
@@ -121,7 +121,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@cyanheads/git-mcp-server",
       "runtimeHint": "npx",
-      "version": "3.0.0",
+      "version": "3.0.1",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",
