@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [3.0.2](changelog/3.0.x/3.0.2.md) — 2026-12-14
 
-Adds single-tag git_push support and streamed git_show blob line ranges, adds bare-repo and invalid ref-name guards across tools, and fixes git_diff mergeBase, git_merge squash/preview, git_log date validation, pagination notices, empty replay ranges, and delete+tags pushes.
+Adds single-tag git_push support and streamed git_show blob line ranges, adds bare-repo and invalid ref-name guards across tools, and fixes git_diff mergeBase, git_merge squash/preview, git_log resolved date reporting, pagination notices, empty replay ranges, and delete+tags pushes.
 
 ## [3.0.1](changelog/3.0.x/3.0.1.md) — 2026-12-06 · 🛡️ Security
 
