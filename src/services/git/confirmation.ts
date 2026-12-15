@@ -49,7 +49,8 @@ export interface ConfirmationRequest {
 
 /**
  * Enforces confirmation for irreversible operations (`git_clean` with
- * `preview: false` and protected-branch force-push / delete):
+ * `preview: false`, force-push or delete on a protected branch or remote tag,
+ * and force-push with tags):
  *
  * - When `GIT_ELICIT_CONFIRMATION=false`: checks `confirmed === true`, else
  *   throws `ValidationError` (`reason: 'confirmation_required'`).

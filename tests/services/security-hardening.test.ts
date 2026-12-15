@@ -351,6 +351,249 @@ describe('Security hardening regressions (Batch 1)', () => {
       });
     });
 
+    it('pushRemote tag force-push binds approval to tag SHA and URL (TOCTOU) and surfaces tag-specific fallbackHint', async () => {
+      const bare = await makeRepo({ bare: true });
+      const otherBare = await makeRepo({ bare: true });
+      const repo = await makeRepo();
+      repo.git(['remote', 'add', 'origin', bare.dir]);
+      repo.git(['push', '-u', 'origin', 'main']);
+      const c1 = repo.git(['rev-parse', 'HEAD']).trim();
+      repo.git(['tag', 'v1.0.0']);
+      repo.git(['push', 'origin', 'refs/tags/v1.0.0:refs/tags/v1.0.0']);
+
+      const c2 = await repo.commitFile('v2.txt', 'v2\n', 'feat: v2');
+      repo.git(['tag', '-f', 'v1.0.0', c2]);
+
+      initServerConfig({ GIT_ELICIT_CONFIRMATION: 'true' });
+
+      // Round 1: elicits confirmation for forced single-tag overwrite.
+      const round1Ctx = createMockContext();
+      const reqSpy = vi.spyOn(round1Ctx, 'requestInput');
+      const asked = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            force: 'always',
+          },
+          round1Ctx,
+        ),
+      );
+
+      const promptMessage = (
+        asked.inputRequests?.confirm?.params as { message?: string } | undefined
+      )?.message;
+      expect(promptMessage).toContain('v1.0.0');
+      expect(promptMessage).toContain('origin');
+      const fallbackHint = reqSpy.mock.calls[0]?.[1]?.fallbackHint;
+      expect(fallbackHint).toContain('--force --end-of-options');
+      expect(fallbackHint).toContain("'refs/tags/v1.0.0:refs/tags/v1.0.0'");
+
+      const stateKey = `confirm/${asked.requestState as string}`;
+      const record = await round1Ctx.state.get(stateKey);
+      expect(record).not.toBeNull();
+
+      // Move local tag to a third commit before redeeming -> MUST re-prompt (TOCTOU)!
+      const c3 = await repo.commitFile('v3.txt', 'v3\n', 'feat: v3');
+      repo.git(['tag', '-f', 'v1.0.0', c3]);
+
+      const movedCtx = createMockContext({
+        inputResponses: { confirm: { action: 'accept', content: { confirm: true } } },
+        requestState: asked.requestState,
+      });
+      await movedCtx.state.set(stateKey, record);
+
+      const reaskedOnMove = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            force: 'always',
+          },
+          movedCtx,
+        ),
+      );
+      expect(reaskedOnMove.requestState).not.toBe(asked.requestState);
+      expect(bare.git(['rev-parse', 'refs/tags/v1.0.0']).trim()).toBe(c1);
+
+      // Re-point remote URL before redeeming the new approval -> MUST re-prompt!
+      const stateKey2 = `confirm/${reaskedOnMove.requestState as string}`;
+      const record2 = await movedCtx.state.get(stateKey2);
+      repo.git(['remote', 'set-url', 'origin', otherBare.dir]);
+
+      const repointedCtx = createMockContext({
+        inputResponses: { confirm: { action: 'accept', content: { confirm: true } } },
+        requestState: reaskedOnMove.requestState,
+      });
+      await repointedCtx.state.set(stateKey2, record2);
+
+      const reaskedOnUrl = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            force: 'always',
+          },
+          repointedCtx,
+        ),
+      );
+      expect(reaskedOnUrl.requestState).not.toBe(reaskedOnMove.requestState);
+      expect(otherBare.git(['tag', '--list', 'v1.0.0']).trim()).toBe('');
+
+      // Restore original remote and redeem a fresh matching approval -> succeeds.
+      repo.git(['remote', 'set-url', 'origin', bare.dir]);
+      const freshCtx = createMockContext();
+      const freshAsked = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            force: 'always',
+          },
+          freshCtx,
+        ),
+      );
+      const freshKey = `confirm/${freshAsked.requestState as string}`;
+      const freshRecord = await freshCtx.state.get(freshKey);
+
+      const confirmCtx = createMockContext({
+        inputResponses: { confirm: { action: 'accept', content: { confirm: true } } },
+        requestState: freshAsked.requestState,
+      });
+      await confirmCtx.state.set(freshKey, freshRecord);
+
+      const pushed = await pushRemote(
+        {
+          path: repo.dir,
+          remote: 'origin',
+          tag: 'v1.0.0',
+          force: 'always',
+        },
+        confirmCtx,
+      );
+      expect(pushed.updates).toMatchObject([
+        { localRef: 'refs/tags/v1.0.0', remoteRef: 'refs/tags/v1.0.0', result: 'forced' },
+      ]);
+      expect(bare.git(['rev-parse', 'refs/tags/v1.0.0']).trim()).toBe(c3);
+    });
+
+    it('pushRemote tag delete under GIT_ELICIT_CONFIRMATION enforces elicitation, surfaces tag fallbackHint, and handles decline and accept', async () => {
+      const bare = await makeRepo({ bare: true });
+      const repo = await makeRepo();
+      repo.git(['remote', 'add', 'origin', bare.dir]);
+      repo.git(['push', '-u', 'origin', 'main']);
+      repo.git(['tag', 'v1.0.0']);
+      repo.git(['push', 'origin', 'refs/tags/v1.0.0:refs/tags/v1.0.0']);
+
+      initServerConfig({ GIT_ELICIT_CONFIRMATION: 'true' });
+
+      const round1Ctx = createMockContext();
+      const reqSpy = vi.spyOn(round1Ctx, 'requestInput');
+      const asked = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            delete: true,
+          },
+          round1Ctx,
+        ),
+      );
+
+      const fallbackHint = reqSpy.mock.calls[0]?.[1]?.fallbackHint;
+      expect(fallbackHint).toContain('--delete --end-of-options');
+      expect(fallbackHint).toContain("'refs/tags/v1.0.0'");
+
+      const stateKey = `confirm/${asked.requestState as string}`;
+      const record = await round1Ctx.state.get(stateKey);
+
+      // Decline throws confirmation_declined and leaves remote tag intact.
+      const declineCtx = createMockContext({
+        inputResponses: { confirm: { action: 'decline' } },
+        requestState: asked.requestState,
+      });
+      await declineCtx.state.set(stateKey, record);
+
+      await expect(
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            delete: true,
+          },
+          declineCtx,
+        ),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'confirmation_declined' },
+      });
+      expect(bare.git(['tag', '--list', 'v1.0.0']).trim()).toBe('v1.0.0');
+
+      // Fresh elicitation + accept deletes the remote tag.
+      const askAgainCtx = createMockContext();
+      const asked2 = await expectInputRequired(() =>
+        pushRemote(
+          {
+            path: repo.dir,
+            remote: 'origin',
+            tag: 'v1.0.0',
+            delete: true,
+          },
+          askAgainCtx,
+        ),
+      );
+      const stateKey2 = `confirm/${asked2.requestState as string}`;
+      const record2 = await askAgainCtx.state.get(stateKey2);
+
+      const acceptCtx = createMockContext({
+        inputResponses: { confirm: { action: 'accept', content: { confirm: true } } },
+        requestState: asked2.requestState,
+      });
+      await acceptCtx.state.set(stateKey2, record2);
+
+      const deleted = await pushRemote(
+        {
+          path: repo.dir,
+          remote: 'origin',
+          tag: 'v1.0.0',
+          delete: true,
+        },
+        acceptCtx,
+      );
+      expect(deleted.updates).toEqual([{ remoteRef: 'refs/tags/v1.0.0', result: 'deleted' }]);
+      expect(bare.git(['tag', '--list', 'v1.0.0']).trim()).toBe('');
+    });
+
+    it('gitPushTool input schema carries tag with leading-dash/+ safety in both standard and GIT_ELICIT_CONFIRMATION modes', async () => {
+      for (const elicit of ['false', 'true'] as const) {
+        vi.stubEnv('GIT_ELICIT_CONFIRMATION', elicit);
+        vi.resetModules();
+        const { gitPushTool } = await import('@/mcp-server/tools/definitions/git-push.tool.js');
+        const shapeKeys = Object.keys(gitPushTool.input.shape);
+        expect(shapeKeys).toContain('tag');
+        if (elicit === 'true') {
+          expect(shapeKeys).not.toContain('confirmed');
+        } else {
+          expect(shapeKeys).toContain('confirmed');
+        }
+
+        expect(gitPushTool.input.safeParse({ tag: 'v1.2.3' }).success).toBe(true);
+        expect(gitPushTool.input.parse({ tag: '   ' }).tag).toBeUndefined();
+        for (const bad of ['-f', '--delete', '+v1.2.3', 'v1 2', 'v1\n2']) {
+          expect(gitPushTool.input.safeParse({ tag: bad }).success, `${elicit}: ${bad}`).toBe(
+            false,
+          );
+        }
+      }
+      vi.resetModules();
+    });
+
     it('cleanRepository approval for {a.txt} cannot be redeemed after secret.txt appears (TOCTOU)', async () => {
       const repo = await makeRepo();
       await repo.writeFile('a.txt', 'disposable\n');

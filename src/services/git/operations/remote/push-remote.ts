@@ -1,9 +1,9 @@
 /**
  * @fileoverview `git_push` domain operation: publishes refs, sets upstream,
- * pushes tags, or deletes a remote branch after configured-remote and
- * `GIT_BASE_DIR` checks, gating protected-branch force-push/delete and forced
- * tag overwrites on destructive confirmation, and classifying porcelain
- * rejections.
+ * pushes tags (bulk or a single named tag), or deletes a remote branch or tag
+ * after configured-remote and `GIT_BASE_DIR` checks, gating protected-branch
+ * force-push/delete, forced tag overwrites, and remote tag deletion on
+ * destructive confirmation, and classifying porcelain rejections.
  * @module services/git/operations/remote/push-remote
  */
 
@@ -43,6 +43,7 @@ export interface PushRemoteInput {
   remote?: string | undefined;
   remoteBranch?: string | undefined;
   setUpstream?: boolean | undefined;
+  tag?: string | undefined;
   tags?: PushTagsMode | undefined;
 }
 
@@ -56,13 +57,47 @@ export interface PushRemoteResult {
 }
 
 /**
- * Publishes local refs, sets upstream tracking, pushes tags, or deletes a
- * remote branch. Verifies the target remote is configured, gates force-push
- * and delete of a `GIT_PROTECTED_BRANCHES` branch, and any forced tag push, on
- * `requireDestructiveConfirmation`, builds refspecs server-side, and classifies
- * `git push --porcelain` rejections.
+ * Publishes local refs, sets upstream tracking, pushes tags (bulk or a single
+ * named tag), or deletes a remote branch or tag. Rejects incompatible option
+ * combinations up front, verifies the target remote is configured, gates
+ * force-push and delete of a `GIT_PROTECTED_BRANCHES` branch, forced tag
+ * pushes, and remote tag deletion on `requireDestructiveConfirmation`, builds
+ * refspecs server-side, and classifies `git push --porcelain` rejections.
  */
 export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<PushRemoteResult> {
+  const forceMode: PushForceMode = input.force ?? 'none';
+  const tagsMode: PushTagsMode = input.tags ?? 'none';
+  const isDelete = input.delete === true;
+  const isDryRun = input.dryRun === true;
+  const targetTag = input.tag;
+
+  if (isDelete && tagsMode !== 'none') {
+    throw validationError(
+      'Cannot combine delete: true with tags ("follow" or "all"); delete the remote ref with tags: "none" and push tags in a separate call.',
+      { reason: 'invalid_combination', fields: ['delete', 'tags'] },
+    );
+  }
+
+  if (targetTag !== undefined) {
+    const conflictingFields: string[] = [];
+    if (input.branch !== undefined) conflictingFields.push('branch');
+    if (input.remoteBranch !== undefined) conflictingFields.push('remoteBranch');
+    if (input.setUpstream === true) conflictingFields.push('setUpstream');
+    if (tagsMode !== 'none') conflictingFields.push('tags');
+    if (!isDelete && forceMode === 'with-lease') conflictingFields.push('force');
+
+    if (conflictingFields.length > 0) {
+      const detail =
+        conflictingFields.length === 1 && conflictingFields[0] === 'force'
+          ? 'Cannot combine tag with force: "with-lease" because git has no remote-tracking refs for tags; use force: "always" to overwrite a remote tag.'
+          : `Cannot combine tag with ${conflictingFields.join(', ')}.`;
+      throw validationError(detail, {
+        reason: 'invalid_combination',
+        fields: ['tag', ...conflictingFields],
+      });
+    }
+  }
+
   const repo = await resolveRepository(ctx, input.path);
   ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
@@ -73,15 +108,10 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
       readRemoteConfig(repo.root, ctx),
     ]);
 
-    const forceMode: PushForceMode = input.force ?? 'none';
-    const tagsMode: PushTagsMode = input.tags ?? 'none';
-    const isDelete = input.delete === true;
-    const isDryRun = input.dryRun === true;
-    const localBranch = input.branch ?? currentBranch ?? undefined;
-
+    const upstreamLookupBranch = input.branch ?? currentBranch ?? undefined;
     const upstreamRemote =
-      input.remote === undefined && localBranch !== undefined
-        ? (await readBranchUpstreamConfig(repo.root, localBranch, ctx)).remote
+      input.remote === undefined && upstreamLookupBranch !== undefined
+        ? (await readBranchUpstreamConfig(repo.root, upstreamLookupBranch, ctx)).remote
         : undefined;
     const targetRemote =
       input.remote ??
@@ -96,69 +126,111 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
 
     await assertRemotesContained(repo.root, remoteConfig, [targetRemote]);
 
-    const targetRemoteBranch = input.remoteBranch ?? localBranch;
+    const localBranch = targetTag === undefined ? upstreamLookupBranch : undefined;
+    const targetRemoteBranch =
+      targetTag === undefined ? (input.remoteBranch ?? localBranch) : undefined;
 
-    if (isDelete && targetRemoteBranch === undefined) {
-      throw validationError(
-        'Specify remoteBranch or branch to delete on the remote (HEAD is detached).',
-        { reason: 'no_upstream' },
-      );
+    if (targetTag === undefined) {
+      if (isDelete && targetRemoteBranch === undefined) {
+        throw validationError(
+          'Specify remoteBranch or branch to delete on the remote (HEAD is detached).',
+          { reason: 'no_upstream' },
+        );
+      }
+
+      if (!isDelete && localBranch === undefined && tagsMode !== 'all') {
+        throw validationError(
+          'HEAD is detached and no branch was specified to push; pass branch or set tags to "all".',
+          { reason: 'no_upstream' },
+        );
+      }
     }
 
-    if (!isDelete && localBranch === undefined && tagsMode !== 'all') {
-      throw validationError(
-        'HEAD is detached and no branch was specified to push; pass branch or set tags to "all".',
-        { reason: 'no_upstream' },
-      );
-    }
+    const refspec =
+      targetTag !== undefined
+        ? isDelete
+          ? `refs/tags/${targetTag}`
+          : `refs/tags/${targetTag}:refs/tags/${targetTag}`
+        : isDelete && targetRemoteBranch !== undefined
+          ? `refs/heads/${targetRemoteBranch}`
+          : localBranch !== undefined && targetRemoteBranch !== undefined
+            ? `refs/heads/${localBranch}:refs/heads/${targetRemoteBranch}`
+            : undefined;
 
-    // Confirmation gate for protected-branch force-push/delete or forced tag overwrites (skipped on dryRun).
-    const isProtected =
-      targetRemoteBranch !== undefined &&
-      matchesProtectedBranch(targetRemoteBranch, getServerConfig().protectedBranches);
-    const isForcedTagOverwrite = forceMode !== 'none' && tagsMode !== 'none';
-    const requiresConfirmation =
-      !isDryRun && (((forceMode !== 'none' || isDelete) && isProtected) || isForcedTagOverwrite);
+    // Confirmation gate for protected-branch force-push/delete, forced tag overwrites, and remote tag deletion (skipped on dryRun).
+    if (!isDryRun) {
+      const isProtected =
+        targetTag === undefined &&
+        targetRemoteBranch !== undefined &&
+        matchesProtectedBranch(targetRemoteBranch, getServerConfig().protectedBranches);
+      const requiresConfirmation =
+        targetTag !== undefined
+          ? isDelete || forceMode === 'always'
+          : ((forceMode !== 'none' || isDelete) && isProtected) ||
+            (!isDelete && forceMode !== 'none' && tagsMode !== 'none');
 
-    if (requiresConfirmation) {
-      const localBranchSha =
-        !isDelete && localBranch !== undefined
-          ? ((await resolveRefSha(repo.root, `refs/heads/${localBranch}`, ctx)) ?? '(none)')
-          : '(none)';
-      // The push URL (redacted: the target is echoed in error data) keeps an approval from following a re-pointed remote.
-      const pushUrl = remoteConfig.remotes.find((r) => r.name === targetRemote)?.pushUrl;
-      const boundTarget = `${repo.root}:${targetRemote}/${targetRemoteBranch ?? '(tags)'}:url=${pushUrl}:force=${forceMode}:delete=${String(isDelete)}:tags=${tagsMode}:local=${localBranch ?? '(none)'}:${localBranchSha}`;
+      if (requiresConfirmation) {
+        // The push URL (redacted: the target is echoed in error data) keeps an approval from following a re-pointed remote.
+        const pushUrl = remoteConfig.remotes.find((r) => r.name === targetRemote)?.pushUrl;
+        const localRefForBind =
+          targetTag !== undefined
+            ? `refs/tags/${targetTag}`
+            : localBranch !== undefined
+              ? `refs/heads/${localBranch}`
+              : undefined;
+        const localRefSha =
+          !isDelete && localRefForBind !== undefined
+            ? ((await resolveRefSha(repo.root, localRefForBind, ctx)) ?? '(none)')
+            : '(none)';
+        const manualFlags = isDelete
+          ? '--delete'
+          : `${forceMode === 'with-lease' ? '--force-with-lease' : '--force'}${tagsMode === 'all' ? ' --tags' : tagsMode === 'follow' ? ' --follow-tags' : ''}`;
+        const manualArgs = `${manualFlags} --end-of-options ${posixShellQuote(targetRemote)}${refspec !== undefined ? ` ${posixShellQuote(refspec)}` : ''}`;
 
-      const forceFlag = forceMode === 'with-lease' ? '--force-with-lease' : '--force';
-      const tagsFlag =
-        tagsMode === 'all' ? ' --tags' : tagsMode === 'follow' ? ' --follow-tags' : '';
-      const manualArgs = isDelete
-        ? `--delete --end-of-options ${posixShellQuote(targetRemote)} ${posixShellQuote(`refs/heads/${targetRemoteBranch ?? ''}`)}`
-        : localBranch !== undefined && targetRemoteBranch !== undefined
-          ? `${forceFlag}${tagsFlag} --end-of-options ${posixShellQuote(targetRemote)} ${posixShellQuote(`refs/heads/${localBranch}:refs/heads/${targetRemoteBranch}`)}`
-          : `${forceFlag}${tagsFlag} --end-of-options ${posixShellQuote(targetRemote)}`;
+        let boundTarget: string;
+        let message: string;
+        let notConfirmedMessage: string;
+        let declinedMessage: string;
 
-      const targetDisplay =
-        targetRemoteBranch !== undefined
-          ? `${targetRemote}/${targetRemoteBranch}`
-          : `${targetRemote} (tags)`;
-      const actionLabel = isDelete
-        ? 'Delete'
-        : `Force-push (${forceMode}${tagsMode !== 'none' ? `, tags=${tagsMode}` : ''}) to`;
-      const targetKind = isProtected ? 'protected remote branch' : 'remote target';
-      const consequence = isProtected
-        ? 'This rewrites or removes shared history.'
-        : 'This can overwrite existing remote tags.';
+        if (targetTag !== undefined) {
+          boundTarget = `${repo.root}:${targetRemote}/refs/tags/${targetTag}:url=${pushUrl}:force=${forceMode}:delete=${String(isDelete)}:tag=${targetTag}:${localRefSha}`;
+          message = isDelete
+            ? `Delete remote tag "${targetTag}" on "${targetRemote}" in ${repo.root}? This removes a published tag from the remote.`
+            : `Force-push (always) tag "${targetTag}" to "${targetRemote}" in ${repo.root}? This can overwrite an existing remote tag.`;
+          notConfirmedMessage = isDelete
+            ? `Deleting remote tag "${targetTag}" on "${targetRemote}" requires explicit confirmation.`
+            : `Force-pushing tag "${targetTag}" to "${targetRemote}" requires explicit confirmation.`;
+          declinedMessage = isDelete
+            ? `Confirmation declined; did not delete remote tag "${targetTag}" on "${targetRemote}".`
+            : `Confirmation declined; did not force-push tag "${targetTag}" to "${targetRemote}".`;
+        } else {
+          boundTarget = `${repo.root}:${targetRemote}/${targetRemoteBranch ?? '(tags)'}:url=${pushUrl}:force=${forceMode}:delete=${String(isDelete)}:tags=${tagsMode}:local=${localBranch ?? '(none)'}:${localRefSha}`;
+          const targetDisplay =
+            targetRemoteBranch !== undefined
+              ? `${targetRemote}/${targetRemoteBranch}`
+              : `${targetRemote} (tags)`;
+          const actionLabel = isDelete
+            ? 'Delete'
+            : `Force-push (${forceMode}${tagsMode !== 'none' ? `, tags=${tagsMode}` : ''}) to`;
+          const targetKind = isProtected ? 'protected remote branch' : 'remote target';
+          const consequence = isProtected
+            ? 'This rewrites or removes shared history.'
+            : 'This can overwrite existing remote tags.';
+          message = `${actionLabel} ${targetKind} "${targetDisplay}" in ${repo.root}? ${consequence}`;
+          notConfirmedMessage = `${actionLabel} ${targetKind} "${targetDisplay}" requires explicit confirmation.`;
+          declinedMessage = `Confirmation declined; did not ${isDelete ? 'delete' : 'force-push'} ${targetKind} "${targetDisplay}".`;
+        }
 
-      await requireDestructiveConfirmation(ctx, {
-        operation: isDelete ? 'git_push:delete' : 'git_push',
-        target: boundTarget,
-        ...(input.confirmed !== undefined ? { confirmed: input.confirmed } : {}),
-        message: `${actionLabel} ${targetKind} "${targetDisplay}" in ${repo.root}? ${consequence}`,
-        notConfirmedMessage: `${actionLabel} ${targetKind} "${targetDisplay}" requires explicit confirmation.`,
-        declinedMessage: `Confirmation declined; did not ${isDelete ? 'delete' : 'force-push'} ${targetKind} "${targetDisplay}".`,
-        fallbackHint: `Run manually: git -C ${posixShellQuote(repo.root)} push ${manualArgs}`,
-      });
+        await requireDestructiveConfirmation(ctx, {
+          operation: isDelete ? 'git_push:delete' : 'git_push',
+          target: boundTarget,
+          ...(input.confirmed !== undefined ? { confirmed: input.confirmed } : {}),
+          message,
+          notConfirmedMessage,
+          declinedMessage,
+          fallbackHint: `Run manually: git -C ${posixShellQuote(repo.root)} push ${manualArgs}`,
+        });
+      }
     }
 
     const pushArgs: string[] = ['push', '--porcelain'];
@@ -174,18 +246,16 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
     if (isDryRun) pushArgs.push('--dry-run');
 
     pushArgs.push('--end-of-options', targetRemote);
-
-    if (isDelete && targetRemoteBranch !== undefined) {
-      pushArgs.push(`refs/heads/${targetRemoteBranch}`);
-    } else if (localBranch !== undefined && targetRemoteBranch !== undefined) {
-      pushArgs.push(`refs/heads/${localBranch}:refs/heads/${targetRemoteBranch}`);
+    if (refspec !== undefined) {
+      pushArgs.push(refspec);
     }
 
     ctx.log.info('Pushing refs to remote', {
       root: repo.root,
       remote: targetRemote,
-      branch: localBranch,
-      remoteBranch: targetRemoteBranch,
+      ...(targetTag !== undefined
+        ? { tag: targetTag }
+        : { branch: localBranch, remoteBranch: targetRemoteBranch }),
       force: forceMode,
       delete: isDelete,
       dryRun: isDryRun,
@@ -240,7 +310,7 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
     return {
       remote: targetRemote,
       updates: parsed.updates,
-      upstreamSet: Boolean(input.setUpstream && !isDelete && !isDryRun),
+      upstreamSet: Boolean(input.setUpstream && targetTag === undefined && !isDelete && !isDryRun),
       dryRun: isDryRun,
       ...(parsed.remoteMessages.length > 0 ? { remoteMessages: parsed.remoteMessages } : {}),
     };

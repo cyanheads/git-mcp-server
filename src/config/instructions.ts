@@ -54,8 +54,8 @@ export function buildServerInstructions(options: ServerInstructionsOptions): str
     );
     sentences.push(
       options.elicitConfirmation
-        ? 'git_clean and force-pushing or deleting a protected branch require confirmation from the user.'
-        : 'git_clean and force-pushing or deleting a protected branch require confirmed: true.',
+        ? 'git_clean, force-pushing or deleting a protected branch or tag, and force-pushing with tags require confirmation from the user.'
+        : 'git_clean, force-pushing or deleting a protected branch or tag, and force-pushing with tags require confirmed: true.',
     );
   }
 

@@ -1,7 +1,7 @@
 /**
  * @fileoverview MCP tool definition for `git_push` — publish local branches and
- * tags, configure upstream tracking, or delete remote branches with
- * protected-branch confirmation gating.
+ * tags (bulk or a single named tag), configure upstream tracking, or delete a
+ * remote branch or tag with protected-branch and tag confirmation gating.
  * @module mcp-server/tools/definitions/git-push
  */
 
@@ -32,33 +32,40 @@ const basePushInputFields = {
     'Repository path (absolute, or relative to the active session repository). Omit to use the active repository.',
   ),
   remote: optionalNonBlank(safeRemoteNameSchema).describe(
-    'Configured remote name. Defaults to the upstream remote of the pushed branch, else "origin".',
+    'Configured remote name. Defaults to the upstream remote of the pushed branch (or current branch when pushing a tag), else "origin".',
   ),
   branch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
-    'Local branch to push. Defaults to the currently checked-out branch.',
+    'Local branch to push. Defaults to the currently checked-out branch. Mutually exclusive with tag.',
   ),
   remoteBranch: optionalNonBlank(safeBranchOrTagNameSchema).describe(
-    'Destination branch name on the remote. Defaults to the same name as branch.',
+    'Destination branch name on the remote. Defaults to the same name as branch. Mutually exclusive with tag.',
+  ),
+  tag: optionalNonBlank(safeBranchOrTagNameSchema).describe(
+    'Single local tag to push (refs/tags/<tag>:refs/tags/<tag>), or remote tag to delete when delete is true. Works on detached HEAD. Mutually exclusive with branch, remoteBranch, setUpstream: true, tags ("follow" or "all"), and non-delete force: "with-lease".',
   ),
   setUpstream: z
     .boolean()
     .default(false)
-    .describe('Configure upstream tracking (--set-upstream) for the pushed branch.'),
+    .describe(
+      'Configure upstream tracking (--set-upstream) for the pushed branch. Mutually exclusive with tag.',
+    ),
   force: z
     .enum(['none', 'with-lease', 'always'])
     .default('none')
     .describe(
-      'Force-push mode: "none" (default), "with-lease" (refuses if remote moved since last fetch), or "always" (unconditional force).',
+      'Force-push mode: "none" (default), "with-lease" (refuses if remote moved since last fetch; not supported for non-delete tag pushes), or "always" (unconditional force; required to overwrite a remote tag).',
     ),
   delete: z
     .boolean()
     .default(false)
-    .describe('Delete remoteBranch (defaulting to branch) on the remote instead of pushing.'),
+    .describe(
+      'Delete remoteBranch (defaulting to branch), or tag when tag is set, on the remote instead of pushing. Mutually exclusive with tags ("follow" or "all").',
+    ),
   tags: z
     .enum(['none', 'follow', 'all'])
     .default('none')
     .describe(
-      'Tag publishing mode: "none" (default), "follow" (annotated tags reachable from pushed commits), or "all" (all local tags).',
+      'Tag publishing mode: "none" (default), "follow" (annotated tags reachable from pushed commits), or "all" (all local tags). Mutually exclusive with delete: true and tag.',
     ),
   dryRun: z
     .boolean()
@@ -74,14 +81,14 @@ const pushInputSchema = isElicitConfirmationMode()
         .boolean()
         .default(false)
         .describe(
-          'Required true for force-push or delete targeting a protected branch (GIT_PROTECTED_BRANCHES), and for any force-push with tags. Ignored on dryRun.',
+          'Required true for force-push or delete targeting a protected branch (GIT_PROTECTED_BRANCHES), any force-push with tags ("follow" or "all"), force-pushing a single tag (force: "always"), or deleting a remote tag. Ignored on dryRun.',
         ),
     });
 
 export const gitPushTool = tool('git_push', {
   title: 'Git Push',
   description:
-    'Publish local commits and tags to a configured remote, set upstream tracking, or delete a remote branch. Force-pushing or deleting a branch matching GIT_PROTECTED_BRANCHES, or force-pushing tags (which can move published tags), requires explicit confirmation unless dryRun is true. Only configured remote names are accepted.',
+    'Publish local commits or tags to a configured remote, set upstream tracking, or delete a remote branch or tag. Pass tag to push or delete a single named tag (including from detached HEAD). Force-pushing or deleting a branch matching GIT_PROTECTED_BRANCHES, force-pushing tags (which can move published tags), or deleting a remote tag requires explicit confirmation unless dryRun is true. Only configured remote names are accepted.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: true,
@@ -127,6 +134,22 @@ export const gitPushTool = tool('git_push', {
   },
   errors: [
     {
+      reason: 'invalid_combination',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Incompatible options were combined: delete: true with tags ("follow" or "all"), or tag with branch, remoteBranch, setUpstream: true, tags ("follow" or "all"), or non-delete force: "with-lease" (data.fields).',
+      recovery:
+        'Remove the conflicting fields in data.fields: delete branches with tags "none", omit branch/remoteBranch/setUpstream/tags when passing tag, and use force "always" to overwrite a remote tag.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'branch, remoteBranch, or tag violates git ref-format rules or contains a refspec separator.',
+      recovery:
+        'Pass a plain branch or tag name that satisfies git check-ref-format (no "..", control characters, or ":" refspec separators).',
+      thrownBy: 'service',
+    },
+    {
       reason: 'non_fast_forward',
       code: JsonRpcErrorCode.Conflict,
       when: 'The remote branch contains commits that the local branch lacks.',
@@ -153,9 +176,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'confirmation_required',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Force-push or delete targeted a protected branch, or a force-push included tags, without confirmed set to true.',
+      when: 'Force-push or delete targeted a protected branch, a force-push included tags, or a single-tag force-push or delete ran without confirmed set to true.',
       recovery:
-        'Force-pushing or deleting a protected branch rewrites shared history, and a forced tag push can move published tags; retry with confirmed true only if intended.',
+        'Force-pushing or deleting a protected branch rewrites shared history, and force-pushing or deleting remote tags alters published tags; retry with confirmed true only if intended.',
       thrownBy: 'service',
     },
     {
@@ -163,7 +186,7 @@ export const gitPushTool = tool('git_push', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The user declined or cancelled the interactive confirmation prompt.',
       recovery:
-        'The user declined the destructive push; push without force or target a different branch.',
+        'The user declined the destructive push; push without force or target a different branch or tag.',
       thrownBy: 'service',
     },
     {
@@ -177,8 +200,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'no_upstream',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'No upstream remote or local branch could be determined for the push.',
-      recovery: 'Pass remote and branch explicitly, or set setUpstream true on the first push.',
+      when: 'No upstream remote, local branch, or tag could be determined for the push.',
+      recovery:
+        'Pass remote (and branch or tag) explicitly, or set setUpstream true on the first branch push.',
       thrownBy: 'service',
     },
     {
@@ -192,9 +216,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'branch names no local branch.',
+      when: 'branch names no local branch, or tag names no local tag.',
       recovery:
-        "Check the name with git_list_refs { kind: 'branches' }, or omit branch to push the current branch.",
+        'Check the name with git_list_refs { kind: "branches" } or { kind: "tags" }, or omit branch to push the current branch.',
       thrownBy: 'service',
     },
     {

@@ -789,6 +789,373 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
       expect(reasked.requestState).not.toBe(asked.requestState);
       expect(otherBare.git(['branch', '--list', 'main']).trim()).toBe('');
     });
+
+    it('characterizes delete: true with tags: none tolerating force and setUpstream on a non-protected branch', async () => {
+      const { bare } = await setupBareAndPeer();
+      repo.git(['checkout', '-b', 'feature/delete-me']);
+      await repo.commitFile('del.txt', 'x\n', 'feat: delete target');
+      repo.git(['push', 'origin', 'feature/delete-me']);
+      repo.git(['checkout', 'main']);
+
+      const res = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        remoteBranch: 'feature/delete-me',
+        delete: true,
+        tags: 'none',
+        force: 'always',
+        setUpstream: true,
+      });
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        dryRun: false,
+        updates: [{ remoteRef: 'refs/heads/feature/delete-me', result: 'deleted' }],
+      });
+      expect(bare.git(['branch', '--list', 'feature/delete-me']).trim()).toBe('');
+    });
+
+    const invalidCombinationHint =
+      'Remove the conflicting fields in data.fields: delete branches with tags "none", omit branch/remoteBranch/setUpstream/tags when passing tag, and use force "always" to overwrite a remote tag.';
+
+    it.each([
+      { label: 'tags: follow', tags: 'follow' as const, extra: {} },
+      { label: 'tags: all', tags: 'all' as const, extra: {} },
+      { label: 'tags: all with dryRun: true', tags: 'all' as const, extra: { dryRun: true } },
+      {
+        label: 'tags: follow with dryRun: true',
+        tags: 'follow' as const,
+        extra: { dryRun: true },
+      },
+      {
+        label: 'tags: all with force: always (before confirmation)',
+        tags: 'all' as const,
+        extra: { force: 'always' as const },
+      },
+    ])(
+      'rejects delete: true combined with $label as invalid_combination before confirmation or git',
+      async ({ tags, extra }) => {
+        const { bare } = await setupBareAndPeer();
+        repo.git(['checkout', '-b', 'feature/keep']);
+        await repo.commitFile('keep.txt', 'keep\n', 'feat: keep');
+        repo.git(['push', 'origin', 'feature/keep']);
+
+        const res = await runToolContract(gitPushTool, {
+          path: repo.dir,
+          remote: 'origin',
+          remoteBranch: 'feature/keep',
+          delete: true,
+          tags,
+          ...extra,
+        });
+        const err = expectDeclaredFailure(
+          res,
+          'invalid_combination',
+          JsonRpcErrorCode.ValidationError,
+          invalidCombinationHint,
+        );
+        expect(err.data?.fields).toEqual(['delete', 'tags']);
+        // Remote branch was never deleted.
+        expect(bare.git(['branch', '--list', 'feature/keep']).trim()).toBe('feature/keep');
+      },
+    );
+
+    it('pushes a single lightweight or annotated tag (including up-to-date and detached HEAD) and reports ref_not_found when missing', async () => {
+      const { bare } = await setupBareAndPeer();
+      repo.git(['tag', 'v1.0.0-lw']);
+      repo.git(['tag', '-a', 'v1.0.0', '-m', 'Release v1.0.0']);
+      repo.git(['tag', 'v1.0.0-other']);
+
+      // 1) Push lightweight tag only — other local tags stay unpublished.
+      const lwRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v1.0.0-lw',
+      });
+      expect(lwRes.isError).not.toBe(true);
+      expect(getStructured(lwRes)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        dryRun: false,
+        updates: [
+          { localRef: 'refs/tags/v1.0.0-lw', remoteRef: 'refs/tags/v1.0.0-lw', result: 'new' },
+        ],
+      });
+      expect(getText(lwRes.content)).toContain(
+        '- `new` `refs/tags/v1.0.0-lw` -> `refs/tags/v1.0.0-lw`',
+      );
+      expect(bare.git(['tag', '--list']).trim().split('\n')).toEqual(['v1.0.0-lw']);
+
+      // 2) Re-pushing unchanged tag reports up-to-date.
+      const upToDateRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v1.0.0-lw',
+      });
+      expect(upToDateRes.isError).not.toBe(true);
+      expect(getStructured(upToDateRes)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        updates: [
+          {
+            localRef: 'refs/tags/v1.0.0-lw',
+            remoteRef: 'refs/tags/v1.0.0-lw',
+            result: 'up-to-date',
+          },
+        ],
+      });
+
+      // 3) Detached HEAD: push annotated tag without specifying remote (falls back to origin).
+      repo.git(['checkout', '--detach', 'HEAD']);
+      const annRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        tag: 'v1.0.0',
+      });
+      expect(annRes.isError).not.toBe(true);
+      expect(getStructured(annRes)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        dryRun: false,
+        updates: [{ localRef: 'refs/tags/v1.0.0', remoteRef: 'refs/tags/v1.0.0', result: 'new' }],
+      });
+      expect(bare.git(['tag', '--list']).trim().split('\n').sort()).toEqual([
+        'v1.0.0',
+        'v1.0.0-lw',
+      ]);
+
+      // 4) Missing local tag fails with ref_not_found.
+      const missingRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v9.9.9-missing',
+      });
+      expect(expectErrorReason(missingRes, 'ref_not_found').code).toBe(JsonRpcErrorCode.NotFound);
+
+      // 5) Detached HEAD with no origin and no explicit remote -> no_upstream; explicit remote works.
+      repo.git(['remote', 'rename', 'origin', 'upstream']);
+      const noRemoteRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        tag: 'v1.0.0-other',
+      });
+      expect(expectErrorReason(noRemoteRes, 'no_upstream').code).toBe(
+        JsonRpcErrorCode.ValidationError,
+      );
+
+      const explicitRemoteRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'upstream',
+        tag: 'v1.0.0-other',
+      });
+      expect(explicitRemoteRes.isError).not.toBe(true);
+      expect(getStructured(explicitRemoteRes)).toMatchObject({
+        remote: 'upstream',
+        upstreamSet: false,
+        updates: [
+          {
+            localRef: 'refs/tags/v1.0.0-other',
+            remoteRef: 'refs/tags/v1.0.0-other',
+            result: 'new',
+          },
+        ],
+      });
+    });
+
+    it('handles single-tag remote_tag_exists, dryRun bypass, forced overwrite, and confirmed delete (with force tolerated)', async () => {
+      const { bare } = await setupBareAndPeer();
+      const c1 = repo.git(['rev-parse', 'HEAD']).trim();
+      const c1Short = repo.git(['rev-parse', '--short', c1]).trim();
+      repo.git(['tag', 'v2.0.0']);
+      repo.git(['push', 'origin', 'refs/tags/v2.0.0:refs/tags/v2.0.0']);
+
+      const c2 = await repo.commitFile('v2.txt', 'v2\n', 'feat: v2');
+      const c2Short = repo.git(['rev-parse', '--short', c2]).trim();
+      repo.git(['tag', '-f', 'v2.0.0', c2]);
+
+      // Without force -> remote_tag_exists.
+      const existsRes = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+      });
+      expect(expectErrorReason(existsRes, 'remote_tag_exists').code).toBe(
+        JsonRpcErrorCode.Conflict,
+      );
+
+      // force: 'always' without confirmed -> confirmation_required.
+      const unconfirmedForce = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        force: 'always',
+      });
+      expect(expectErrorReason(unconfirmedForce, 'confirmation_required').code).toBe(
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(bare.git(['rev-parse', 'refs/tags/v2.0.0']).trim()).toBe(c1);
+
+      // force: 'always' + dryRun: true -> skips confirmation and does not move remote tag.
+      const dryForce = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        force: 'always',
+        dryRun: true,
+      });
+      expect(dryForce.isError).not.toBe(true);
+      expect(getStructured(dryForce)).toMatchObject({ dryRun: true, upstreamSet: false });
+      expect(bare.git(['rev-parse', 'refs/tags/v2.0.0']).trim()).toBe(c1);
+
+      // force: 'always' + confirmed: true -> overwrites remote tag and surfaces SHA range in both surfaces.
+      const forcedTagInput = {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        force: 'always' as const,
+        confirmed: true,
+      };
+      const forcedRes = await runToolContract(gitPushTool, forcedTagInput);
+      expect(forcedRes.isError).not.toBe(true);
+      expect(getStructured(forcedRes)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        dryRun: false,
+        updates: [
+          {
+            localRef: 'refs/tags/v2.0.0',
+            remoteRef: 'refs/tags/v2.0.0',
+            result: 'forced',
+            from: c1Short,
+            to: c2Short,
+          },
+        ],
+      });
+      expect(getText(forcedRes.content)).toContain(
+        `- \`forced\` \`refs/tags/v2.0.0\` -> \`refs/tags/v2.0.0\` (\`${c1Short}\` -> \`${c2Short}\`)`,
+      );
+      expect(bare.git(['rev-parse', 'refs/tags/v2.0.0']).trim()).toBe(c2);
+
+      // delete: true without confirmed -> confirmation_required.
+      const unconfirmedDel = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        delete: true,
+      });
+      expect(expectErrorReason(unconfirmedDel, 'confirmation_required').code).toBe(
+        JsonRpcErrorCode.ValidationError,
+      );
+      expect(bare.git(['tag', '--list', 'v2.0.0']).trim()).toBe('v2.0.0');
+
+      // delete: true + dryRun: true -> skips confirmation and keeps remote tag.
+      const dryDel = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        delete: true,
+        dryRun: true,
+      });
+      expect(dryDel.isError).not.toBe(true);
+      expect(bare.git(['tag', '--list', 'v2.0.0']).trim()).toBe('v2.0.0');
+
+      // delete: true + confirmed: true (with force: 'with-lease' tolerated on delete) -> deletes remote tag.
+      const deleteTagInput = {
+        path: repo.dir,
+        remote: 'origin',
+        tag: 'v2.0.0',
+        delete: true,
+        force: 'with-lease' as const,
+        confirmed: true,
+      };
+      const deletedRes = await runToolContract(gitPushTool, deleteTagInput);
+      expect(deletedRes.isError).not.toBe(true);
+      expect(getStructured(deletedRes)).toMatchObject({
+        remote: 'origin',
+        upstreamSet: false,
+        dryRun: false,
+        updates: [{ remoteRef: 'refs/tags/v2.0.0', result: 'deleted' }],
+      });
+      expect(getText(deletedRes.content)).toContain('- `deleted` `refs/tags/v2.0.0`');
+      expect(bare.git(['tag', '--list', 'v2.0.0']).trim()).toBe('');
+    });
+
+    it.each([
+      { label: 'branch', extra: { branch: 'main' }, expectedFields: ['tag', 'branch'] },
+      {
+        label: 'remoteBranch',
+        extra: { remoteBranch: 'main' },
+        expectedFields: ['tag', 'remoteBranch'],
+      },
+      {
+        label: 'setUpstream: true',
+        extra: { setUpstream: true },
+        expectedFields: ['tag', 'setUpstream'],
+      },
+      {
+        label: 'tags: follow',
+        extra: { tags: 'follow' as const },
+        expectedFields: ['tag', 'tags'],
+      },
+      { label: 'tags: all', extra: { tags: 'all' as const }, expectedFields: ['tag', 'tags'] },
+      {
+        label: 'force: with-lease (non-delete)',
+        extra: { force: 'with-lease' as const },
+        expectedFields: ['tag', 'force'],
+      },
+    ])(
+      'rejects tag combined with $label as invalid_combination',
+      async ({ extra, expectedFields }) => {
+        await setupBareAndPeer();
+        repo.git(['tag', 'v1.0.0']);
+
+        const res = await runToolContract(gitPushTool, {
+          path: repo.dir,
+          remote: 'origin',
+          tag: 'v1.0.0',
+          ...extra,
+        });
+        const err = expectDeclaredFailure(
+          res,
+          'invalid_combination',
+          JsonRpcErrorCode.ValidationError,
+          invalidCombinationHint,
+        );
+        expect(err.data?.fields).toEqual(expectedFields);
+      },
+    );
+
+    const invalidRefNameHint =
+      'Pass a plain branch or tag name that satisfies git check-ref-format (no "..", control characters, or ":" refspec separators).';
+
+    it.each([
+      { label: 'branch with ".."', input: { branch: 'bad..name' } },
+      { label: 'remoteBranch with ".."', input: { branch: 'main', remoteBranch: 'bad..name' } },
+      { label: 'tag with ".."', input: { tag: 'bad..tag' } },
+      { label: 'delete branch with ".."', input: { remoteBranch: 'bad..name', delete: true } },
+      { label: 'delete branch with ":"', input: { remoteBranch: 'a:b', delete: true } },
+      {
+        label: 'delete tag with ":"',
+        input: { tag: 'a:b', delete: true, confirmed: true },
+      },
+      {
+        label: 'delete tag with ".."',
+        input: { tag: 'bad..tag', delete: true, confirmed: true },
+      },
+    ])('maps invalid ref name ($label) to declared invalid_ref_name', async ({ input }) => {
+      await setupBareAndPeer();
+
+      const res = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        ...input,
+      });
+      expectDeclaredFailure(
+        res,
+        'invalid_ref_name',
+        JsonRpcErrorCode.ValidationError,
+        invalidRefNameHint,
+      );
+    });
   });
 
   // ==========================================================================
@@ -1299,8 +1666,7 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
     });
 
     type RemoveOrMoveInput =
-      | { mode: 'remove'; force?: boolean }
-      | { mode: 'move'; newPath: string };
+      { mode: 'remove'; force?: boolean } | { mode: 'move'; newPath: string };
 
     /** Remove and move attempts; a move lands at `<wtBase>/moved`. */
     const removeOrMoveAttempts: Array<{
