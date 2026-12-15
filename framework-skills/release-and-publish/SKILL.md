@@ -4,7 +4,7 @@ description: >
   Ship a release end-to-end across every registry the project targets (npm, MCP Registry, GitHub Releases for `.mcpb` bundles, GHCR). Runs the final verification gate, fast-forwards `main` when the release rode a release PR, creates the annotated tag on the commit `main` now points at, pushes commits and tags, then publishes to each applicable destination. Assumes git wrapup (version bumps, changelog, commit stack — and in release PR mode, the pushed branch and open PR) is already complete — this skill is the post-wrapup merge + tag + publish workflow. Retries transient network failures on publish steps; halts with a partial-state report when retries are exhausted or the failure is terminal.
 metadata:
   author: cyanheads
-  version: "2.28"
+  version: "2.29"
   audience: external
   type: workflow
 ---
@@ -247,7 +247,7 @@ The script (`scripts/release-github.ts`) handles everything in one command:
 - Attaches the verified `dist/*.mcpb` when `manifest.json` exists
 - On "release already exists" (re-invocation after a prior partial run): uploads/clobbers the `.mcpb` asset (if applicable) and patches the title via `gh release edit`
 
-**If `manifest.json` exists**, run `bun run bundle` and inspect the actual archive with `unzip -Z1 dist/<name>.mcpb` before uploading. Check the bundled dependencies against the production graph, including optional peers. A successful cleanup can leave development tools and their platform binaries in `node_modules/`. If that happens, pack from a fresh production-only staging directory and repeat the archive check. Extract the finished bundle into an empty directory, start its manifest entry point with the supported runtime, and call a tool that loads its runtime dependencies.
+**If `manifest.json` exists**, run `bun run bundle` and inspect the actual archive with `unzip -Z1 dist/<name>.mcpb` before uploading. Check the bundled dependencies against the production graph, including optional peers. A successful cleanup can leave development tools and their platform binaries in `node_modules/`. If that happens, pack from a fresh production-only staging directory and repeat the archive check. Extract the finished bundle into an empty directory, start its manifest entry point with the supported runtime, and call a tool that loads its runtime dependencies. A server whose startup begins a mirror sync would download and build its mirror here: start the extracted bundle in a container with no network (`docker run --rm -i --network none -v <dir>:/b <runtime image> …`) and call a tool that answers before the mirror exists.
 
 ```bash
 bun run release:github      # attach the verified dist/<name>.mcpb

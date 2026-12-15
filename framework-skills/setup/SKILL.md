@@ -4,7 +4,7 @@ description: >
   Post-init orientation for an MCP server built on @cyanheads/mcp-ts-core. Use after running `@cyanheads/mcp-ts-core init` to understand the project structure, conventions, and skill sync model. Also use when onboarding to an existing project for the first time.
 metadata:
   author: cyanheads
-  version: "1.15"
+  version: "1.16"
   audience: external
   type: workflow
 ---
@@ -29,6 +29,7 @@ AGENTS.md                                       # Agent protocol — other agent
 package.json                                    # Starter deps + scripts (placeholders substituted on init)
 tsconfig.json                                   # Typecheck config — covers src/ and tests/, emits nothing
 tsconfig.build.json                             # Build config — emits src/ to dist/, tests excluded
+tsconfig.scripts.json                           # Scripts typecheck config — covers scripts/, emits nothing
 vitest.config.ts                                # Test runner config
 biome.json                                      # Lint + format config
 devcheck.config.json                            # Which devcheck steps to run

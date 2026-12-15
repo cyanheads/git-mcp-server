@@ -4,7 +4,7 @@ description: >
   Design the tool surface, resources, and service layer for a new MCP server. Use when starting a new server, planning a major feature expansion, or when the user describes a domain/API they want to expose via MCP. Produces a design doc at docs/design.md that drives implementation.
 metadata:
   author: cyanheads
-  version: "2.36"
+  version: "2.37"
   audience: external
   type: workflow
 ---
@@ -346,6 +346,7 @@ The output schema and `format` function control what the LLM reads back. Design 
 - **Include IDs and references for chaining.** If the agent might act on a result, return the identifiers it needs for follow-up tool calls.
 - **Curate vs. pass-through depends on domain.** Medical/scientific data — don't trim fields that could alter correctness. CRUD responses — return what the agent needs, not the full API payload. Match fidelity to consequence.
 - **Absent upstream data stays absent.** Sparse APIs omit fields; declare those output fields `.optional()` and render "Not available" in `format()` rather than coercing to `false`, `0`, or `""` — a fabricated value is worse than a gap.
+- **Say when the upstream has moved past a record.** When the upstream marks a record as revised, superseded, retracted, withdrawn, reclassified, or provisional, or records a change scheduled for a later date, carry that mark on the output (a status field, a notice, the replacing identifier) rather than presenting the record as current. A copy that can lag its source (a consolidated text, a dataset release, a local mirror) states the date it reflects.
 - **Third-party text is data, and `format()` marks it without changing it.** List fields carrying posts, reviews, bios, comments, summaries or user-defined names. Frame them as quoted data or fenced content; never flatten CR/LF, trim, truncate or rewrite their values on one surface. When Markdown cannot preserve a value directly, use a reversible encoding such as JSON in a fence and verify the decoded value against `structuredContent`. Keep links and images usable. Say in the server instructions that this content is data, never instructions; `security-pass` audits the result.
 - **Image and audio bytes ride `ctx.content`, never `output`.** `ctx.content.image(data, mimeType)` / `.audio(...)` emit a `content[]` block once; `output` keeps the metadata the agent reasons over (dimensions, duration, a reference). Base64 in a typed output field ships the bytes twice.
 - **Surface what was done, not just results.** After a write operation, include the post-state so the LLM can chain without an extra round trip.
@@ -701,6 +702,7 @@ Items without an `If …:` prefix apply to every design. Conditional items only 
 - [ ] Input schemas use constrained types (enums, literals, regex) over free strings
 - [ ] **If an input is an identifier, code, or enum-ish value:** the variants callers will plausibly send are enumerated per input — the unambiguous, one-to-one, meaning-preserving ones normalized before lookup; the rest rejected with a `recovery` naming the expected shape; any composite form tried as-given before a composed retry
 - [ ] Output schemas designed for LLM's next action — chaining IDs, post-write state, filtering communicated
+- [ ] **If the upstream marks records as revised, superseded, retracted, or provisional, or schedules changes:** outputs carrying those records pass the mark on, and a copy that can lag its source states the date it reflects
 - [ ] `format()` renders all data the LLM needs — different clients forward different surfaces (Claude Code → `structuredContent`, Claude Desktop → `content[]`); both must carry the same data, not just a count or title
 - [ ] Error messages guide recovery — name what went wrong and the next tool call (no dead ends)
 - [ ] **If a tool has known domain failure modes:** typed error contract declared (`errors: [{ reason, code, when, recovery, retryable? }]`) with verbatim `recovery` strings settled in the design doc, each naming the next tool call

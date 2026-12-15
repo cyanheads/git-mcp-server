@@ -156,7 +156,7 @@
  * @module scripts/lint-packaging
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -189,7 +189,7 @@ interface Manifest {
   version?: unknown;
 }
 
-const USER_CONFIG_REF = /^\$\{user_config\.([\w-]+)\}$/;
+const USER_CONFIG_REF = /\$\{user_config\.([\w-]+)\}/g;
 
 /**
  * Root dev directories the scaffold template excludes from the bundle, and
@@ -277,7 +277,8 @@ export const AGENT_DOC_ENTRY =
  * `tests/` is not part of the published package, so nothing enforces the pair
  * in a server these scripts were copied into.
  */
-export const NATIVE_BINDING_ENTRY = /^node_modules\/@duckdb\/node-bindings-[^/]+\//;
+export const NATIVE_BINDING_ENTRY =
+  /^node_modules\/(?:.+\/node_modules\/)?@duckdb\/node-bindings-[^/]+\//;
 
 /**
  * node-gyp output, matched against an entry's path below a `build/` directory
@@ -344,13 +345,15 @@ export function filterNodeGypBuildEntries(entries: string[]): string[] {
 /** The canonical in-code identity pair — both must equal the unscoped package name. */
 const IDENTITY_PAIR = ['name', 'title'] as const;
 
-function tryReadJson<T>(path: string): T | undefined {
+type JsonReadResult<T> =
+  { kind: 'missing' } | { kind: 'invalid'; message: string } | { kind: 'ok'; data: T };
+
+function tryReadJson<T>(path: string): JsonReadResult<T> {
+  if (!existsSync(path)) return { kind: 'missing' };
   try {
-    if (!existsSync(path)) return;
-    return JSON.parse(readFileSync(path, 'utf-8')) as T;
+    return { kind: 'ok', data: JSON.parse(readFileSync(path, 'utf-8')) as T };
   } catch (err) {
-    console.error(`Failed to parse ${path}: ${err instanceof Error ? err.message : err}`);
-    return;
+    return { kind: 'invalid', message: err instanceof Error ? err.message : String(err) };
   }
 }
 
@@ -412,7 +415,7 @@ export async function checkBundleContent(raw: string): Promise<string[]> {
 
   // Check 5: dev dirs and files must be excluded at bundle root.
   for (const dir of KNOWN_DEV_DIRS) {
-    if (!ig.ignores(`${dir}README.md`)) {
+    if (!ig.ignores(`${dir}probe.txt`)) {
       errors.push(
         `.mcpbignore does not exclude root dev directory "${dir}" — the bundle ships it; ` +
           `add the line "/${dir}"`,
@@ -456,10 +459,13 @@ export async function checkBundleContent(raw: string): Promise<string[]> {
 
   // Check 7: no pattern should strip critical runtime paths.
   for (const critPath of CRITICAL_RUNTIME_PATHS) {
-    if (ig.ignores(critPath)) {
+    const probes = critPath.endsWith('/') ? [critPath, `${critPath}index.js`] : [critPath];
+    const stripped = probes.filter((probe) => ig.ignores(probe));
+    if (stripped.length > 0) {
       const offending = lines.filter((p) => {
         try {
-          return createIgnore().add([p]).ignores(critPath);
+          const single = createIgnore().add([p]);
+          return stripped.some((probe) => single.ignores(probe));
         } catch {
           return false;
         }
@@ -802,7 +808,8 @@ const AGENT_PLUGIN_PLACEHOLDERS = new Set(['PLUGIN_ROOT', 'PLUGIN_DATA']);
 /** The overlay pointer Codex follows to merge `env_vars` into a root `mcp.json` entry. */
 const CODEX_MCP_POINTER = './.codex-plugin/mcp.json';
 
-const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null;
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
 const isNonEmptyString = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0;
 
 /** The `npx -y <pkg>` install target is the arg after the `-y` flag (args[1]). */
@@ -1036,7 +1043,9 @@ export function checkPluginManifests(
 
   // ── .claude-plugin/plugin.json ──
   const claude = inputs.claudePlugin;
-  if (isRecord(claude)) {
+  if (claude !== undefined && !isRecord(claude)) {
+    errors.push('.claude-plugin/plugin.json is not a JSON object');
+  } else if (isRecord(claude)) {
     const f = '.claude-plugin/plugin.json';
     if (!isNonEmptyString(claude.description)) {
       errors.push(`${f} "description" is empty — populate it ${optOut}`);
@@ -1071,12 +1080,18 @@ export function checkPluginManifests(
                 `and set the value to "\${user_config.<option>}"`,
             );
           } else if (typeof value === 'string') {
-            const ref = USER_CONFIG_REF.exec(value)?.[1];
-            if (ref !== undefined && !isRecord(userConfig[ref])) {
-              errors.push(
-                `${f} mcpServers["${unscopedName}"].env.${key} references "\${user_config.${ref}}" but ` +
-                  `"userConfig.${ref}" is not declared — Claude Code prompts only for declared options`,
-              );
+            const refs = new Set(
+              [...value.matchAll(USER_CONFIG_REF)]
+                .map((m) => m[1])
+                .filter((r): r is string => r !== undefined),
+            );
+            for (const ref of refs) {
+              if (!isRecord(userConfig[ref])) {
+                errors.push(
+                  `${f} mcpServers["${unscopedName}"].env.${key} references "\${user_config.${ref}}" but ` +
+                    `"userConfig.${ref}" is not declared — Claude Code prompts only for declared options`,
+                );
+              }
             }
           }
         }
@@ -1086,7 +1101,9 @@ export function checkPluginManifests(
 
   // ── .codex-plugin/plugin.json ──
   const codex = inputs.codexPlugin;
-  if (isRecord(codex)) {
+  if (codex !== undefined && !isRecord(codex)) {
+    errors.push('.codex-plugin/plugin.json is not a JSON object');
+  } else if (isRecord(codex)) {
     const f = '.codex-plugin/plugin.json';
     if (!isNonEmptyString(codex.description)) {
       errors.push(`${f} "description" is empty — populate it ${optOut}`);
@@ -1119,7 +1136,9 @@ export function checkPluginManifests(
 
   // ── .codex-plugin/mcp.json ──
   const codexMcp = inputs.codexMcp;
-  if (isRecord(codexMcp)) {
+  if (codexMcp !== undefined && !isRecord(codexMcp)) {
+    errors.push('.codex-plugin/mcp.json is not a JSON object');
+  } else if (isRecord(codexMcp)) {
     const f = '.codex-plugin/mcp.json';
     if (!(unscopedName in codexMcp)) {
       errors.push(
@@ -1283,20 +1302,42 @@ const BUNDLE_EXCLUSION = '!dist/*.mcpb';
 
 /**
  * Check 13: a `files` allowlist that covers `dist/` wholesale must exclude the
- * `.mcpb` the `bundle` script writes there. npm and Bun both honor `!` entries
- * in `files`, and both ignore `.npmignore` once `files` is set, so the entry is
- * the only place the exclusion can live. The caller runs this only when
- * `manifest.json` exists — a project without one never builds a bundle.
+ * `.mcpb` the `bundle` script writes there, after the `dist/` include entry.
+ * npm and Bun evaluate `files` entries in order and ignore `.npmignore` once
+ * `files` is set, so an exclusion before `dist/` is overridden by the later
+ * include. The caller runs this only when `manifest.json` exists — a project
+ * without one never builds a bundle.
  */
 export function checkBundleExcludedFromFiles(files: unknown): string[] {
   if (!Array.isArray(files)) return [];
   const entries = files.filter((entry): entry is string => typeof entry === 'string');
 
-  const coversDist = entries.some(
-    (entry) => entry.replace(/^\.\//, '').replace(/\/(?:\*\*(?:\/\*)?|\*)?$/, '') === 'dist',
-  );
-  if (!coversDist) return [];
-  if (entries.includes(BUNDLE_EXCLUSION) || entries.includes('!dist/**/*.mcpb')) return [];
+  const isDistCover = (entry: string): boolean =>
+    entry.replace(/^\.\//, '').replace(/\/(?:\*\*(?:\/\*)?|\*)?$/, '') === 'dist';
+  const isBundleExclusion = (entry: string): boolean => {
+    if (!entry.startsWith('!')) return false;
+    const norm = entry.slice(1).replace(/^\.\//, '');
+    return norm === 'dist/*.mcpb' || norm === 'dist/**/*.mcpb';
+  };
+
+  let lastDistCover = -1;
+  let lastExclusion = -1;
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i] as string;
+    if (isDistCover(entry)) lastDistCover = i;
+    else if (isBundleExclusion(entry)) lastExclusion = i;
+  }
+
+  if (lastDistCover === -1) return [];
+  if (lastExclusion > lastDistCover) return [];
+
+  if (lastExclusion !== -1) {
+    return [
+      `package.json "files" lists "${entries[lastExclusion]}" before "${entries[lastDistCover]}" — ` +
+        `npm evaluates "files" in order, so the later dist/ entry re-includes dist/<name>.mcpb; ` +
+        `move "${BUNDLE_EXCLUSION}" after "${entries[lastDistCover]}"`,
+    ];
+  }
 
   return [
     `package.json "files" covers dist/ without "${BUNDLE_EXCLUSION}" — the bundle script writes ` +
@@ -1817,6 +1858,38 @@ export async function checkSkillsKeptInBundle(
   });
 }
 
+/**
+ * Check 17 (npm `files` surface): when root `skills/` exists and `package.json`
+ * declares a `files` allowlist, it must include `skills/` (or a covering
+ * pattern, without a trailing negation such as `!skills/`). Otherwise npm
+ * installs omit the published skills tree and `createApp({ skills })` fails at
+ * runtime. Skipped when `files` is omitted.
+ */
+export function checkSkillsIncludedInFiles(files: unknown): string[] {
+  if (!Array.isArray(files)) return [];
+  const entries = files.filter((entry): entry is string => typeof entry === 'string');
+
+  const coversSkills = (raw: string): boolean => {
+    const norm = raw.replace(/^\.?\//, '').replace(/\/(?:\*\*(?:\/\*)?|\*)?$/, '');
+    return norm === 'skills' || norm === '*' || norm === '**' || norm === '**/*';
+  };
+
+  let included = false;
+  for (const entry of entries) {
+    if (entry.startsWith('!')) {
+      if (coversSkills(entry.slice(1))) included = false;
+    } else if (coversSkills(entry)) {
+      included = true;
+    }
+  }
+
+  if (included) return [];
+  return [
+    'package.json "files" does not include "skills/" — root skills/ exists, so npm installs ' +
+      'omit the published skills tree and createApp({ skills }) fails at runtime; add "skills/" to "files"',
+  ];
+}
+
 /** How every author error ends: the shape `polish-docs-meta` pins and who it names. */
 const AUTHOR_FIX =
   'set it to "Name <email>", naming the LICENSE copyright holder, before publishing';
@@ -1833,7 +1906,7 @@ export function checkPackageAuthor(author: unknown): string[] {
       ? []
       : [`package.json "author" is empty — npm publishes the package without one; ${AUTHOR_FIX}`];
   }
-  if (isRecord(author) && !Array.isArray(author)) {
+  if (isRecord(author)) {
     return isNonEmptyString(author.name)
       ? []
       : [
@@ -1868,24 +1941,35 @@ async function loadSkillTreeValidator(): Promise<SkillTreeValidator> {
   return ((await import(source)) as { validateSkillTree: SkillTreeValidator }).validateSkillTree;
 }
 
-/** Read `packaging.pluginManifests` from devcheck.config.json; default on. */
-function pluginManifestsEnabled(): boolean {
-  const cfg = tryReadJson<{ packaging?: { pluginManifests?: boolean } }>(
-    resolve('devcheck.config.json'),
-  );
-  return cfg?.packaging?.pluginManifests ?? true;
-}
-
 async function main(): Promise<void> {
   const errors: string[] = [];
   const warnings: string[] = [];
   const notes: string[] = [];
 
-  const pkg = tryReadJson<{ author?: unknown; files?: unknown; name?: string; version?: string }>(
-    resolve('package.json'),
-  );
+  const pkgRead = tryReadJson<unknown>(resolve('package.json'));
+  let pkg: { author?: unknown; files?: unknown; name?: string; version?: string } | undefined;
+  if (pkgRead.kind === 'invalid') {
+    errors.push(`package.json is invalid JSON: ${pkgRead.message}`);
+  } else if (pkgRead.kind === 'ok') {
+    if (!isRecord(pkgRead.data)) {
+      errors.push('package.json is not a JSON object');
+    } else {
+      pkg = pkgRead.data as { author?: unknown; files?: unknown; name?: string; version?: string };
+    }
+  }
   const unscopedName = pkg?.name?.split('/').pop();
-  const serverJson = tryReadJson<ServerJson>(resolve('server.json'));
+
+  const serverJsonRead = tryReadJson<unknown>(resolve('server.json'));
+  let serverJson: ServerJson | undefined;
+  if (serverJsonRead.kind === 'invalid') {
+    errors.push(`server.json is invalid JSON: ${serverJsonRead.message}`);
+  } else if (serverJsonRead.kind === 'ok') {
+    if (!isRecord(serverJsonRead.data)) {
+      errors.push('server.json is not a JSON object');
+    } else {
+      serverJson = serverJsonRead.data as ServerJson;
+    }
+  }
 
   // ── package.json author (check 18) ──
   if (pkg) {
@@ -1893,75 +1977,85 @@ async function main(): Promise<void> {
   }
 
   // ── Manifest-dependent checks (1–4 + manifest identity) ──
-  const manifestPath = resolve('manifest.json');
-  let manifest: Manifest | undefined;
-  if (existsSync(manifestPath)) {
-    manifest = tryReadJson<Manifest>(manifestPath);
-    if (!manifest) {
-      console.error('manifest.json is unreadable or malformed.');
-      process.exit(1);
-    }
+  const manifestRead = tryReadJson<unknown>(resolve('manifest.json'));
+  if (manifestRead.kind === 'invalid') {
+    errors.push(`manifest.json is unreadable or malformed. (${manifestRead.message})`);
+  } else if (manifestRead.kind === 'ok') {
+    if (!isRecord(manifestRead.data)) {
+      errors.push('manifest.json is unreadable or malformed. (expected a JSON object)');
+    } else {
+      const manifest = manifestRead.data as Manifest;
 
-    if (manifest.name?.includes('/')) {
-      errors.push(
-        `manifest.json "name" contains a scope prefix ("${manifest.name}") — use the bare package name (e.g. "${manifest.name.split('/').pop()}")`,
-      );
-    }
-
-    const userConfig = manifest.user_config ?? {};
-    for (const [key, entry] of Object.entries(userConfig)) {
-      if (typeof entry !== 'object' || entry === null) continue;
-      const missing = (['title', 'type'] as const).filter(
-        (f) => typeof entry[f] !== 'string' || (entry[f] as string).length === 0,
-      );
-      if (missing.length > 0) {
+      if (typeof manifest.name === 'string' && manifest.name.includes('/')) {
         errors.push(
-          `manifest.json user_config["${key}"] is missing required field(s): ${missing.join(', ')} — mcpb pack will reject this`,
+          `manifest.json "name" contains a scope prefix ("${manifest.name}") — use the bare package name (e.g. "${manifest.name.split('/').pop()}")`,
         );
       }
-    }
 
-    errors.push(...checkManifestUserConfigWiring(manifest));
-
-    if (serverJson) {
-      const manifestEnv = manifest.server?.mcp_config?.env ?? {};
-      const manifestEnvKeys = new Set(Object.keys(manifestEnv));
-
-      const manifestUserConfigKeys = new Set(
-        Object.entries(manifestEnv)
-          .filter(([, v]) => typeof v === 'string' && USER_CONFIG_REF.test(v))
-          .map(([k]) => k),
-      );
-
-      const stdioEnvVars = (serverJson.packages ?? [])
-        .filter((p) => p.transport?.type === 'stdio')
-        .flatMap((p) => p.environmentVariables ?? []);
-      const stdioEnvNames = new Set(stdioEnvVars.map((v) => v.name));
-      const requiredStdioEnvNames = new Set(
-        stdioEnvVars.filter((v) => v.isRequired === true && v.default == null).map((v) => v.name),
-      );
-
-      const missingInServerJson = [...manifestUserConfigKeys].filter((k) => !stdioEnvNames.has(k));
-      const missingInManifest = [...requiredStdioEnvNames].filter((k) => !manifestEnvKeys.has(k));
-
-      if (missingInServerJson.length > 0) {
-        errors.push(
-          `manifest.json references user_config env var(s) not advertised in server.json stdio environmentVariables[]: ${missingInServerJson.join(', ')}`,
+      const userConfig = isRecord(manifest.user_config) ? manifest.user_config : {};
+      for (const [key, entry] of Object.entries(userConfig)) {
+        if (!isRecord(entry)) continue;
+        const missing = (['title', 'type'] as const).filter(
+          (f) => typeof entry[f] !== 'string' || (entry[f] as string).length === 0,
         );
+        if (missing.length > 0) {
+          errors.push(
+            `manifest.json user_config["${key}"] is missing required field(s): ${missing.join(', ')} — mcpb pack will reject this`,
+          );
+        }
       }
-      if (missingInManifest.length > 0) {
-        errors.push(
-          `server.json declares required stdio env var(s) without default missing from manifest.json mcp_config.env: ${missingInManifest.join(', ')}`,
+
+      errors.push(...checkManifestUserConfigWiring(manifest));
+
+      if (serverJson) {
+        const manifestEnv = isRecord(manifest.server?.mcp_config?.env)
+          ? manifest.server.mcp_config.env
+          : {};
+        const manifestEnvKeys = new Set(Object.keys(manifestEnv));
+
+        const manifestUserConfigKeys = new Set(
+          Object.entries(manifestEnv)
+            .filter(([, v]) => typeof v === 'string' && [...v.matchAll(USER_CONFIG_REF)].length > 0)
+            .map(([k]) => k),
         );
+
+        const rawPackages = Array.isArray(serverJson.packages) ? serverJson.packages : [];
+        const stdioEnvVars = rawPackages
+          .filter(
+            (p): p is ServerJsonPackage =>
+              isRecord(p) && isRecord(p.transport) && p.transport.type === 'stdio',
+          )
+          .flatMap((p) => (Array.isArray(p.environmentVariables) ? p.environmentVariables : []))
+          .filter((v): v is ServerJsonEnvVar => isRecord(v) && typeof v.name === 'string');
+        const stdioEnvNames = new Set(stdioEnvVars.map((v) => v.name));
+        const requiredStdioEnvNames = new Set(
+          stdioEnvVars.filter((v) => v.isRequired === true && v.default == null).map((v) => v.name),
+        );
+
+        const missingInServerJson = [...manifestUserConfigKeys].filter(
+          (k) => !stdioEnvNames.has(k),
+        );
+        const missingInManifest = [...requiredStdioEnvNames].filter((k) => !manifestEnvKeys.has(k));
+
+        if (missingInServerJson.length > 0) {
+          errors.push(
+            `manifest.json references user_config env var(s) not advertised in server.json stdio environmentVariables[]: ${missingInServerJson.join(', ')}`,
+          );
+        }
+        if (missingInManifest.length > 0) {
+          errors.push(
+            `server.json declares required stdio env var(s) without default missing from manifest.json mcp_config.env: ${missingInManifest.join(', ')}`,
+          );
+        }
       }
-    }
 
-    if (unscopedName) {
-      errors.push(...checkManifestIdentity(manifest, unscopedName));
-    }
+      if (unscopedName) {
+        errors.push(...checkManifestIdentity(manifest, unscopedName));
+      }
 
-    errors.push(...checkManifestVersion(manifest, pkg?.version));
-    errors.push(...checkBundleExcludedFromFiles(pkg?.files));
+      errors.push(...checkManifestVersion(manifest, pkg?.version));
+      errors.push(...checkBundleExcludedFromFiles(pkg?.files));
+    }
   } else {
     notes.push('No manifest.json — skipping manifest/server.json alignment checks.');
   }
@@ -1986,6 +2080,7 @@ async function main(): Promise<void> {
       const skillFiles = listTree(skillsDir).map((file) => `skills/${file}`);
       errors.push(...(await checkSkillsKeptInBundle(mcpbignore, skillFiles)));
     }
+    errors.push(...checkSkillsIncludedInFiles(pkg?.files));
   }
 
   // ── Post-bundle content check (8) ──
@@ -1999,7 +2094,7 @@ async function main(): Promise<void> {
         });
         errors.push(
           ...checkBundleEntries(
-            listing.split('\n').filter((line) => line.length > 0),
+            listing.split(/\r?\n/).filter((line) => line.length > 0),
             `dist/${file}`,
           ),
         );
@@ -2040,16 +2135,42 @@ async function main(): Promise<void> {
 
   // ── Plugin marketplace manifests (check 10) ──
   if (unscopedName && pkg?.name) {
-    if (pluginManifestsEnabled()) {
+    const devcheckConfigRead = tryReadJson<{ packaging?: { pluginManifests?: boolean } }>(
+      resolve('devcheck.config.json'),
+    );
+    let checkPlugins = true;
+    if (devcheckConfigRead.kind === 'invalid') {
+      errors.push(`devcheck.config.json is invalid JSON: ${devcheckConfigRead.message}`);
+    } else if (devcheckConfigRead.kind === 'ok' && isRecord(devcheckConfigRead.data)) {
+      const packaging = devcheckConfigRead.data.packaging;
+      if (isRecord(packaging) && typeof packaging.pluginManifests === 'boolean') {
+        checkPlugins = packaging.pluginManifests;
+      }
+    }
+
+    if (checkPlugins) {
+      const readOverlay = (file: string): unknown => {
+        const result = tryReadJson(resolve(file));
+        if (result.kind === 'missing') return undefined;
+        if (result.kind === 'invalid') {
+          errors.push(`${file} is invalid JSON: ${result.message}`);
+          return undefined;
+        }
+        return result.data;
+      };
       /** A root Agent Plugins file: undefined when absent, null when present but unparseable. */
-      const readRoot = (file: string): unknown =>
-        existsSync(resolve(file)) ? (tryReadJson(resolve(file)) ?? null) : undefined;
+      const readRoot = (file: string): unknown => {
+        const result = tryReadJson(resolve(file));
+        if (result.kind === 'missing') return undefined;
+        if (result.kind === 'invalid') return null;
+        return result.data;
+      };
       errors.push(
         ...checkPluginManifests(
           {
-            claudePlugin: tryReadJson(resolve('.claude-plugin/plugin.json')),
-            codexPlugin: tryReadJson(resolve('.codex-plugin/plugin.json')),
-            codexMcp: tryReadJson(resolve('.codex-plugin/mcp.json')),
+            claudePlugin: readOverlay('.claude-plugin/plugin.json'),
+            codexPlugin: readOverlay('.codex-plugin/plugin.json'),
+            codexMcp: readOverlay('.codex-plugin/mcp.json'),
             rootPlugin: readRoot('plugin.json'),
             rootMcp: readRoot('mcp.json'),
           },
@@ -2076,6 +2197,17 @@ async function main(): Promise<void> {
   process.exit(1);
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+if (
+  process.argv[1] &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url))
+) {
   await main();
 }

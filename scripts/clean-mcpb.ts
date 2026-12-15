@@ -43,7 +43,7 @@
  * @module scripts/clean-mcpb
  */
 import { execFileSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, realpathSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -84,7 +84,8 @@ export const AGENT_DOC_ENTRY =
  * canvas is disabled (`CANVAS_PROVIDER_TYPE=none`, the default) is unaffected
  * and one that enables it gets the helper's actionable install hint.
  */
-export const NATIVE_BINDING_ENTRY = /^node_modules\/@duckdb\/node-bindings-[^/]+\//;
+export const NATIVE_BINDING_ENTRY =
+  /^node_modules\/(?:.+\/node_modules\/)?@duckdb\/node-bindings-[^/]+\//;
 
 /**
  * node-gyp output, matched against an entry's path below a `build/` directory
@@ -193,7 +194,7 @@ const DELETE_BATCH = 200;
 
 function listEntries(bundle: string): string[] {
   return execFileSync('unzip', ['-Z1', bundle], { encoding: 'utf-8', maxBuffer: MAX_LIST_BUFFER })
-    .split('\n')
+    .split(/\r?\n/)
     .filter((line) => line.length > 0);
 }
 
@@ -220,8 +221,9 @@ function main(): void {
   const sizeBefore = statSync(bundle).size;
 
   // 1. Official prune: removes dev dependencies, validates the manifest.
+  const npxBin = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   try {
-    run('npx', ['-y', '@anthropic-ai/mcpb', 'clean', bundle]);
+    run(npxBin, ['-y', '@anthropic-ai/mcpb', 'clean', bundle]);
   } catch {
     console.error('✗ `mcpb clean` failed — bundle left as packed.');
     process.exit(1);
@@ -277,6 +279,17 @@ function main(): void {
   );
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+function safeRealpath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+if (
+  process.argv[1] &&
+  safeRealpath(process.argv[1]) === safeRealpath(fileURLToPath(import.meta.url))
+) {
   main();
 }
