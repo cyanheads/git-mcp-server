@@ -15,12 +15,7 @@ import { readCurrentBranch, requireRefSha } from '../ref-resolution.js';
 
 /** Supported review frameworks for `git_changelog_analyze`. */
 export type ChangelogReviewType =
-  | 'security'
-  | 'features'
-  | 'storyline'
-  | 'gaps'
-  | 'breaking_changes'
-  | 'quality';
+  'security' | 'features' | 'storyline' | 'gaps' | 'breaking_changes' | 'quality';
 
 const CHANGELOG_REVIEW_FRAMEWORKS: Record<ChangelogReviewType, string> = {
   security: `## Security Review

@@ -8,10 +8,7 @@ import type { PushUpdate, PushUpdateResult } from '../types.js';
 
 /** Typed rejection reason classified from a `!` porcelain push line. */
 export type PushRejectionReason =
-  | 'non_fast_forward'
-  | 'lease_rejected'
-  | 'remote_tag_exists'
-  | 'remote_rejected';
+  'non_fast_forward' | 'lease_rejected' | 'remote_tag_exists' | 'remote_rejected';
 
 /** Parsed result of a `git push --porcelain` invocation. */
 export interface ParsedPushOutput {
