@@ -6,7 +6,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { internalError, notFound } from '@cyanheads/mcp-ts-core/errors';
+import { internalError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner } from '../../git-runner.js';
 import { formatUnixTimestampWithTz } from '../../parsers/blame.js';
 import { splitAndBudgetPatch, stripLeadingNewlines } from '../../parsers/diff.js';
@@ -22,28 +22,159 @@ import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
 import { requireRefSha } from '../ref-resolution.js';
 
-/** Slices a UTF-8 string cleanly at `maxBytes` without splitting a multi-byte character. */
-function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  const buf = Buffer.from(text, 'utf8');
+const BINARY_SNIFF_BYTES = 8000;
+
+/** Slices a UTF-8 buffer cleanly at `maxBytes` without splitting a multi-byte character. */
+function truncateUtf8Buffer(
+  buf: Buffer,
+  maxBytes: number,
+): { byteLength: number; text: string; truncated: boolean } {
   if (buf.byteLength <= maxBytes) {
-    return { text, truncated: false };
+    return { text: buf.toString('utf8'), byteLength: buf.byteLength, truncated: false };
   }
 
   let end = maxBytes;
-  // Walk back past UTF-8 continuation bytes (10xxxxxx) if we landed mid-codepoint.
-  while (end > 0 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
+  // Walk back past at most 3 UTF-8 continuation bytes (10xxxxxx) if the cut landed mid-codepoint.
+  let steps = 0;
+  while (end > 0 && steps < 3 && ((buf[end] ?? 0) & 0xc0) === 0x80) {
     end -= 1;
+    steps += 1;
   }
 
+  const sliced = buf.subarray(0, end);
   return {
-    text: buf.subarray(0, end).toString('utf8'),
+    text: sliced.toString('utf8'),
+    byteLength: sliced.byteLength,
     truncated: true,
   };
 }
 
-/** Checks whether text content looks binary using git's NUL-byte heuristic on the first 8 KB. */
-function looksBinary(text: string): boolean {
-  return text.slice(0, 8000).includes('\0');
+interface StreamedBlob {
+  binary: boolean;
+  captured: Buffer;
+  lineCount?: number;
+}
+
+/**
+ * Streams `git cat-file -p <hash>` chunk-by-chunk, sniffing the first 8,000 raw
+ * bytes for NUL/binary, discarding lines before `startLine`, and capturing
+ * `[startLine..endLine]` up to `maxBytes + 3` bytes before terminating early.
+ * Operates on raw `Buffer` bytes (`0x00` and `0x0a` never appear inside
+ * multi-byte UTF-8 sequences) so chunk boundaries never corrupt codepoints.
+ */
+async function streamBlobSlice(
+  root: string,
+  hash: string,
+  options: { endLine?: number; maxBytes: number; startLine: number },
+  ctx: Context,
+): Promise<StreamedBlob> {
+  const runner = getGitRunner();
+  const { startLine, endLine, maxBytes } = options;
+  // Three spare bytes keep a split multi-byte UTF-8 sequence whole and prove truncation past maxBytes.
+  const captureLimitBytes = maxBytes + 3;
+
+  let sniffedBytes = 0;
+  let isBinary = false;
+  let totalBytesSeen = 0;
+  let currentLine = 1;
+  let atLineStart = true;
+  let pastEndLine = false;
+  let hitByteLimit = false;
+  let capturedBytes = 0;
+  const capturedChunks: Buffer[] = [];
+
+  const catRes = await runner.exec(
+    ['cat-file', '-p', '--end-of-options', hash],
+    {
+      cwd: root,
+      onStdoutChunk(chunk: Buffer): boolean | undefined {
+        if (chunk.byteLength === 0) return undefined;
+        totalBytesSeen += chunk.byteLength;
+
+        if (sniffedBytes < BINARY_SNIFF_BYTES) {
+          const sniffLen = Math.min(chunk.byteLength, BINARY_SNIFF_BYTES - sniffedBytes);
+          if (chunk.subarray(0, sniffLen).includes(0x00)) {
+            isBinary = true;
+            return true;
+          }
+          sniffedBytes += sniffLen;
+        }
+
+        if (pastEndLine || hitByteLimit) {
+          return sniffedBytes >= BINARY_SNIFF_BYTES ? true : undefined;
+        }
+
+        let pos = 0;
+        while (pos < chunk.byteLength && !pastEndLine && !hitByteLimit) {
+          if (currentLine < startLine) {
+            const nlIdx = chunk.indexOf(0x0a, pos);
+            if (nlIdx === -1) {
+              atLineStart = false;
+              pos = chunk.byteLength;
+            } else {
+              currentLine += 1;
+              atLineStart = true;
+              pos = nlIdx + 1;
+            }
+            continue;
+          }
+
+          const nlIdx = chunk.indexOf(0x0a, pos);
+          const segEnd = nlIdx === -1 ? chunk.byteLength : nlIdx + 1;
+          const segLen = segEnd - pos;
+          const remainingBudget = captureLimitBytes - capturedBytes;
+
+          if (segLen <= remainingBudget) {
+            capturedChunks.push(chunk.subarray(pos, segEnd));
+            capturedBytes += segLen;
+            pos = segEnd;
+            if (nlIdx !== -1) {
+              currentLine += 1;
+              atLineStart = true;
+              if (endLine !== undefined && currentLine > endLine) {
+                pastEndLine = true;
+              }
+            } else {
+              atLineStart = false;
+            }
+            if (!pastEndLine && capturedBytes >= captureLimitBytes) {
+              hitByteLimit = true;
+            }
+          } else {
+            capturedChunks.push(chunk.subarray(pos, pos + remainingBudget));
+            capturedBytes += remainingBudget;
+            atLineStart = false;
+            hitByteLimit = true;
+            pos += remainingBudget;
+          }
+        }
+
+        return (pastEndLine || hitByteLimit) && sniffedBytes >= BINARY_SNIFF_BYTES
+          ? true
+          : undefined;
+      },
+    },
+    ctx,
+  );
+
+  if (isBinary) {
+    return { binary: true, captured: Buffer.alloc(0) };
+  }
+
+  const lineCount =
+    catRes.stdoutTruncated || pastEndLine || hitByteLimit
+      ? undefined
+      : totalBytesSeen === 0
+        ? 0
+        : atLineStart
+          ? currentLine - 1
+          : currentLine;
+
+  return {
+    binary: false,
+    captured: capturedChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(capturedChunks),
+    ...(lineCount !== undefined ? { lineCount } : {}),
+  };
 }
 
 /** Annotated tag payload returned by `showObject`. */
@@ -73,11 +204,14 @@ export interface ShowObjectResult {
   entries?: ShowTreeEntry[];
   files?: DiffFileStat[];
   hash: string;
+  nextStartLine?: number;
   patch?: string;
+  range?: { end: number; start: number };
   signature?: SignatureInfo;
   size?: number;
   tag?: ShowTagObject;
   truncatedCap?: number;
+  truncatedMidFirstLine?: boolean;
   truncatedShown?: number;
   type: 'commit' | 'tag' | 'tree' | 'blob';
 }
@@ -85,9 +219,11 @@ export interface ShowObjectResult {
 /** Options for `showObject`. */
 export interface ShowObjectOptions {
   detail?: 'stat' | 'patch';
+  endLine?: number;
   filePath?: string;
   maxBytes?: number;
   ref?: string;
+  startLine?: number;
   verifySignature?: boolean;
 }
 
@@ -280,7 +416,20 @@ export async function showObject(
   const detail = options.detail ?? 'patch';
   const verifySignature = options.verifySignature ?? false;
   const maxBytes = options.maxBytes ?? 100_000;
-  const { filePath } = options;
+  const { filePath, startLine, endLine } = options;
+  const hasLineRange = startLine !== undefined || endLine !== undefined;
+
+  if (startLine !== undefined && endLine !== undefined && startLine > endLine) {
+    throw validationError(
+      `Invalid line range: startLine (${startLine}) exceeds endLine (${endLine}).`,
+      {
+        reason: 'line_range_invalid',
+        recovery: {
+          hint: 'Pass 1-based bounds with startLine <= endLine, or omit both to read from line 1.',
+        },
+      },
+    );
+  }
 
   if (filePath !== undefined) {
     await assertRepoFilePathsInsideBaseDir(repo.root, [filePath], ctx);
@@ -312,6 +461,21 @@ export async function showObject(
     );
   }
   const rawType = typeRes.stdout.trim();
+
+  if (hasLineRange && rawType !== 'blob') {
+    const rangeFields = [
+      ...(startLine !== undefined ? ['startLine'] : []),
+      ...(endLine !== undefined ? ['endLine'] : []),
+    ];
+    throw validationError(
+      `Parameters ${rangeFields.join(' and ')} apply only to blob objects, but "${spec}" is a ${rawType}.`,
+      {
+        reason: 'invalid_combination',
+        fields: rangeFields,
+        objectType: rawType,
+      },
+    );
+  }
 
   if (rawType === 'commit') {
     const format = buildLogFormat({ includeSignature: verifySignature });
@@ -412,34 +576,95 @@ export async function showObject(
   }
 
   /**
-   * Blob: the read stops past maxBytes, so a blob larger than the output buffer still shows
-   * its start. Three spare bytes keep a character the cut splits whole, and 8000 bytes keep
-   * git's binary sniff whole.
+   * Blob: stream `cat-file -p` directly so line-range slices past 1 MiB and past
+   * `GIT_MAX_BUFFER_SIZE_MB` hold only O(maxBytes) in memory while still running
+   * git's 8,000-byte binary sniff on the start of the blob.
    */
-  const [sizeRes, contentRes] = await Promise.all([
+  const effectiveStart = startLine ?? 1;
+  const [sizeRes, streamed] = await Promise.all([
     runner.exec(['cat-file', '-s', '--end-of-options', hash], { cwd: repo.root }, ctx),
-    runner.exec(
-      ['cat-file', '-p', '--end-of-options', hash],
-      { cwd: repo.root, stdoutLimitBytes: Math.max(maxBytes + 3, 8000) },
+    streamBlobSlice(
+      repo.root,
+      hash,
+      {
+        startLine: effectiveStart,
+        ...(endLine !== undefined ? { endLine } : {}),
+        maxBytes,
+      },
       ctx,
     ),
   ]);
   const size = Number(sizeRes.stdout.trim());
-  if (looksBinary(contentRes.stdout)) {
+  if (streamed.binary) {
     return { type: 'blob', hash, binary: true, size };
   }
 
-  const budgeted = truncateUtf8Bytes(contentRes.stdout, maxBytes);
+  if (hasLineRange && streamed.captured.byteLength === 0) {
+    const lineCount = streamed.lineCount ?? 0;
+    throw validationError(
+      `Requested startLine (${effectiveStart}) is past the end of "${spec}" (${lineCount} lines).`,
+      {
+        reason: 'line_range_invalid',
+        lineCount,
+        recovery: {
+          hint:
+            lineCount === 0
+              ? 'The blob is empty (0 lines); omit startLine and endLine.'
+              : `Use a 1-based range within the blob's ${lineCount} lines.`,
+        },
+      },
+    );
+  }
+
+  const budgeted = truncateUtf8Buffer(streamed.captured, maxBytes);
+  const isTruncated = budgeted.truncated;
+
+  let text = budgeted.text;
+  let shownBytes = budgeted.byteLength;
+  let newlinesInShown = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 0x0a) newlinesInShown += 1;
+  }
+
+  /**
+   * When truncation falls mid-line after at least one complete line, trim back
+   * to the last newline so consecutive `startLine` slices concatenate byte-for-byte
+   * without duplicating a partial line's prefix and `range.end` stays truthful.
+   * Only a single line longer than `maxBytes` falls back to a UTF-8 byte cut.
+   */
+  if (isTruncated && newlinesInShown > 0 && !text.endsWith('\n')) {
+    const lastNewlineIdx = text.lastIndexOf('\n');
+    text = text.slice(0, lastNewlineIdx + 1);
+    shownBytes = Buffer.byteLength(text, 'utf8');
+  }
+
+  const endsWithNewline = text.endsWith('\n');
+  const shownEndLine =
+    text.length === 0
+      ? effectiveStart
+      : endsWithNewline
+        ? effectiveStart + newlinesInShown - 1
+        : effectiveStart + newlinesInShown;
+  const truncatedMidFirstLine = isTruncated && !endsWithNewline && newlinesInShown === 0;
+  const nextStartLine = isTruncated
+    ? truncatedMidFirstLine
+      ? effectiveStart + 1
+      : effectiveStart + newlinesInShown
+    : undefined;
+
   return {
     type: 'blob',
     hash,
     binary: false,
     size,
-    content: budgeted.text,
-    ...(budgeted.truncated || contentRes.stdoutTruncated
+    content: text,
+    ...(hasLineRange ? { range: { start: effectiveStart, end: shownEndLine } } : {}),
+    ...(isTruncated
       ? {
-          truncatedShown: Buffer.byteLength(budgeted.text, 'utf8'),
+          truncatedShown: shownBytes,
           truncatedCap: maxBytes,
+          ...(nextStartLine !== undefined ? { nextStartLine } : {}),
+          ...(truncatedMidFirstLine ? { truncatedMidFirstLine: true } : {}),
         }
       : {}),
   };

@@ -63,7 +63,9 @@ const LogCommitOutputSchema = z
 
 const AppliedFiltersEnrichmentSchema = z
   .object({
-    revision: z.string().describe('Revision or range queried.'),
+    revision: z
+      .string()
+      .describe('Revision or range queried (pinned commit SHA or SHA range on cursor pages).'),
     detail: z.enum(['summary', 'stat', 'patch']).describe('Detail level applied.'),
     limit: z.number().int().min(1).describe('Page size applied.'),
     paths: z
@@ -76,7 +78,15 @@ const AppliedFiltersEnrichmentSchema = z
     pickaxe: z.string().optional().describe('Pickaxe search string or regex applied.'),
     pickaxeRegex: z.boolean().optional().describe('True when pickaxe used regex mode (-G).'),
     since: z.string().optional().describe('Lower date bound applied.'),
+    sinceResolved: z
+      .string()
+      .optional()
+      .describe('Lower date bound as resolved by git (ISO 8601 UTC).'),
     until: z.string().optional().describe('Upper date bound applied.'),
+    untilResolved: z
+      .string()
+      .optional()
+      .describe('Upper date bound as resolved by git (ISO 8601 UTC).'),
     noMerges: z.boolean().optional().describe('True when merge commits were excluded.'),
     firstParent: z.boolean().optional().describe('True when following first parents only.'),
     verifySignatures: z.boolean().optional().describe('True when signature verification ran.'),
@@ -165,7 +175,10 @@ export const gitLogTool = tool('git_log', {
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
     appliedFilters: AppliedFiltersEnrichmentSchema.optional(),
-    notice: z.string().optional().describe('Zero-result or empty-repository diagnostic notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Zero-result, end-of-pagination, or empty-repository diagnostic notice.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -187,8 +200,18 @@ export const gitLogTool = tool('git_log', {
           const mode = filters.pickaxeRegex ? ' (regex)' : '';
           parts.push(`pickaxe: ${safeCodeSpan(filters.pickaxe)}${mode}`);
         }
-        if (filters.since) parts.push(`since: ${safeCodeSpan(filters.since)}`);
-        if (filters.until) parts.push(`until: ${safeCodeSpan(filters.until)}`);
+        if (filters.since) {
+          const resolved = filters.sinceResolved
+            ? ` (resolved: ${safeCodeSpan(filters.sinceResolved)})`
+            : '';
+          parts.push(`since: ${safeCodeSpan(filters.since)}${resolved}`);
+        }
+        if (filters.until) {
+          const resolved = filters.untilResolved
+            ? ` (resolved: ${safeCodeSpan(filters.untilResolved)})`
+            : '';
+          parts.push(`until: ${safeCodeSpan(filters.until)}${resolved}`);
+        }
         if (filters.noMerges) parts.push('noMerges: true');
         if (filters.firstParent) parts.push('firstParent: true');
         if (filters.verifySignatures) parts.push('verifySignatures: true');

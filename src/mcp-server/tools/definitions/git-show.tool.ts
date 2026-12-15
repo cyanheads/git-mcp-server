@@ -24,7 +24,12 @@ import {
   resolvedRepoEnrichmentTrailer,
   safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import {
+  optionalNonBlank,
+  positiveIntSchema,
+  safePathSchema,
+  safeRefSchema,
+} from '../schemas/input-schemas.js';
 import {
   CommitPersonSchema,
   DiffFileStatSchema,
@@ -79,7 +84,7 @@ const MAX_BYTES = 1_048_576;
 export const gitShowTool = tool('git_show', {
   title: 'Git Show',
   description:
-    'Inspect one git object — commit, annotated tag, tree, blob, or a specific file at a revision — with optional GPG/SSH signature verification and a byte budget for patches or file content. Works with stash selectors such as stash@{0}.',
+    'Inspect one git object — commit, annotated tag, tree, blob, or a specific file at a revision — with optional GPG/SSH signature verification, a byte budget for patches or file content, and optional 1-based startLine/endLine slicing for blobs (including files larger than maxBytes or GIT_MAX_BUFFER_SIZE_MB). Works with stash selectors such as stash@{0}.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -96,6 +101,16 @@ export const gitShowTool = tool('git_show', {
     filePath: optionalNonBlank(safePathSchema).describe(
       'Repository-relative file path to inspect as of ref.',
     ),
+    startLine: positiveIntSchema()
+      .optional()
+      .describe(
+        '1-based starting line number when inspecting a blob (defaults to 1 when endLine is set).',
+      ),
+    endLine: positiveIntSchema()
+      .optional()
+      .describe(
+        '1-based inclusive ending line number when inspecting a blob (clamped to EOF if past the last line).',
+      ),
     detail: z
       .enum(['stat', 'patch'])
       .default('patch')
@@ -135,6 +150,13 @@ export const gitShowTool = tool('git_show', {
       .describe('UTF-8 text content when type is "blob" and binary is false.'),
     binary: z.boolean().optional().describe('True when a blob contains binary data.'),
     size: z.number().int().min(0).optional().describe('Blob size in bytes when type is "blob".'),
+    range: z
+      .object({
+        start: z.number().int().min(1).describe('1-based starting line number included.'),
+        end: z.number().int().min(1).describe('1-based inclusive ending line number included.'),
+      })
+      .optional()
+      .describe('Inclusive 1-based line range returned when startLine or endLine was supplied.'),
     entries: z
       .array(ShowTreeEntrySchema)
       .optional()
@@ -221,6 +243,22 @@ export const gitShowTool = tool('git_show', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_combination',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'startLine or endLine was passed for a non-blob object (commit, tag, or tree, including a directory filePath).',
+      recovery:
+        'Remove startLine and endLine (data.fields) to inspect a commit, tag, or tree, or pass filePath naming a file blob.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'line_range_invalid',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'startLine exceeds endLine, or startLine is past the end of the blob (including empty blobs, with data.lineCount).',
+      recovery:
+        'Pass 1-based bounds with startLine <= endLine within the blob (check data.lineCount when present), or omit both to read from line 1.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'output_limit_exceeded',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A commit patch exceeded the server output buffer (data.maxBufferBytes) before maxBytes could trim it.',
@@ -233,25 +271,38 @@ export const gitShowTool = tool('git_show', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const { truncatedShown, truncatedCap, ...result } = await showObject(
-      repo,
-      {
-        ...(input.ref !== undefined ? { ref: input.ref } : {}),
-        ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
-        detail: input.detail,
-        verifySignature: input.verifySignature,
-        maxBytes: input.maxBytes,
-      },
-      ctx,
-    );
+    const { truncatedShown, truncatedCap, nextStartLine, truncatedMidFirstLine, ...result } =
+      await showObject(
+        repo,
+        {
+          ...(input.ref !== undefined ? { ref: input.ref } : {}),
+          ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
+          ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+          ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+          detail: input.detail,
+          verifySignature: input.verifySignature,
+          maxBytes: input.maxBytes,
+        },
+        ctx,
+      );
 
     if (truncatedShown !== undefined && truncatedCap !== undefined) {
-      const guidance =
-        result.type === 'commit'
-          ? 'Commit patch exceeded maxBytes; call git_diff with paths on the commit parent range to read omitted files.'
-          : input.maxBytes < MAX_BYTES
-            ? 'File content exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more.'
-            : 'File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; git_show cannot return the rest.';
+      let guidance: string;
+      if (result.type === 'commit') {
+        guidance =
+          'Commit patch exceeded maxBytes; call git_diff with paths on the commit parent range to read omitted files.';
+      } else {
+        const nextLine = nextStartLine ?? 1;
+        if (input.maxBytes < MAX_BYTES) {
+          guidance = truncatedMidFirstLine
+            ? `Line ${input.startLine ?? 1} exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more of this line, or startLine: ${nextLine} (with optional endLine) to continue at the next line.`
+            : `File content exceeded maxBytes and was truncated at a line boundary; pass startLine: ${nextLine} (with optional endLine) to continue, or a larger maxBytes up to 1048576 to read more at once.`;
+        } else {
+          guidance = truncatedMidFirstLine
+            ? `Line ${input.startLine ?? 1} exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; pass startLine: ${nextLine} (with optional endLine) to read subsequent lines.`
+            : `File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a line boundary; pass startLine: ${nextLine} (with optional endLine) to read the next slice.`;
+        }
+      }
       ctx.enrich.truncated({ shown: truncatedShown, cap: truncatedCap, guidance });
     } else if (result.binary) {
       ctx.enrich.notice(
@@ -314,6 +365,9 @@ export const gitShowTool = tool('git_show', {
       const meta: string[] = [];
       if (result.size !== undefined) meta.push(`**Size:** ${result.size} bytes`);
       if (result.binary !== undefined) meta.push(`**Binary:** ${result.binary}`);
+      if (result.range !== undefined) {
+        meta.push(`**Range:** lines ${result.range.start}–${result.range.end}`);
+      }
       lines.push('');
       lines.push(meta.join(' | '));
     }

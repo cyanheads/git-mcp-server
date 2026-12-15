@@ -33,7 +33,7 @@ const NOT_A_REPO_RECOVERY = isReadOnlyMode()
 export const gitDiffTool = tool('git_diff', {
   title: 'Git Diff',
   description:
-    'Show differences between the working tree, staging index, or two refs, with per-file line statistics and a file-boundary patch byte budget. Excludes common generated lock files from the patch by default while still listing them in files. Supports PR-style merge-base diffs (base + head + mergeBase) and read-only untracked file previews.',
+    'Show differences between the working tree, staging index, or two refs, with per-file line statistics and a file-boundary patch byte budget. Excludes common generated lock files from the patch by default while still listing them in files. Supports PR-style merge-base diffs (base + mergeBase, with or without head) and read-only untracked file previews.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -58,7 +58,7 @@ export const gitDiffTool = tool('git_diff', {
       .boolean()
       .default(false)
       .describe(
-        'With base and head, diff from their merge base to head (base...head), matching pull-request diffs.',
+        'With base and head, diff from their merge base to head (base...head), matching pull-request diffs. With base and no head, diff the working tree (or staging index when staged is true) against merge-base(base, HEAD).',
       ),
     paths: z
       .array(safePathSchema.describe('Repository-relative file path or pathspec.'))
@@ -210,6 +210,14 @@ export const gitDiffTool = tool('git_diff', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'head or mergeBase was passed without base.',
       recovery: 'Pass base as well, or omit head to compare against the working tree.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'no_merge_base',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'mergeBase was true, but base and head (or HEAD when head is omitted) share no common ancestor or HEAD has no commits yet.',
+      recovery:
+        'Set mergeBase: false to compare directly without a merge base, or make an initial commit on HEAD first.',
       thrownBy: 'service',
     },
     {

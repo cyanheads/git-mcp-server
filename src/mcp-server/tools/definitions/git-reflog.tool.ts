@@ -78,7 +78,10 @@ export function createGitReflogTool(readOnly = isReadOnlyMode()) {
     }),
     enrichment: {
       resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
-      notice: z.string().optional().describe('Empty-reflog diagnostic notice.'),
+      notice: z
+        .string()
+        .optional()
+        .describe('Empty-reflog or end-of-pagination diagnostic notice.'),
     },
     enrichmentTrailer: {
       resolvedRepo: resolvedRepoEnrichmentTrailer,

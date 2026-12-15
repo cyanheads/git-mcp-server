@@ -9,8 +9,8 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getGitRunner } from '../../git-runner.js';
+import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { classifyGitStderr, getGitRunner } from '../../git-runner.js';
 import {
   isGeneratedLockFile,
   type NumstatEntry,
@@ -119,13 +119,45 @@ export async function diffRepository(
       comparison = `${base}..${head}`;
     }
   } else if (base !== undefined) {
+    let targetRef = base;
+    let targetLabel = base;
+    if (mergeBase) {
+      const mbRes = await runner.exec(
+        ['merge-base', '--end-of-options', base, 'HEAD'],
+        { cwd: repo.root, allowNonZeroExit: [1, 128] },
+        ctx,
+      );
+      if (mbRes.exitCode !== 0) {
+        const mbLower = mbRes.stderr.toLowerCase();
+        if (mbRes.exitCode === 1) {
+          throw validationError(
+            `No merge base exists between "${base}" and HEAD (unrelated histories).`,
+            { reason: 'no_merge_base', base },
+          );
+        }
+        if (
+          mbLower.includes('not a valid object name') ||
+          mbLower.includes('not a valid commit') ||
+          mbLower.includes('no merge base')
+        ) {
+          const detailMsg = mbLower.includes('head') ? ' (HEAD has no commits yet)' : '';
+          throw validationError(`No merge base exists between "${base}" and HEAD${detailMsg}.`, {
+            reason: 'no_merge_base',
+            base,
+          });
+        }
+        throw classifyGitStderr(mbRes.stderr, { command: 'merge-base', exitCode: mbRes.exitCode });
+      }
+      targetRef = mbRes.stdout.trim();
+      targetLabel = `merge-base(${base}, HEAD)`;
+    }
     if (staged) {
       comparisonFlags.push('--staged');
-      refArgs.push('--end-of-options', base);
-      comparison = `index vs ${base}`;
+      refArgs.push('--end-of-options', targetRef);
+      comparison = `index vs ${targetLabel}`;
     } else {
-      refArgs.push('--end-of-options', base);
-      comparison = `working tree vs ${base}`;
+      refArgs.push('--end-of-options', targetRef);
+      comparison = `working tree vs ${targetLabel}`;
       isWorkingTreeComparison = true;
     }
   } else if (staged) {
@@ -140,21 +172,41 @@ export async function diffRepository(
   const pathArgs: string[] = paths && paths.length > 0 ? ['--', ...paths] : [];
 
   // Run the per-file stats reads and (when requested) the patch in parallel.
-  const [stats, patchRes] = await Promise.all([
-    readDiffFileStats(
-      repo.root,
-      { kind: 'diff', args: [...sharedFlags, ...refArgs, ...pathArgs] },
-      ctx,
-      { excludeGenerated },
-    ),
-    detail === 'patch'
-      ? runner.exec(
-          ['diff', ...sharedFlags, '-M', `-U${contextLines}`, ...refArgs, ...pathArgs],
-          { cwd: repo.root },
-          ctx,
-        )
-      : Promise.resolve(undefined),
-  ]);
+  let stats: Awaited<ReturnType<typeof readDiffFileStats>>;
+  let patchRes: Awaited<ReturnType<typeof runner.exec>> | undefined;
+  try {
+    [stats, patchRes] = await Promise.all([
+      readDiffFileStats(
+        repo.root,
+        { kind: 'diff', args: [...sharedFlags, ...refArgs, ...pathArgs] },
+        ctx,
+        { excludeGenerated },
+      ),
+      detail === 'patch'
+        ? runner.exec(
+            ['diff', ...sharedFlags, '-M', `-U${contextLines}`, ...refArgs, ...pathArgs],
+            { cwd: repo.root },
+            ctx,
+          )
+        : Promise.resolve(undefined),
+    ]);
+  } catch (error) {
+    if (
+      base !== undefined &&
+      head !== undefined &&
+      mergeBase &&
+      error instanceof McpError &&
+      typeof error.data?.stderr === 'string' &&
+      error.data.stderr.toLowerCase().includes('no merge base')
+    ) {
+      throw validationError(
+        `No merge base exists between "${base}" and "${head}" (unrelated histories).`,
+        { reason: 'no_merge_base', base, head },
+        { cause: error },
+      );
+    }
+    throw error;
+  }
 
   const { files } = stats;
   let totalInsertions = stats.totals.insertions;

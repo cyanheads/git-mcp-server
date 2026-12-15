@@ -26,7 +26,8 @@ import { gitSetWorkingDirTool } from '@/mcp-server/tools/definitions/git-set-wor
 import { gitShowTool } from '@/mcp-server/tools/definitions/git-show.tool.js';
 import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
 import { createGitWrapupInstructionsTool } from '@/mcp-server/tools/definitions/git-wrapup-instructions.tool.js';
-import { initGitRunner } from '@/services/git/git-runner.js';
+import { getGitRunner, initGitRunner } from '@/services/git/git-runner.js';
+import { encodeLogCursor, encodeOffsetCursor } from '@/services/git/parsers/log.js';
 import { resetWorkingDirectory } from '@/services/git/working-directory.js';
 import { createTempDir, createTempGitRepo, type TempGitRepo } from '../helpers/git-test-repo.js';
 
@@ -684,6 +685,134 @@ describe('Read tools (real git)', () => {
         },
       ]);
     });
+
+    it('diffs working tree and index against merge-base(base, HEAD) without head, and rejects unrelated histories or unborn HEAD with no_merge_base', async () => {
+      const baseSha = await repo.commitFile('app.ts', 'const a = 1;\n', 'feat: base app');
+
+      repo.git(['checkout', '-b', 'feature/alpha']);
+      await repo.commitFile('feature.ts', 'export const f = true;\n', 'feat: alpha only');
+
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('main-only.ts', 'export const m = 1;\n', 'feat: main only');
+      await repo.writeFile('staged.ts', 'export const s = 1;\n');
+      repo.git(['add', 'staged.ts']);
+      await repo.writeFile('app.ts', 'const a = 2;\n');
+      await repo.writeFile('untracked.txt', 'hello\n');
+
+      // 1) base + mergeBase: true without head (working tree) omits feature.ts.
+      const wtRes = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'feature/alpha',
+        mergeBase: true,
+        detail: 'files',
+      });
+      expect(wtRes.isError).not.toBe(true);
+      const wtSc = getStructured(wtRes);
+      expect(wtSc.comparison).toBe('working tree vs merge-base(feature/alpha, HEAD)');
+      const wtPaths = ((wtSc.files as Array<{ path: string }>) ?? []).map((f) => f.path).toSorted();
+      expect(wtPaths).toEqual(['app.ts', 'main-only.ts', 'staged.ts']);
+      expect(wtPaths).not.toContain('feature.ts');
+
+      // 2) Patch mode + includeUntracked: true still includes untracked files.
+      const wtUntracked = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'feature/alpha',
+        mergeBase: true,
+        includeUntracked: true,
+      });
+      expect(wtUntracked.isError).not.toBe(true);
+      const wtUntrackedSc = getStructured(wtUntracked);
+      expect(wtUntrackedSc.comparison).toBe('working tree vs merge-base(feature/alpha, HEAD)');
+      expect(((wtUntrackedSc.files as Array<{ path: string }>) ?? []).map((f) => f.path)).toContain(
+        'untracked.txt',
+      );
+      expect(wtUntrackedSc.patch).toContain('+const a = 2;');
+      expect(wtUntrackedSc.patch).not.toContain('feature.ts');
+
+      // 3) base + mergeBase: true + staged: true diffs index against merge-base(base, HEAD).
+      const stagedRes = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'feature/alpha',
+        mergeBase: true,
+        staged: true,
+      });
+      expect(stagedRes.isError).not.toBe(true);
+      const stagedSc = getStructured(stagedRes);
+      expect(stagedSc.comparison).toBe('index vs merge-base(feature/alpha, HEAD)');
+      const stagedPaths = ((stagedSc.files as Array<{ path: string }>) ?? [])
+        .map((f) => f.path)
+        .toSorted();
+      expect(stagedPaths).toEqual(['main-only.ts', 'staged.ts']);
+      expect(stagedSc.patch).not.toContain('+const a = 2;');
+
+      // 4) Ancestor base (no divergence) also succeeds with merge-base comparison label.
+      const ancRes = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: baseSha,
+        mergeBase: true,
+        detail: 'files',
+      });
+      expect(ancRes.isError).not.toBe(true);
+      expect(getStructured(ancRes).comparison).toBe(`working tree vs merge-base(${baseSha}, HEAD)`);
+
+      // 5) Unrelated history (orphan branch): both without head and with head return no_merge_base.
+      repo.git(['checkout', '--orphan', 'orphan']);
+      repo.git(['rm', '-rf', '-q', '.']);
+      await repo.commitFile('orphan.txt', 'orphan\n', 'feat: orphan root');
+
+      const unrelatedNoHead = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'main',
+        mergeBase: true,
+      });
+      expect(unrelatedNoHead.isError).toBe(true);
+      expect(getErrorData(unrelatedNoHead)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'no_merge_base' },
+      });
+      expect(getText(unrelatedNoHead.content)).toContain('no_merge_base');
+
+      const unrelatedWithHead = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'main',
+        head: 'orphan',
+        mergeBase: true,
+      });
+      expect(unrelatedWithHead.isError).toBe(true);
+      expect(getErrorData(unrelatedWithHead)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'no_merge_base' },
+      });
+      expect(getText(unrelatedWithHead.content)).toContain('no_merge_base');
+
+      // 6) Unborn HEAD with existing base returns no_merge_base.
+      repo.git(['checkout', '--orphan', 'unborn']);
+      repo.git(['rm', '-rf', '-q', '.']);
+      const unbornHead = await runToolContract(gitDiffTool, {
+        path: repo.dir,
+        base: 'main',
+        mergeBase: true,
+      });
+      expect(unbornHead.isError).toBe(true);
+      expect(getErrorData(unbornHead)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'no_merge_base' },
+      });
+
+      // 7) Preserves head_requires_base and bare_repository.
+      const noBase = await runToolContract(gitDiffTool, { path: repo.dir, mergeBase: true });
+      expect(getErrorData(noBase).data?.reason).toBe('head_requires_base');
+
+      const bareDir = await createTempDir('git-mcp-bare-diff-');
+      extraCleanups.push(bareDir.cleanup);
+      repo.git(['clone', '--bare', '-q', repo.dir, bareDir.dir]);
+      const bareRes = await runToolContract(gitDiffTool, {
+        path: bareDir.dir,
+        base: 'main',
+        mergeBase: true,
+      });
+      expect(getErrorData(bareRes).data?.reason).toBe('bare_repository');
+    });
   });
 
   // ==========================================================================
@@ -1129,6 +1258,201 @@ describe('Read tools (real git)', () => {
       });
       expect(subjects(classes)).toEqual(['chore: initial commit']);
     });
+
+    it('resolves since and until via one parallel rev-parse into appliedFilters, content trailer, and empty notices without throwing on out-of-range epochs', async () => {
+      // Pin the initial commit in the past so unparseable `since: "not-a-date"` (which git resolves to `now`) always returns 0 commits.
+      repo.git(['commit', '--amend', '--no-edit', '--no-gpg-sign'], {
+        GIT_AUTHOR_DATE: '2025-06-01T00:00:00Z',
+        GIT_COMMITTER_DATE: '2025-06-01T00:00:00Z',
+      });
+
+      const execSpy = vi.spyOn(getGitRunner(), 'exec');
+      try {
+        // 0 rev-parse date-bound calls when neither since nor until is supplied.
+        execSpy.mockClear();
+        const plain = await runToolContract(gitLogTool, { path: repo.dir, limit: 5 });
+        expect(plain.isError).not.toBe(true);
+        const plainDateCalls = execSpy.mock.calls.filter(
+          ([args]) =>
+            args[0] === 'rev-parse' &&
+            args.some((a) => a.startsWith('--since=') || a.startsWith('--until=')),
+        );
+        expect(plainDateCalls).toHaveLength(0);
+        const plainAf = getStructured(plain).appliedFilters as Record<string, unknown>;
+        expect(plainAf.sinceResolved).toBeUndefined();
+        expect(plainAf.untilResolved).toBeUndefined();
+
+        // 1 combined rev-parse call when both since and until are supplied.
+        execSpy.mockClear();
+        const bounded = await runToolContract(gitLogTool, {
+          path: repo.dir,
+          since: '2026-01-01T00:00:00Z',
+          until: '2026-02-01T00:00:00Z',
+        });
+        expect(bounded.isError).not.toBe(true);
+        const boundedDateCalls = execSpy.mock.calls.filter(
+          ([args]) =>
+            args[0] === 'rev-parse' &&
+            args.some((a) => a.startsWith('--since=') || a.startsWith('--until=')),
+        );
+        expect(boundedDateCalls).toHaveLength(1);
+        expect(getStructured(bounded).appliedFilters).toMatchObject({
+          since: '2026-01-01T00:00:00Z',
+          sinceResolved: '2026-01-01T00:00:00.000Z',
+          until: '2026-02-01T00:00:00Z',
+          untilResolved: '2026-02-01T00:00:00.000Z',
+        });
+        const boundedText = getText(bounded.content);
+        expect(boundedText).toContain(
+          'since: `2026-01-01T00:00:00Z` (resolved: `2026-01-01T00:00:00.000Z`)',
+        );
+        expect(boundedText).toContain(
+          'until: `2026-02-01T00:00:00Z` (resolved: `2026-02-01T00:00:00.000Z`)',
+        );
+        expect(getStructured(bounded).notice).toContain(
+          'since=2026-01-01T00:00:00Z (resolved to 2026-01-01T00:00:00.000Z)',
+        );
+        expect(getStructured(bounded).notice).toContain(
+          'until=2026-02-01T00:00:00Z (resolved to 2026-02-01T00:00:00.000Z)',
+        );
+        // Non-empty result with since also populates sinceResolved without a notice.
+        const matchingSince = await runToolContract(gitLogTool, {
+          path: repo.dir,
+          since: '2020-01-01T00:00:00Z',
+        });
+        expect(matchingSince.isError).not.toBe(true);
+        const matchingSc = getStructured(matchingSince);
+        expect((matchingSc.commits as unknown[]).length).toBeGreaterThanOrEqual(1);
+        expect(matchingSc.notice).toBeUndefined();
+        expect(matchingSc.appliedFilters).toMatchObject({
+          since: '2020-01-01T00:00:00Z',
+          sinceResolved: '2020-01-01T00:00:00.000Z',
+        });
+        expect(getText(matchingSince.content)).toContain(
+          'since: `2020-01-01T00:00:00Z` (resolved: `2020-01-01T00:00:00.000Z`)',
+        );
+      } finally {
+        execSpy.mockRestore();
+      }
+
+      // Unparseable date is accepted (not rejected) and surfaces what git resolved it to.
+      const badSince = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        since: 'not-a-date',
+      });
+      expect(badSince.isError).not.toBe(true);
+      const badSinceSc = getStructured(badSince);
+      const badSinceAf = badSinceSc.appliedFilters as Record<string, unknown>;
+      expect(badSinceAf.since).toBe('not-a-date');
+      expect(badSinceAf.sinceResolved).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
+      expect(badSinceSc.notice).toContain(
+        `since=not-a-date (resolved to ${badSinceAf.sinceResolved})`,
+      );
+      expect(getText(badSince.content)).toContain(String(badSinceAf.sinceResolved));
+
+      const badUntil = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        until: '2026-13-45',
+      });
+      expect(badUntil.isError).not.toBe(true);
+      const badUntilAf = getStructured(badUntil).appliedFilters as Record<string, unknown>;
+      expect(badUntilAf.until).toBe('2026-13-45');
+      expect(badUntilAf.untilResolved).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.000Z$/);
+      expect(getText(badUntil.content)).toContain(String(badUntilAf.untilResolved));
+
+      // Out-of-range uint64 epoch never throws RangeError; resolved field is omitted.
+      const overflow = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        since: '8640000000000',
+      });
+      expect(overflow.isError).not.toBe(true);
+      const overflowAf = getStructured(overflow).appliedFilters as Record<string, unknown>;
+      expect(overflowAf.since).toBe('8640000000000');
+      expect(overflowAf.sinceResolved).toBeUndefined();
+      expect(getText(overflow.content)).toContain('since: `8640000000000`');
+      expect(getText(overflow.content)).not.toContain('since: `8640000000000` (resolved:');
+    });
+
+    it('emits an end-of-pagination notice on exhausted cursors and echoes effectiveRevision on cursor pages', async () => {
+      await repo.commitFile('m2.txt', '2\n', 'feat: main two');
+      const mainTip = repo.git(['rev-parse', 'main']).trim();
+      repo.git(['checkout', '-b', 'feature/alpha']);
+      await repo.commitFile('f1.txt', '1\n', 'feat: alpha one');
+      const alphaTip = repo.git(['rev-parse', 'feature/alpha']).trim();
+      repo.git(['checkout', 'main']);
+
+      // Page 1 from main -> nextCursor pins mainTip.
+      const page1 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'main',
+        limit: 1,
+      });
+      const nextCursor = getStructured(page1).nextCursor as string;
+      expect(nextCursor).toBeTruthy();
+
+      // Page 2 passes an ignored revision: feature/alpha -> echoes pinned mainTip instead.
+      const page2 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'feature/alpha',
+        limit: 1,
+        cursor: nextCursor,
+      });
+      expect(page2.isError).not.toBe(true);
+      expect(subjects(page2)).toEqual(['chore: initial commit']);
+      expect(getStructured(page2).appliedFilters).toMatchObject({ revision: mainTip });
+      expect(getText(page2.content)).toContain(`revision: \`${mainTip}\``);
+      expect(getText(page2.content)).not.toContain('feature/alpha');
+
+      // Exhausted cursor (offset > 0) emits end-of-pagination notice in structuredContent & content[].
+      const exhaustedCursor = encodeLogCursor({ tip: mainTip, offset: 5 });
+      const exhausted = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        cursor: exhaustedCursor,
+      });
+      expect(exhausted.isError).not.toBe(true);
+      expect(getStructured(exhausted)).toMatchObject({
+        commits: [],
+        notice: 'No more commits after offset 5.',
+        appliedFilters: { revision: mainTip },
+      });
+      expect(getText(exhausted.content)).toContain('No more commits after offset 5.');
+
+      // Range cursor echoes base..tip and base...tip, and offset-0 empty notice echoes effectiveRevision.
+      const rangeCursorZero = encodeLogCursor({
+        tip: alphaTip,
+        base: { sha: mainTip, op: '..' },
+        offset: 0,
+      });
+      const rangeEmpty = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        revision: 'feature/alpha',
+        author: 'nobody-matches-this',
+        cursor: rangeCursorZero,
+      });
+      expect(rangeEmpty.isError).not.toBe(true);
+      const expectedRange = `${mainTip}..${alphaTip}`;
+      expect(getStructured(rangeEmpty)).toMatchObject({
+        commits: [],
+        appliedFilters: { revision: expectedRange },
+      });
+      expect(getStructured(rangeEmpty).notice).toContain(`revision=${expectedRange}`);
+      expect(getStructured(rangeEmpty).notice).not.toContain('feature/alpha');
+      expect(getText(rangeEmpty.content)).toContain(`revision: \`${expectedRange}\``);
+
+      const threeDotCursor = encodeLogCursor({
+        tip: alphaTip,
+        base: { sha: mainTip, op: '...' },
+        offset: 0,
+      });
+      const threeDotPage = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        cursor: threeDotCursor,
+      });
+      expect(threeDotPage.isError).not.toBe(true);
+      expect(getStructured(threeDotPage).appliedFilters).toMatchObject({
+        revision: `${mainTip}...${alphaTip}`,
+      });
+    });
   });
 
   // ==========================================================================
@@ -1315,15 +1639,18 @@ describe('Read tools (real git)', () => {
         maxBytes: 1_048_576,
       });
       expect(atCeiling.isError).not.toBe(true);
-      expect(getStructured(atCeiling)).toMatchObject({
+      const atCeilingSc = getStructured(atCeiling);
+      expect(atCeilingSc.range).toBeUndefined();
+      expect(atCeilingSc).toMatchObject({
         type: 'blob',
         size: 1_126_400,
         truncated: true,
         shown: 1_048_576,
         cap: 1_048_576,
-        notice:
-          'File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; git_show cannot return the rest.',
       });
+      expect(atCeilingSc.notice).toContain('startLine: 1025');
+      expect(atCeilingSc.notice).toContain('endLine');
+      expect(atCeilingSc.notice).not.toContain('cannot return the rest');
 
       // 1,126,400 bytes is over the 1 MB buffer, which a read of the whole blob would exceed.
       vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
@@ -1334,7 +1661,9 @@ describe('Read tools (real git)', () => {
         maxBytes: 1024,
       });
       expect(overBuffer.isError).not.toBe(true);
-      expect(getStructured(overBuffer)).toMatchObject({
+      const overBufferSc = getStructured(overBuffer);
+      expect(overBufferSc.range).toBeUndefined();
+      expect(overBufferSc).toMatchObject({
         type: 'blob',
         binary: false,
         size: 1_126_400,
@@ -1342,9 +1671,9 @@ describe('Read tools (real git)', () => {
         truncated: true,
         shown: 1024,
         cap: 1024,
-        notice:
-          'File content exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more.',
       });
+      expect(overBufferSc.notice).toContain('startLine: 2');
+      expect(overBufferSc.notice).toContain('endLine');
     });
 
     it('stops reading a blob past maxBytes without splitting a multi-byte character', async () => {
@@ -1363,6 +1692,364 @@ describe('Read tools (real git)', () => {
         shown: 9000,
         cap: 9001,
       });
+    });
+
+    it('reads blobs by startLine/endLine across filePath, ref:path, and raw blob SHA, preserving CRLF/LF and UTF-8 across chunks', async () => {
+      await repo.commitFile('lines.txt', 'line1\nline2\nline3\nline4\n', 'feat: lf file');
+      await repo.commitFile('no-trail.txt', 'a\nb\nc', 'feat: no trailing newline');
+      await repo.commitFile('crlf.txt', 'r1\r\nr2\r\nr3\r\n', 'feat: crlf file');
+      // > 80 KB of 4-byte emoji + accented UTF-8 lines to cross multiple pipe chunks.
+      const utf8Lines = Array.from(
+        { length: 400 },
+        (_, i) => `L${String(i + 1).padStart(3, '0')}:${'é😀'.repeat(30)}\n`,
+      );
+      await repo.commitFile('utf8-multi.txt', utf8Lines.join(''), 'feat: multi-chunk utf8');
+
+      // Consecutive slices concatenate byte-for-byte; range appears in structuredContent & content[].
+      const s1 = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'lines.txt',
+        startLine: 1,
+        endLine: 2,
+      });
+      const s2 = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'lines.txt',
+        startLine: 3,
+        endLine: 4,
+      });
+      expect(getStructured(s1)).toMatchObject({
+        type: 'blob',
+        binary: false,
+        content: 'line1\nline2\n',
+        range: { start: 1, end: 2 },
+      });
+      expect(getText(s1.content)).toContain('**Range:** lines 1–2');
+      expect(getStructured(s2)).toMatchObject({
+        content: 'line3\nline4\n',
+        range: { start: 3, end: 4 },
+      });
+      expect(`${String(getStructured(s1).content)}${String(getStructured(s2).content)}`).toBe(
+        'line1\nline2\nline3\nline4\n',
+      );
+
+      // endLine alone defaults startLine to 1; startLine alone reads to EOF; endLine past EOF clamps.
+      const endOnly = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: 'HEAD:lines.txt',
+        endLine: 2,
+      });
+      expect(getStructured(endOnly)).toMatchObject({
+        content: 'line1\nline2\n',
+        range: { start: 1, end: 2 },
+      });
+
+      const blobSha = repo.git(['rev-parse', 'HEAD:lines.txt']).trim();
+      const clamped = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: blobSha,
+        startLine: 3,
+        endLine: 99,
+      });
+      expect(getStructured(clamped)).toMatchObject({
+        content: 'line3\nline4\n',
+        range: { start: 3, end: 4 },
+      });
+
+      // File without trailing newline.
+      const noTrail = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'no-trail.txt',
+        startLine: 2,
+      });
+      expect(getStructured(noTrail)).toMatchObject({
+        content: 'b\nc',
+        range: { start: 2, end: 3 },
+      });
+      const pastNoTrail = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'no-trail.txt',
+        startLine: 4,
+      });
+      expect(getErrorData(pastNoTrail)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'line_range_invalid', lineCount: 3 },
+      });
+
+      // CRLF preserved verbatim and concatenates byte-for-byte.
+      const crlf1 = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'crlf.txt',
+        startLine: 1,
+        endLine: 2,
+      });
+      const crlf2 = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'crlf.txt',
+        startLine: 3,
+        endLine: 3,
+      });
+      expect(getStructured(crlf1).content).toBe('r1\r\nr2\r\n');
+      expect(getStructured(crlf2).content).toBe('r3\r\n');
+
+      // Multi-chunk UTF-8 slice mid-file decodes cleanly with zero replacement chars.
+      const utf8Slice = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'utf8-multi.txt',
+        startLine: 200,
+        endLine: 350,
+      });
+      expect(utf8Slice.isError).not.toBe(true);
+      const utf8Content = String(getStructured(utf8Slice).content);
+      expect(utf8Content).toBe(utf8Lines.slice(199, 350).join(''));
+      expect(utf8Content).not.toContain('\uFFFD');
+      expect(getStructured(utf8Slice).range).toEqual({ start: 200, end: 350 });
+    });
+
+    it('streams blobs past 1 MiB and GIT_MAX_BUFFER_SIZE_MB in consecutive slices and reports accurate ranged truncation notices', async () => {
+      const lines = Array.from(
+        { length: 1200 },
+        (_, i) => `L${String(i + 1).padStart(4, '0')}-${'x'.repeat(1017)}\n`,
+      );
+      const fullContent = lines.join('');
+      expect(Buffer.byteLength(fullContent, 'utf8')).toBe(1_228_800);
+      await repo.commitFile('huge.txt', fullContent, 'chore: add 1.2 MiB file');
+
+      vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
+      resetServerConfig();
+
+      const sliceA = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 1,
+        endLine: 600,
+        maxBytes: 1_048_576,
+      });
+      const sliceB = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 601,
+        endLine: 1200,
+        maxBytes: 1_048_576,
+      });
+      expect(sliceA.isError).not.toBe(true);
+      expect(sliceB.isError).not.toBe(true);
+      expect(getStructured(sliceA).truncated).toBeUndefined();
+      expect(getStructured(sliceB).truncated).toBeUndefined();
+      expect(getStructured(sliceA).range).toEqual({ start: 1, end: 600 });
+      expect(getStructured(sliceB).range).toEqual({ start: 601, end: 1200 });
+      expect(
+        `${String(getStructured(sliceA).content)}${String(getStructured(sliceB).content)}`,
+      ).toBe(fullContent);
+
+      // Exact maxBytes fit for the requested slice is NOT marked truncated.
+      const exactFit = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 1,
+        endLine: 1,
+        maxBytes: 1024,
+      });
+      expect(exactFit.isError).not.toBe(true);
+      expect(getStructured(exactFit)).toMatchObject({
+        range: { start: 1, end: 1 },
+        content: lines[0],
+      });
+      expect(getStructured(exactFit).truncated).toBeUndefined();
+
+      // Ranged truncation on exact line boundary updates range and points to nextStartLine.
+      const rangedTrunc = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 500,
+        endLine: 700,
+        maxBytes: 2048,
+      });
+      expect(rangedTrunc.isError).not.toBe(true);
+      expect(getStructured(rangedTrunc)).toMatchObject({
+        range: { start: 500, end: 501 },
+        truncated: true,
+        shown: 2048,
+        cap: 2048,
+      });
+      expect(getStructured(rangedTrunc).notice).toContain('startLine: 502');
+      expect(getText(rangedTrunc.content)).toContain('**Range:** lines 500–501');
+
+      // Mid-line truncation trims back to the last complete line boundary so range.end is truthful
+      // and following startLine: 2 concatenates without duplicating partial line bytes.
+      const midLineTrunc = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'huge.txt',
+        startLine: 1,
+        maxBytes: 1500,
+      });
+      expect(midLineTrunc.isError).not.toBe(true);
+      expect(getStructured(midLineTrunc)).toMatchObject({
+        range: { start: 1, end: 1 },
+        content: lines[0],
+        truncated: true,
+        shown: 1024,
+        cap: 1500,
+      });
+      expect(getStructured(midLineTrunc).notice).toContain('startLine: 2');
+      expect(getStructured(midLineTrunc).notice).toContain('line boundary');
+
+      // Non-power-of-two >1 MiB blob: following the unranged ceiling notice's startLine verbatim
+      // reconstructs the entire blob byte-for-byte with zero duplicated bytes.
+      const oddLines = Array.from(
+        { length: 17_000 },
+        (_, i) => `L${String(i + 1).padStart(6, '0')}:${'a'.repeat(64)}\n`,
+      );
+      const oddFull = oddLines.join('');
+      expect(Buffer.byteLength(oddFull, 'utf8')).toBe(1_241_000);
+      await repo.commitFile('odd-big.txt', oddFull, 'chore: add non-power-of-two >1 MiB file');
+
+      const oddFirst = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'odd-big.txt',
+        maxBytes: 1_048_576,
+      });
+      expect(oddFirst.isError).not.toBe(true);
+      const oddFirstSc = getStructured(oddFirst);
+      expect(oddFirstSc.range).toBeUndefined();
+      expect(oddFirstSc.truncated).toBe(true);
+      const nextMatch = /startLine:\s*(\d+)/.exec(String(oddFirstSc.notice));
+      expect(nextMatch?.[1]).toBe('14365');
+      expect(String(oddFirstSc.content).endsWith('\n')).toBe(true);
+
+      const oddSecond = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'odd-big.txt',
+        startLine: Number(nextMatch?.[1]),
+        maxBytes: 1_048_576,
+      });
+      expect(oddSecond.isError).not.toBe(true);
+      const oddSecondSc = getStructured(oddSecond);
+      expect(oddSecondSc.truncated).toBeUndefined();
+      expect(oddSecondSc.range).toEqual({ start: 14_365, end: 17_000 });
+      expect(`${String(oddFirstSc.content)}${String(oddSecondSc.content)}`).toBe(oddFull);
+    });
+
+    it('rejects line ranges on non-blobs, invalid ranges, and empty blobs, and preserves binary blob handling', async () => {
+      await repo.commitFile('sub/file.txt', 'one\ntwo\nthree\n', 'feat: nested file');
+      await repo.commitFile('empty.txt', '', 'feat: empty file');
+      // Binary file with NUL after 10 ASCII lines (around byte 4000, inside 8 KB sniff window).
+      const lateBin = Buffer.concat([
+        Buffer.from('header-line\n'.repeat(350), 'utf8'),
+        Buffer.from([0x00, 0x01, 0x02]),
+        Buffer.from('tail\n', 'utf8'),
+      ]);
+      await fs.writeFile(path.join(repo.dir, 'late-bin.dat'), lateBin);
+      repo.git(['add', 'late-bin.dat']);
+      repo.git(['commit', '-m', 'feat: late binary']);
+      repo.git(['tag', '-a', 'v-range-test', '-m', 'Annotated tag']);
+
+      // Non-blob objects -> invalid_combination with data.fields.
+      const onCommit = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: 'HEAD',
+        startLine: 1,
+      });
+      expect(getErrorData(onCommit)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_combination', fields: ['startLine'] },
+      });
+
+      const onTag = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: 'v-range-test',
+        endLine: 2,
+      });
+      expect(getErrorData(onTag)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_combination', fields: ['endLine'] },
+      });
+
+      const onTree = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        ref: 'HEAD^{tree}',
+        startLine: 1,
+        endLine: 2,
+      });
+      expect(getErrorData(onTree)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_combination', fields: ['startLine', 'endLine'] },
+      });
+
+      const onDir = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'sub',
+        startLine: 1,
+      });
+      expect(getErrorData(onDir)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'invalid_combination', fields: ['startLine'] },
+      });
+
+      // startLine > endLine -> line_range_invalid.
+      const inverted = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'sub/file.txt',
+        startLine: 3,
+        endLine: 1,
+      });
+      expect(getErrorData(inverted)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'line_range_invalid' },
+      });
+
+      // startLine past EOF -> line_range_invalid with data.lineCount.
+      const pastEof = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'sub/file.txt',
+        startLine: 4,
+      });
+      expect(getErrorData(pastEof)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'line_range_invalid', lineCount: 3 },
+      });
+
+      // Empty blob: unranged works without range; ranged fails with lineCount: 0.
+      const emptyUnranged = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'empty.txt',
+      });
+      expect(emptyUnranged.isError).not.toBe(true);
+      expect(getStructured(emptyUnranged)).toMatchObject({
+        type: 'blob',
+        binary: false,
+        size: 0,
+        content: '',
+      });
+      expect(getStructured(emptyUnranged).range).toBeUndefined();
+
+      const emptyRanged = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'empty.txt',
+        startLine: 1,
+      });
+      expect(getErrorData(emptyRanged)).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        data: { reason: 'line_range_invalid', lineCount: 0 },
+      });
+
+      // Binary blob with NUL at ~4200 bytes still detects binary even for startLine: 1, endLine: 2.
+      const binRanged = await runToolContract(gitShowTool, {
+        path: repo.dir,
+        filePath: 'late-bin.dat',
+        startLine: 1,
+        endLine: 2,
+      });
+      expect(binRanged.isError).not.toBe(true);
+      const binSc = getStructured(binRanged);
+      expect(binSc).toMatchObject({
+        type: 'blob',
+        binary: true,
+        size: lateBin.byteLength,
+      });
+      expect(binSc.content).toBeUndefined();
+      expect(binSc.range).toBeUndefined();
+      expect(binSc.notice).toContain('Binary blob content is omitted');
     });
   });
 
@@ -1563,6 +2250,37 @@ describe('Read tools (real git)', () => {
       expect(getStructured(page2).entries).toMatchObject([
         { selector: 'HEAD@{1}', action: 'commit', message: 'feat: new' },
       ]);
+    });
+
+    it('emits an end-of-pagination notice when a reflog cursor offset is past the end', async () => {
+      const exhausted = encodeOffsetCursor(100);
+
+      const headRes = await runToolContract(gitReflogTool, {
+        path: repo.dir,
+        cursor: exhausted,
+      });
+      expect(headRes.isError).not.toBe(true);
+      expect(getStructured(headRes)).toMatchObject({
+        entries: [],
+        notice: 'No more reflog entries for HEAD after offset 100.',
+      });
+      expect(getText(headRes.content)).toContain(
+        'No more reflog entries for HEAD after offset 100.',
+      );
+
+      const mainRes = await runToolContract(gitReflogTool, {
+        path: repo.dir,
+        ref: 'main',
+        cursor: exhausted,
+      });
+      expect(mainRes.isError).not.toBe(true);
+      expect(getStructured(mainRes)).toMatchObject({
+        entries: [],
+        notice: 'No more reflog entries for main after offset 100.',
+      });
+      expect(getText(mainRes.content)).toContain(
+        'No more reflog entries for main after offset 100.',
+      );
     });
   });
 

@@ -57,7 +57,9 @@ export interface LogAppliedFilters {
   pickaxeRegex?: boolean;
   revision: string;
   since?: string;
+  sinceResolved?: string;
   until?: string;
+  untilResolved?: string;
   verifySignatures?: boolean;
 }
 
@@ -71,8 +73,7 @@ export interface LogRepositoryResult {
 
 /** A revision: one ref, or a two- or three-dot range split around its operator. */
 type Revision =
-  | { op?: undefined; right: string }
-  | { left: string; op: '..' | '...'; right: string };
+  { op?: undefined; right: string } | { left: string; op: '..' | '...'; right: string };
 
 /** Splits `A...B` or `A..B` into its parts; an omitted side means `HEAD`, as in git. */
 function splitRevisionRange(revision: string): Revision {
@@ -205,6 +206,59 @@ async function markUncheckedSshSignatures(
   }
 }
 
+const MAX_JS_DATE_EPOCH_SECONDS = 8_640_000_000_000;
+
+/**
+ * Converts a git `--max-age=` / `--min-age=` Unix-second token into an ISO 8601
+ * UTC timestamp, returning `undefined` for out-of-range uint64 epochs that
+ * would make `Date.prototype.toISOString()` throw `RangeError`.
+ */
+function epochSecondsToIsoUtc(raw: string): string | undefined {
+  if (!/^-?\d+$/.test(raw)) return undefined;
+  const epochSec = Number(raw);
+  if (!Number.isSafeInteger(epochSec) || Math.abs(epochSec) > MAX_JS_DATE_EPOCH_SECONDS) {
+    return undefined;
+  }
+  const date = new Date(epochSec * 1000);
+  return Number.isNaN(date.getTime()) ? undefined : date.toISOString();
+}
+
+/**
+ * Resolves supplied `since`/`until` strings with one `git rev-parse` call so
+ * callers can see the exact instant git applied (including fallback instants
+ * for unparseable strings). Returns an empty object when neither bound is set.
+ */
+async function resolveDateBounds(
+  root: string,
+  since: string | undefined,
+  until: string | undefined,
+  ctx: Context,
+): Promise<{ sinceResolved?: string; untilResolved?: string }> {
+  if (since === undefined && until === undefined) return {};
+  const args = [
+    'rev-parse',
+    ...(since !== undefined ? [`--since=${since}`] : []),
+    ...(until !== undefined ? [`--until=${until}`] : []),
+  ];
+  const res = await getGitRunner().exec(args, { cwd: root, allowNonZeroExit: [1, 128] }, ctx);
+  if (res.exitCode !== 0) return {};
+
+  let sinceResolved: string | undefined;
+  let untilResolved: string | undefined;
+  for (const line of res.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith('--max-age=')) {
+      sinceResolved = epochSecondsToIsoUtc(trimmed.slice('--max-age='.length));
+    } else if (trimmed.startsWith('--min-age=')) {
+      untilResolved = epochSecondsToIsoUtc(trimmed.slice('--min-age='.length));
+    }
+  }
+  return {
+    ...(sinceResolved !== undefined ? { sinceResolved } : {}),
+    ...(untilResolved !== undefined ? { untilResolved } : {}),
+  };
+}
+
 /**
  * Queries commit history with filtering, optional stat/patch detail, signature
  * verification, and pinned opaque cursor pagination. Never applies a
@@ -233,8 +287,20 @@ export async function logRepository(
     await assertRepoFilePathsInsideBaseDir(repo.root, paths, ctx);
   }
 
-  const appliedFilters: LogAppliedFilters = {
-    revision: rawRevision,
+  const cursor = options.cursor !== undefined ? decodeLogCursor(options.cursor) : undefined;
+  const offset = cursor?.offset ?? 0;
+
+  // A cursor carries the SHAs its first page resolved, so later pages hold still while branches move.
+  const [resolvedEndpoints, dateBounds] = await Promise.all([
+    cursor !== undefined
+      ? assertCursorCommitsExist(repo.root, cursor, ctx).then(() => cursor)
+      : resolveRevision(repo.root, rawRevision, ctx),
+    resolveDateBounds(repo.root, options.since, options.until, ctx),
+  ]);
+  const { sinceResolved, untilResolved } = dateBounds;
+
+  const buildAppliedFilters = (revision: string): LogAppliedFilters => ({
+    revision,
     detail,
     limit,
     ...(paths ? { paths: [...paths] } : {}),
@@ -244,29 +310,26 @@ export async function logRepository(
     ...(options.pickaxe !== undefined ? { pickaxe: options.pickaxe } : {}),
     ...(options.pickaxeRegex ? { pickaxeRegex: true } : {}),
     ...(options.since !== undefined ? { since: options.since } : {}),
+    ...(sinceResolved !== undefined ? { sinceResolved } : {}),
     ...(options.until !== undefined ? { until: options.until } : {}),
+    ...(untilResolved !== undefined ? { untilResolved } : {}),
     ...(options.noMerges ? { noMerges: true } : {}),
     ...(options.firstParent ? { firstParent: true } : {}),
     ...(verifySignatures ? { verifySignatures: true } : {}),
-  };
+  });
 
-  const cursor = options.cursor !== undefined ? decodeLogCursor(options.cursor) : undefined;
-  const offset = cursor?.offset ?? 0;
-
-  // A cursor carries the SHAs its first page resolved, so later pages hold still while branches move.
-  let endpoints: RevisionEndpoints;
-  if (cursor !== undefined) {
-    await assertCursorCommitsExist(repo.root, cursor, ctx);
-    endpoints = cursor;
-  } else {
-    const resolved = await resolveRevision(repo.root, rawRevision, ctx);
-    if (resolved === null) {
-      return { commits: [], appliedFilters, notice: 'Repository has no commits yet.' };
-    }
-    endpoints = resolved;
+  if (resolvedEndpoints === null) {
+    return {
+      commits: [],
+      appliedFilters: buildAppliedFilters(rawRevision),
+      notice: 'Repository has no commits yet.',
+    };
   }
+  const endpoints = resolvedEndpoints;
   const { tip, base } = endpoints;
   const effectiveRevision = base === undefined ? tip : `${base.sha}${base.op}${tip}`;
+  const displayRevision = cursor !== undefined ? effectiveRevision : rawRevision;
+  const appliedFilters = buildAppliedFilters(displayRevision);
 
   const format = buildLogFormat({ includeSignature: verifySignatures });
   const args: string[] = [
@@ -316,41 +379,57 @@ export async function logRepository(
 
   let notice: string | undefined;
   if (commits.length === 0) {
-    const activeLabels: string[] = [];
-    const hints: string[] = [];
-    if (options.revision !== undefined) activeLabels.push(`revision=${options.revision}`);
-    if (options.author !== undefined) {
-      activeLabels.push(`author=${options.author}`);
-      hints.push('author matches name or email substrings; check spelling');
-    }
-    if (options.grep !== undefined) activeLabels.push(`grep=${options.grep}`);
-    if (options.pickaxe !== undefined) {
-      activeLabels.push(`pickaxe=${options.pickaxe}`);
-      // git's POSIX regex has no (?i), so either case takes a bracket class.
-      hints.push(
-        'pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes',
-      );
-    }
-    if (options.since !== undefined) activeLabels.push(`since=${options.since}`);
-    if (options.until !== undefined) activeLabels.push(`until=${options.until}`);
-    if (options.since !== undefined || options.until !== undefined) {
-      hints.push('widen the date range');
-    }
-    if (paths) {
-      activeLabels.push(`paths=[${paths.join(', ')}]`);
-      // follow takes exactly one path, so the hint applies only to a single-path query.
-      if (paths.length === 1 && !follow) {
-        hints.push('if the file was renamed, set follow: true');
+    if (offset > 0) {
+      notice = `No more commits after offset ${offset}.`;
+    } else {
+      const activeLabels: string[] = [];
+      const hints: string[] = [];
+      if (options.revision !== undefined) activeLabels.push(`revision=${displayRevision}`);
+      if (options.author !== undefined) {
+        activeLabels.push(`author=${options.author}`);
+        hints.push('author matches name or email substrings; check spelling');
       }
-    }
-    if (options.noMerges) activeLabels.push('noMerges=true');
-    if (options.firstParent) activeLabels.push('firstParent=true');
+      if (options.grep !== undefined) activeLabels.push(`grep=${options.grep}`);
+      if (options.pickaxe !== undefined) {
+        activeLabels.push(`pickaxe=${options.pickaxe}`);
+        // git's POSIX regex has no (?i), so either case takes a bracket class.
+        hints.push(
+          'pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes',
+        );
+      }
+      if (options.since !== undefined) {
+        activeLabels.push(
+          sinceResolved !== undefined
+            ? `since=${options.since} (resolved to ${sinceResolved})`
+            : `since=${options.since}`,
+        );
+      }
+      if (options.until !== undefined) {
+        activeLabels.push(
+          untilResolved !== undefined
+            ? `until=${options.until} (resolved to ${untilResolved})`
+            : `until=${options.until}`,
+        );
+      }
+      if (options.since !== undefined || options.until !== undefined) {
+        hints.push('widen the date range');
+      }
+      if (paths) {
+        activeLabels.push(`paths=[${paths.join(', ')}]`);
+        // follow takes exactly one path, so the hint applies only to a single-path query.
+        if (paths.length === 1 && !follow) {
+          hints.push('if the file was renamed, set follow: true');
+        }
+      }
+      if (options.noMerges) activeLabels.push('noMerges=true');
+      if (options.firstParent) activeLabels.push('firstParent=true');
 
-    const filterSummary = activeLabels.length > 0 ? activeLabels.join(', ') : rawRevision;
-    notice =
-      hints.length > 0
-        ? `No commits matched ${filterSummary}. Hints: ${hints.join('; ')}.`
-        : `No commits matched ${filterSummary}.`;
+      const filterSummary = activeLabels.length > 0 ? activeLabels.join(', ') : displayRevision;
+      notice =
+        hints.length > 0
+          ? `No commits matched ${filterSummary}. Hints: ${hints.join('; ')}.`
+          : `No commits matched ${filterSummary}.`;
+    }
   }
 
   return {

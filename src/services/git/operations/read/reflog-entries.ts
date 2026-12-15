@@ -56,9 +56,16 @@ export async function reflogEntries(
   const entries = hasMore ? parsed.slice(0, limit) : parsed;
   const nextCursor = hasMore ? encodeOffsetCursor(offset + limit) : undefined;
 
+  const notice =
+    entries.length === 0
+      ? offset > 0
+        ? `No more reflog entries for ${ref} after offset ${offset}.`
+        : `No reflog entries recorded for ${ref}.`
+      : undefined;
+
   return {
     entries,
     ...(nextCursor !== undefined ? { nextCursor } : {}),
-    ...(entries.length === 0 ? { notice: `No reflog entries recorded for ${ref}.` } : {}),
+    ...(notice !== undefined ? { notice } : {}),
   };
 }
