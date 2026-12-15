@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-3.0.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/git-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/git-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/git-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-3.0.1-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/git-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/git-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/git-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -35,7 +35,7 @@ Local Git operations backed by the system `git` binary (`git >= 2.24`). Inspect 
 | `git_status` | Working-tree status, branch and upstream divergence, stash count, conflicts, and in-progress sequencer state | `read-only`, `idempotent` |
 | `git_diff` | Differences across working tree, index, or refs with per-file stats and a file-boundary patch budget | `read-only`, `idempotent` |
 | `git_log` | Commit history with ranges, path/rename tracking, author/grep/pickaxe search, signature verification, and cursor pagination | `read-only`, `idempotent` |
-| `git_show` | Inspect a commit, annotated tag, tree, blob, or file at a revision, with optional signature verification | `read-only`, `idempotent` |
+| `git_show` | Inspect a commit, annotated tag, tree, blob, or file at a revision, with optional blob line ranges and signature verification | `read-only`, `idempotent` |
 | `git_blame` | Line-level authorship with deduplicated commit metadata and `blame.ignoreRevsFile` support | `read-only`, `idempotent` |
 | `git_reflog` | Local ref movement ledger (`HEAD` by default) with cursor pagination | `read-only`, `idempotent` |
 | `git_list_refs` | Read-only listing for branches, tags, remotes, stashes, worktrees, and recovery captures | `read-only`, `idempotent` |
@@ -75,7 +75,7 @@ Local Git operations backed by the system `git` binary (`git >= 2.24`). Inspect 
 | `git_remote` | Add, remove, rename, or update URLs for configured remotes with credential redaction | `destructive` |
 | `git_fetch` | Download objects and update remote-tracking refs from one or all configured remotes | `idempotent`, `open-world` |
 | `git_pull` | Fetch and integrate upstream commits (defaults to `ff-only`, with `rebase` and `merge` strategies) | `open-world` |
-| `git_push` | Push branches and tags, set upstream tracking, or delete remote branches with protected-branch confirmation | `destructive`, `open-world` |
+| `git_push` | Push branches and tags (bulk or a single named tag), set upstream tracking, or delete remote branches or tags with confirmation | `destructive`, `open-world` |
 | `git_clone` | Clone a repository into a new or empty directory and optionally set it as the session repository | `open-world` |
 | `git_init` | Create or safely re-initialize a repository and optionally set it as the session repository | `idempotent` |
 | `git_worktree` | Add, remove, move, or prune linked worktrees for isolated parallel branch work | `destructive` |
@@ -122,22 +122,22 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_diff` <sub>tool</sub>
 
-- Compares working tree vs index (default), index vs `HEAD` (`staged: true`), or arbitrary `base` / `head` refs (`mergeBase: true` runs `base...head`); `detail`: `"files"` or `"patch"` (default); `contextLines` 0–100 (default `3`); `includeUntracked` (default `false`) previews untracked files read-only
+- Compares working tree vs index (default), index vs `HEAD` (`staged: true`), or arbitrary `base` / `head` refs (`mergeBase: true` runs `base...head`, or diffs the working tree / index against `merge-base(base, HEAD)` when `head` is omitted, failing with `no_merge_base` on unrelated histories or an unborn `HEAD`); `detail`: `"files"` or `"patch"` (default); `contextLines` 0–100 (default `3`); `includeUntracked` (default `false`) previews untracked files read-only
 - `excludeGenerated` (default `true`) omits common lock files from `patch` while keeping them in `files` with `excluded: true`; `maxBytes` (1,024–1,048,576, default `100000`) cuts only on file boundaries and lists omitted paths in `truncatedFiles`
 
 ---
 
 ### `git_log` <sub>tool</sub>
 
-- Accepts `revision` (default `HEAD`, supports ranges), `paths`, `follow` (requires exactly one path), `author`, `grep`, `pickaxe` (`-S`, or `-G` with `pickaxeRegex: true`), `since`, `until`, `noMerges`, `firstParent`, `detail` (`"summary"` | `"stat"` | `"patch"`, default `"summary"`), and `verifySignatures`
-- Paginates via `cursor` / `nextCursor` with `limit` 1–500 (default `20`); the cursor pins the commits the first page resolved, so later pages hold still while branches move
+- Accepts `revision` (default `HEAD`, supports ranges), `paths`, `follow` (requires exactly one path), `author`, `grep`, `pickaxe` (`-S`, or `-G` with `pickaxeRegex: true`), `since`, `until` (echoed with git-resolved ISO 8601 UTC `sinceResolved`/`untilResolved` in `appliedFilters`), `noMerges`, `firstParent`, `detail` (`"summary"` | `"stat"` | `"patch"`, default `"summary"`), and `verifySignatures`
+- Paginates via `cursor` / `nextCursor` with `limit` 1–500 (default `20`); the cursor pins the commits the first page resolved (echoed in `appliedFilters.revision` on cursor pages) so later pages hold still while branches move, and returns an end-of-pagination notice when a cursor is exhausted
 
 ---
 
 ### `git_show` <sub>tool</sub>
 
-- Inspects `ref` (default `HEAD`, including stash selectors like `stash@{0}`) or a specific `filePath` at `ref`; `detail` (`"stat"` | `"patch"`, default `"patch"`), `verifySignature` (default `false`), `maxBytes` 1,024–1,048,576 (default `100000`)
-- Returns discriminated `type` (`"commit"` | `"tag"` | `"tree"` | `"blob"`), `hash`, type-specific metadata (`commit`, `tag`, `entries`, `files`, `patch`, `content`, `binary`, `size`), and optional `signature`
+- Inspects `ref` (default `HEAD`, including stash selectors like `stash@{0}`) or a specific `filePath` at `ref`; optional 1-based inclusive `startLine`/`endLine` slice blob objects (streaming past `maxBytes` and `GIT_MAX_BUFFER_SIZE_MB`, rejecting non-blobs with `invalid_combination` and out-of-bounds ranges with `line_range_invalid`); `detail` (`"stat"` | `"patch"`, default `"patch"`), `verifySignature` (default `false`), `maxBytes` 1,024–1,048,576 (default `100000`)
+- Returns discriminated `type` (`"commit"` | `"tag"` | `"tree"` | `"blob"`), `hash`, type-specific metadata (`commit`, `tag`, `entries`, `files`, `patch`, `content`, `binary`, `size`, and `range: { start, end }` when ranged), and optional `signature`
 
 ---
 
@@ -151,7 +151,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_reflog` <sub>tool</sub>
 
 - Optional local `ref` (default `HEAD`), `limit` 1–500 (default `25`), and `cursor`
-- Returns `entries[]` (`selector`, `hash`, `shortHash`, `action`, `message`, `date`) and `nextCursor`; fails with `ref_not_found` for non-local refs
+- Returns `entries[]` (`selector`, `hash`, `shortHash`, `action`, `message`, `date`) and `nextCursor`, with an end-of-pagination notice when a cursor is exhausted; fails with `ref_not_found` for non-local refs
 
 ---
 
@@ -227,8 +227,8 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_merge` <sub>tool</sub>
 
-- `mode`: `"start"` (default; requires `ref`, optional `preview`, `fastForward`: `"allow"` | `"only"` | `"never"`, `squash`, `message`, `strategy`, `strategyOption`), `"continue"`, or `"abort"`
-- `preview: true` checks conflicts without modifying the working tree (`git >= 2.38`, else `git_version_unsupported`); conflicts return `result: "conflicts"`, `conflicts[]`, and pre-filled `nextToolSuggestions`
+- `mode`: `"start"` (default; requires `ref`, optional `preview`, `fastForward`: `"allow"` | `"only"` | `"never"`, `squash`, `message`, `strategy`, `strategyOption`), `"continue"`, or `"abort"`; `squash: true` + `fastForward: "never"` fails with `invalid_combination`, and `squash: true` + `message` pre-fills `git_commit` in `nextToolSuggestions` on `squashed` and `conflicts`
+- `preview: true` checks conflicts without modifying the working tree (`git >= 2.38`, else `git_version_unsupported`), honors `fastForward: "only"` (`not_fast_forward` on diverged histories), and works on bare repositories (omitting `nextToolSuggestions`); conflicts return `result: "conflicts"`, `conflicts[]`, and pre-filled `nextToolSuggestions`
 
 ---
 
@@ -277,8 +277,8 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_push` <sub>tool</sub>
 
-- Optional `remote`, `branch`, `remoteBranch`, `setUpstream`, `force` (`"none"` | `"with-lease"` | `"always"`), `delete`, `tags` (`"none"` | `"follow"` | `"all"`), `dryRun`, and `confirmed`
-- Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, or force-pushing with tags, requires confirmation unless `dryRun: true`; classifies rejections as `non_fast_forward`, `lease_rejected`, `remote_tag_exists`, or `remote_rejected`
+- Optional `remote`, `branch`, `remoteBranch`, `tag` (push or delete a single named tag, including from detached `HEAD`; exclusive with `branch`, `remoteBranch`, `setUpstream: true`, `tags`, and non-delete `force: "with-lease"`), `setUpstream`, `force` (`"none"` | `"with-lease"` | `"always"`), `delete` (exclusive with `tags`), `tags` (`"none"` | `"follow"` | `"all"`), `dryRun`, and `confirmed`
+- Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, force-pushing with `tags`, force-pushing a single `tag` (`force: "always"`), or deleting a remote `tag` requires confirmation unless `dryRun: true`; classifies rejections as `non_fast_forward`, `lease_rejected`, `remote_tag_exists`, or `remote_rejected`
 
 ---
 
@@ -338,7 +338,7 @@ Git-specific:
 - **Three-layer argument safety** — schema validation rejects leading `-` (and leading `+` on branch, tag, and remote names) and unsafe URL schemes; per-subcommand flag allow-lists block dangerous flags (`--upload-pack`, `--config`, `--exec`, `--output`); `--end-of-options` and `--` isolate positional values
 - **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes
 - **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs
-- **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, and force-pushing tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
+- **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, force-pushing tags (bulk or single-tag `force: "always"`), and deleting remote tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
 - **Read-only mode & parallel worktree safety** — `GIT_READ_ONLY=true` exposes only the 9 read tools and disables write tools and `git_wrapup`; writes serialize per working tree with lock-contention retries while reads stay lock-free (`GIT_OPTIONAL_LOCKS=0`), and parallel agents isolate in linked worktrees (`git_worktree add`)
 - **Config-driven signing with read-back** — unset `GIT_SIGN_COMMITS` follows git config, `true` signs with unsigned fallback and `signingWarning`, `false` disables signing; `signed` is read back from the created git object rather than assumed from flags
 
@@ -387,7 +387,7 @@ Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git
 | `GIT_MAX_BUFFER_SIZE_MB` | Maximum captured stdout buffer per git command, in MiB (`1`–`256`). | `10` |
 | `GIT_READ_ONLY` | Set `true` to expose only the 9 read tools and disable `git_wrapup_instructions`, all 20 write tools, and `git_wrapup`. | `false` |
 | `GIT_PROTECTED_BRANCHES` | Comma-separated branch glob patterns requiring confirmation for force-push or remote branch deletion. | `main,master,production,prod,develop,dev` |
-| `GIT_ELICIT_CONFIRMATION` | Opt-in. Set `true` to confirm `git_clean` (`preview: false`), force-push or delete on a protected branch, and force-push with `tags` through MCP elicitation instead of `confirmed: true`. Requires stateful HTTP sessions when enabled. | `false` |
+| `GIT_ELICIT_CONFIRMATION` | Opt-in. Set `true` to confirm `git_clean` (`preview: false`), force-push or delete on a protected branch, force-push with `tags`, single-tag force-push (`force: "always"`), and remote tag deletion through MCP elicitation instead of `confirmed: true`. Requires stateful HTTP sessions when enabled. | `false` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto` (resolves to `stateful`). Forced to `stateful` when `GIT_ELICIT_CONFIRMATION=true`. | `auto` |

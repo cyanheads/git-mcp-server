@@ -2,9 +2,9 @@
 
 **Server:** @cyanheads/git-mcp-server
 **Version:** 3.0.1
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -221,7 +221,7 @@ Handlers receive a unified `ctx` object. Key properties:
 |:---------|:------------|
 | `ctx.log` | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
 | `ctx.state` | Tenant-scoped KV — `.get(key)`, `.set(key, value, { ttl? })`, `.delete(key)`, `.getMany(keys)`, `.list(prefix, { cursor, limit })`. Stores stateful HTTP session working directories and single-use elicitation approval records. |
-| `ctx.requestInput` | Suspend and ask the caller for confirmation (`GIT_ELICIT_CONFIRMATION=true` on `git_clean`, protected-branch `git_push`, and force-pushes with `tags`) — `return ctx.requestInput({ inputRequests: { ... } })`. Never returns; the handler is re-entered with the answers. |
+| `ctx.requestInput` | Suspend and ask the caller for confirmation (`GIT_ELICIT_CONFIRMATION=true` on `git_clean`, protected-branch `git_push`, force-pushes with `tags`, single-tag force-push with `force: "always"`, and remote tag deletion) — `return ctx.requestInput({ inputRequests: { ... } })`. Never returns; the handler is re-entered with the answers. |
 | `ctx.inputs` | The request's responses — `.accepted(key, schema)`, `.view(key)`, `.state()`, `.dropped` — limited to what the client declared (`elicitation`, `roots`). Consent gates trust only a single-use `ctx.state` record bound to the operation and target. |
 | `ctx.clientCapabilities` | What the client declared for this request (`roots`, `elicitation`). Decides whether to inspect client roots; never a reason to skip a consent prompt. |
 | `ctx.enrich` | Success-path agent context (`resolvedRepo`, applied comparison/filters, totals, truncation, notices) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.truncated()`. |

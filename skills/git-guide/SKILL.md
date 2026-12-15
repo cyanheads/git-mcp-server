@@ -1,10 +1,10 @@
 ---
 name: git-guide
-description: Multi-hop workflows, safety gates, and recovery paths for git_* tools — parallel worktree isolation, conflict resolution, recovery capture restoration, declarative rebase plans, protected-branch pushes, clean confirmations, and wrap-up/changelog audits.
+description: Multi-hop workflows, safety gates, and recovery paths for git_* tools — parallel worktree isolation, conflict resolution, recovery capture restoration, declarative rebase plans, protected-branch and tag pushes, clean confirmations, and wrap-up/changelog audits.
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.1"
+  version: "1.2"
 ---
 
 ## Scope
@@ -23,7 +23,7 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 
 - **Parallel worktree isolation:** Subagents sharing one MCP connection share one session repository, and concurrent writers in one working tree share its index and `HEAD`. Before starting parallel branch work, create a dedicated worktree with `git_worktree` and pass its absolute path explicitly on every tool call instead of calling `git_set_working_dir`.
 - **Preview before irreversible removal:** Before removing untracked files, run `git_clean` in preview mode to inspect the exact file list, then obtain explicit confirmation before running with preview disabled.
-- **Protected-branch push confirmation:** Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, or any force-push that includes tags, fails until confirmed (via argument or human elicitation when `GIT_ELICIT_CONFIRMATION=true`). Inspect divergence with `git_fetch` and `git_log` first; prefer lease-checked force pushes over unconditional force.
+- **Protected-branch and tag push confirmation:** Force-pushing or deleting a remote branch matching `GIT_PROTECTED_BRANCHES`, any bulk force-push that includes tags, or force-pushing or deleting a single named remote tag fails until confirmed (via argument or human elicitation when `GIT_ELICIT_CONFIRMATION=true`, unless dry-run). Inspect divergence with `git_fetch` and `git_log` first; prefer lease-checked force pushes on branches (lease checks are branch-only; overwriting a remote tag requires unconditional force).
 - **Validate rebase plan against live range:** A declarative `git_rebase` plan must cover the exact commit set git would place in its interactive todo list (excluding already-upstream cherry-picked commits). Read `git_log` over the upstream-to-HEAD range before assembling the plan.
 - **Stop on unresolved conflicts:** Never call `continue` on a sequencer tool until every path in `conflicts` has been edited to remove markers and staged via `git_add`.
 - **Respect `GIT_READ_ONLY`:** In read-only deployments only nine read tools are registered (`git_wrapup_instructions` and all write tools are disabled); inspect with `git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, and `git_changelog_analyze`.
@@ -31,7 +31,7 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 ## Core chain
 
 1. Orient: `git_status` (branch, changes, stash count, active sequencer operation) and `git_list_refs` (branches, tags, remotes, worktrees).
-2. Inspect: `git_diff` (re-call with specific paths if `truncatedFiles` is non-empty) and `git_log` / `git_show` / `git_blame`.
+2. Inspect: `git_diff` (re-call with specific paths if `truncatedFiles` is non-empty) and `git_log` / `git_show` (use `startLine`/`endLine` to slice large blobs past the byte budget) / `git_blame`.
 3. Stage & commit: `git_add` (paths or unified-diff hunks) → `git_commit` (returning post-state counts and verified `signed` flag).
 
 ## Workflows

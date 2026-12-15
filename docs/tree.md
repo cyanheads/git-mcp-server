@@ -1,6 +1,6 @@
 # git-mcp-server - Directory Structure
 
-Generated on: 2026-12-06 11:45:46
+Generated on: 2026-12-15 06:15:11
 
 ```text
 git-mcp-server/
@@ -337,6 +337,7 @@ git-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 
