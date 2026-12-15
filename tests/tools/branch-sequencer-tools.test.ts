@@ -21,6 +21,7 @@ import { gitDiffTool } from '@/mcp-server/tools/definitions/git-diff.tool.js';
 import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
+import { gitSetWorkingDirTool } from '@/mcp-server/tools/definitions/git-set-working-dir.tool.js';
 import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
 import { gitTagTool } from '@/mcp-server/tools/definitions/git-tag.tool.js';
 import { initGitRunner } from '@/services/git/git-runner.js';
@@ -1021,6 +1022,293 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(getErrorData(orphan)).toMatchObject(noCommits);
     });
+
+    it('characterization: preserves squash with fastForward allow/only and preview with fastForward allow/never', async () => {
+      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+
+      // squash + fastForward: 'allow' on diverged branch
+      repo.git(['checkout', '-b', 'sq-allow']);
+      await repo.commitFile('sq-allow.txt', 'allow\n', 'feat: sq allow');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('main-step.txt', 'main\n', 'feat: main step');
+
+      const previewAllow = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-allow',
+        preview: true,
+        fastForward: 'allow',
+      });
+      expect(previewAllow.isError).not.toBe(true);
+      expect(getStructured(previewAllow)).toMatchObject({
+        result: 'preview',
+        wouldConflict: false,
+      });
+
+      const previewNever = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-allow',
+        preview: true,
+        fastForward: 'never',
+      });
+      expect(previewNever.isError).not.toBe(true);
+      expect(getStructured(previewNever)).toMatchObject({
+        result: 'preview',
+        wouldConflict: false,
+      });
+
+      const sqAllow = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-allow',
+        squash: true,
+        fastForward: 'allow',
+      });
+      expect(sqAllow.isError).not.toBe(true);
+      expect(getStructured(sqAllow)).toMatchObject({
+        result: 'squashed',
+        nextToolSuggestions: [],
+      });
+      repo.git(['commit', '--no-gpg-sign', '-m', 'feat: commit sq-allow']);
+
+      // squash + fastForward: 'only' on fast-forwardable branch
+      repo.git(['checkout', '-b', 'sq-only']);
+      await repo.commitFile('sq-only.txt', 'only\n', 'feat: sq only');
+      repo.git(['checkout', 'main']);
+
+      const sqOnly = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-only',
+        squash: true,
+        fastForward: 'only',
+      });
+      expect(sqOnly.isError).not.toBe(true);
+      expect(getStructured(sqOnly)).toMatchObject({
+        result: 'squashed',
+        nextToolSuggestions: [],
+      });
+    });
+
+    it('rejects squash with fastForward never as invalid_combination on both mutating and preview calls', async () => {
+      repo.git(['checkout', '-b', 'topic']);
+      await repo.commitFile('topic.txt', 'topic\n', 'feat: topic');
+      repo.git(['checkout', 'main']);
+
+      for (const preview of [false, true]) {
+        const res = await runToolContract(gitMergeTool, {
+          path: repo.dir,
+          ref: 'topic',
+          squash: true,
+          fastForward: 'never',
+          ...(preview ? { preview: true } : {}),
+        });
+        expect(res.isError).toBe(true);
+        expect(getErrorData(res)).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'invalid_combination',
+            fields: ['squash', 'fastForward'],
+          },
+        });
+      }
+      expect(repo.git(['status', '--porcelain'])).toBe('');
+    });
+
+    it('pre-fills git_commit with normalized message on clean and conflicted squash merges, and keeps up-to-date empty', async () => {
+      // 1) Clean squash with explicit path and escaped newline in message
+      repo.git(['checkout', '-b', 'sq-clean']);
+      await repo.commitFile('sq-clean.txt', 'clean\n', 'feat: sq clean');
+      repo.git(['checkout', 'main']);
+
+      const sqClean = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-clean',
+        squash: true,
+        message: 'feat: squashed clean\\n\\nwith body',
+      });
+      expect(sqClean.isError).not.toBe(true);
+      const sqCleanSc = getStructured(sqClean);
+      expect(sqCleanSc.result).toBe('squashed');
+      expect(sqCleanSc.nextToolSuggestions).toEqual([
+        expect.objectContaining({
+          toolName: 'git_commit',
+          args: {
+            path: repo.dir,
+            message: 'feat: squashed clean\n\nwith body',
+          },
+        }),
+      ]);
+      expect(getText(sqClean.content)).toContain('git_commit');
+      expect(getText(sqClean.content)).toContain('feat: squashed clean');
+
+      // Suggested git_commit runs as given and uses the exact normalized message.
+      const suggestedCommit = (
+        sqCleanSc.nextToolSuggestions as Array<{ args: Record<string, unknown> }>
+      )[0];
+      const committed = await runToolContract(gitCommitTool, suggestedCommit?.args ?? {});
+      expect(committed.isError).not.toBe(true);
+      expect(repo.git(['log', '-1', '--format=%B']).trim()).toBe(
+        'feat: squashed clean\n\nwith body',
+      );
+
+      // 2) Clean squash via session working dir (path omitted) omits path from suggestion args
+      repo.git(['checkout', '-b', 'sq-session']);
+      await repo.commitFile('sq-session.txt', 'session\n', 'feat: sq session');
+      repo.git(['checkout', 'main']);
+      await runToolContract(gitSetWorkingDirTool, { path: repo.dir });
+
+      const sqSession = await runToolContract(gitMergeTool, {
+        ref: 'sq-session',
+        squash: true,
+        message: 'feat: session squash',
+      });
+      expect(sqSession.isError).not.toBe(true);
+      expect(getStructured(sqSession).nextToolSuggestions).toEqual([
+        expect.objectContaining({
+          toolName: 'git_commit',
+          args: { message: 'feat: session squash' },
+        }),
+      ]);
+      repo.git(['reset', '--hard', 'HEAD']);
+
+      // 3) Up-to-date squash with message keeps nextToolSuggestions empty
+      repo.git(['checkout', '-b', 'sq-merged']);
+      await repo.commitFile('sq-merged.txt', 'm\n', 'feat: sq merged');
+      repo.git(['checkout', 'main']);
+      repo.git(['merge', '--no-ff', '--no-gpg-sign', '-m', 'merge: sq-merged', 'sq-merged']);
+
+      const sqUpToDate = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'sq-merged',
+        squash: true,
+        message: 'feat: should not suggest',
+      });
+      expect(sqUpToDate.isError).not.toBe(true);
+      expect(getStructured(sqUpToDate)).toMatchObject({
+        result: 'up-to-date',
+        nextToolSuggestions: [],
+      });
+
+      // 4) Conflicted squash with message includes normalized message in git_commit suggestion
+      await createConflictingSide('sq-conflict.txt');
+      const sqConflict = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'side',
+        squash: true,
+        message: 'feat: resolved squash\\n\\ndetails',
+      });
+      expect(sqConflict.isError).not.toBe(true);
+      const sqConflictSc = getStructured(sqConflict);
+      expect(sqConflictSc.result).toBe('conflicts');
+      const conflictSuggestions = sqConflictSc.nextToolSuggestions as Array<{
+        args: Record<string, unknown>;
+        toolName: string;
+      }>;
+      expect(conflictSuggestions.find((s) => s.toolName === 'git_commit')?.args).toEqual({
+        path: repo.dir,
+        message: 'feat: resolved squash\n\ndetails',
+      });
+      expect(getText(sqConflict.content)).toContain('feat: resolved squash');
+    });
+
+    it('honors fastForward only during preview (rejects diverged, allows fast-forwardable and up-to-date)', async () => {
+      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+
+      // Fast-forwardable branch
+      repo.git(['checkout', '-b', 'ff-ahead']);
+      await repo.commitFile('ff.txt', 'ff\n', 'feat: ff');
+      repo.git(['checkout', 'main']);
+
+      const ffPreview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'ff-ahead',
+        preview: true,
+        fastForward: 'only',
+      });
+      expect(ffPreview.isError).not.toBe(true);
+      expect(getStructured(ffPreview)).toMatchObject({
+        result: 'preview',
+        wouldConflict: false,
+        nextToolSuggestions: [
+          expect.objectContaining({
+            toolName: 'git_merge',
+            args: { path: repo.dir, ref: 'ff-ahead', fastForward: 'only' },
+          }),
+        ],
+      });
+
+      // Already-up-to-date branch (ref is ancestor of HEAD)
+      repo.git(['branch', 'behind']);
+      await repo.commitFile('main-ahead.txt', 'ahead\n', 'feat: main ahead');
+
+      const behindPreview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'behind',
+        preview: true,
+        fastForward: 'only',
+      });
+      expect(behindPreview.isError).not.toBe(true);
+      expect(getStructured(behindPreview)).toMatchObject({
+        result: 'preview',
+        wouldConflict: false,
+      });
+
+      const samePreview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'HEAD',
+        preview: true,
+        fastForward: 'only',
+      });
+      expect(samePreview.isError).not.toBe(true);
+      expect(getStructured(samePreview)).toMatchObject({
+        result: 'preview',
+        wouldConflict: false,
+      });
+
+      // Diverged branch (clean merge content, but not fast-forwardable) -> not_fast_forward
+      const divergedPreview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: 'ff-ahead',
+        preview: true,
+        fastForward: 'only',
+      });
+      expect(divergedPreview.isError).toBe(true);
+      expect(getErrorData(divergedPreview)).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'not_fast_forward' },
+      });
+    });
+
+    it('maps caret-negated refs such as ^HEAD to ref_not_found on git_merge and git_rebase', async () => {
+      const mergeMutating = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: '^HEAD',
+      });
+      expect(mergeMutating.isError).toBe(true);
+      expect(getErrorData(mergeMutating)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', ref: '^HEAD' },
+      });
+
+      const mergePreview = await runToolContract(gitMergeTool, {
+        path: repo.dir,
+        ref: '^HEAD',
+        preview: true,
+      });
+      expect(mergePreview.isError).toBe(true);
+      expect(getErrorData(mergePreview)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', ref: '^HEAD' },
+      });
+
+      const rebaseRes = await runToolContract(gitRebaseTool, {
+        path: repo.dir,
+        upstream: '^HEAD',
+      });
+      expect(rebaseRes.isError).toBe(true);
+      expect(getErrorData(rebaseRes)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', ref: '^HEAD' },
+      });
+    });
   });
 
   // ==========================================================================
@@ -1754,6 +2042,74 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(getStructured(retried).result).toBe('applied');
       expect(createdOf(retried).map((c) => c.source)).toEqual(commits);
     });
+
+    it('characterization: applies mixed non-empty ranges and maps unresolvable ranges to ref_not_found', async () => {
+      const base = repo.git(['rev-parse', 'HEAD']).trim();
+      repo.git(['checkout', '-b', 'feat']);
+      const featCommit = await repo.commitFile('feat.txt', 'feat\n', 'feat: from feat');
+      repo.git(['checkout', 'main']);
+
+      // Mixed array with an empty range plus a non-empty ref still applies the remaining commit.
+      const mixedPick = await runToolContract(gitCherryPickTool, {
+        path: repo.dir,
+        commits: ['HEAD..HEAD', 'feat'],
+      });
+      expect(mixedPick.isError).not.toBe(true);
+      expect(getStructured(mixedPick).result).toBe('applied');
+      expect(createdOf(mixedPick).map((c) => c.source)).toEqual([featCommit]);
+
+      // Unresolvable ranges still report ref_not_found on both tools.
+      for (const toolDef of [gitCherryPickTool, gitRevertTool]) {
+        const badRange = await runToolContract(toolDef, {
+          path: repo.dir,
+          commits: [`${base}..no-such-ref`],
+        });
+        expect(badRange.isError).toBe(true);
+        expect(getErrorData(badRange)).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'ref_not_found' },
+        });
+      }
+    });
+
+    it.each([
+      ['git_cherry_pick', gitCherryPickTool],
+      ['git_revert', gitRevertTool],
+    ] as const)(
+      'rejects empty commit ranges and negated specs with empty_range on %s',
+      async (_name, toolDef) => {
+        await repo.commitFile('second.txt', '2\n', 'feat: second');
+        const headBefore = repo.git(['rev-parse', 'HEAD']).trim();
+
+        const emptyInputs: string[][] = [
+          ['HEAD..HEAD'],
+          ['main..main'],
+          ['HEAD...HEAD'],
+          ['HEAD..HEAD~1'],
+          ['HEAD..HEAD', 'HEAD'],
+          ['^HEAD'],
+          ['HEAD', '^HEAD'],
+        ];
+
+        for (const commits of emptyInputs) {
+          const res = await runToolContract(toolDef, {
+            path: repo.dir,
+            commits,
+          });
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'empty_range',
+              recovery: { hint: expect.stringContaining('git_log') },
+            },
+          });
+        }
+
+        expect(repo.git(['rev-parse', 'HEAD']).trim()).toBe(headBefore);
+        await expect(fs.stat(path.join(repo.dir, '.git', 'sequencer'))).rejects.toThrow();
+      },
+    );
   });
 
   // ==========================================================================
@@ -1859,6 +2215,156 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       const skipped = await runToolContract(gitRevertTool, { path: repo.dir, mode: 'skip' });
       expect(getStructured(skipped)).toMatchObject({ result: 'skipped' });
       expect(repo.git(['log', '-1', '--format=%s']).trim()).toBe('Revert "feat: d"');
+    });
+  });
+
+  // ==========================================================================
+  // 8. Bare repositories on sequencer tools (#74 + bare preview suggestion guard)
+  // ==========================================================================
+  describe('bare repositories on sequencer tools', () => {
+    /** Creates a populated bare clone with ff-ahead, diverged-clean, and diverged-conflict branches. */
+    async function createPopulatedBareClone(): Promise<{
+      bareDir: string;
+      cleanup: () => Promise<void>;
+      ffSha: string;
+    }> {
+      await repo.commitFile('base.txt', 'base\n', 'feat: base');
+
+      repo.git(['checkout', '-b', 'diverged-clean']);
+      const ffSha = await repo.commitFile('clean.txt', 'clean\n', 'feat: diverged clean');
+
+      repo.git(['checkout', 'main']);
+      repo.git(['checkout', '-b', 'diverged-conflict']);
+      await repo.commitFile('base.txt', 'conflict side\n', 'feat: conflict side');
+
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('base.txt', 'main side\n', 'feat: main side');
+      repo.git(['checkout', '-b', 'ff-ahead']);
+      await repo.commitFile('ahead.txt', 'ahead\n', 'feat: ahead');
+      repo.git(['checkout', 'main']);
+
+      const bareParent = await createTempDir('git-mcp-bare-seq-');
+      const bareDir = path.join(bareParent.dir, 'origin.git');
+      runGitSync(bareParent.dir, ['clone', '--bare', repo.dir, bareDir]);
+      return { bareDir, cleanup: bareParent.cleanup, ffSha };
+    }
+
+    it('preserves bare git_merge preview without suggesting git_merge, and rejects non-preview git_merge modes with bare_repository', async () => {
+      const { bareDir, cleanup } = await createPopulatedBareClone();
+      try {
+        const bareErr = {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'bare_repository' },
+        };
+
+        // git_merge: non-preview start, continue, abort all fail bare_repository
+        for (const args of [
+          { path: bareDir, ref: 'ff-ahead' },
+          { path: bareDir, mode: 'continue' as const },
+          { path: bareDir, mode: 'abort' as const },
+        ]) {
+          const res = await runToolContract(gitMergeTool, args);
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject(bareErr);
+        }
+
+        // git_merge preview: clean fast-forwardable succeeds on bare repo with empty nextToolSuggestions
+        const cleanBarePreview = await runToolContract(gitMergeTool, {
+          path: bareDir,
+          ref: 'ff-ahead',
+          preview: true,
+          fastForward: 'only',
+        });
+        expect(cleanBarePreview.isError).not.toBe(true);
+        expect(getStructured(cleanBarePreview)).toMatchObject({
+          result: 'preview',
+          wouldConflict: false,
+          nextToolSuggestions: [],
+        });
+        expect(getText(cleanBarePreview.content)).not.toContain('Next steps');
+
+        // git_merge preview: conflicting succeeds on bare repo
+        const conflictBarePreview = await runToolContract(gitMergeTool, {
+          path: bareDir,
+          ref: 'diverged-conflict',
+          preview: true,
+        });
+        expect(conflictBarePreview.isError).not.toBe(true);
+        expect(getStructured(conflictBarePreview)).toMatchObject({
+          result: 'preview',
+          wouldConflict: true,
+          conflicts: [{ path: 'base.txt' }],
+          nextToolSuggestions: [],
+        });
+
+        // git_merge preview: diverged + fastForward: 'only' fails not_fast_forward on bare repo
+        const divergedBarePreview = await runToolContract(gitMergeTool, {
+          path: bareDir,
+          ref: 'diverged-clean',
+          preview: true,
+          fastForward: 'only',
+        });
+        expect(divergedBarePreview.isError).toBe(true);
+        expect(getErrorData(divergedBarePreview)).toMatchObject({
+          code: JsonRpcErrorCode.Conflict,
+          data: { reason: 'not_fast_forward' },
+        });
+
+        expect(runGitSync(bareDir, ['for-each-ref', 'refs/git-mcp-server/recovery/']).trim()).toBe(
+          '',
+        );
+      } finally {
+        await cleanup();
+      }
+    });
+
+    it('rejects all git_rebase, git_cherry_pick, and git_revert modes on bare repos with bare_repository and zero recovery refs', async () => {
+      const { bareDir, cleanup, ffSha } = await createPopulatedBareClone();
+      try {
+        const bareErr = {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'bare_repository' },
+        };
+
+        for (const args of [
+          { path: bareDir, upstream: 'ff-ahead' },
+          { path: bareDir, mode: 'continue' as const },
+          { path: bareDir, mode: 'skip' as const },
+          { path: bareDir, mode: 'abort' as const },
+        ]) {
+          const res = await runToolContract(gitRebaseTool, args);
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject(bareErr);
+        }
+
+        for (const args of [
+          { path: bareDir, commits: [ffSha] },
+          { path: bareDir, mode: 'continue' as const },
+          { path: bareDir, mode: 'skip' as const },
+          { path: bareDir, mode: 'abort' as const },
+        ]) {
+          const res = await runToolContract(gitCherryPickTool, args);
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject(bareErr);
+        }
+
+        for (const args of [
+          { path: bareDir, commits: ['HEAD'] },
+          { path: bareDir, mode: 'continue' as const },
+          { path: bareDir, mode: 'skip' as const },
+          { path: bareDir, mode: 'abort' as const },
+        ]) {
+          const res = await runToolContract(gitRevertTool, args);
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject(bareErr);
+        }
+
+        expect(runGitSync(bareDir, ['for-each-ref', 'refs/git-mcp-server/recovery/']).trim()).toBe(
+          '',
+        );
+      } finally {
+        await cleanup();
+      }
     });
   });
 });

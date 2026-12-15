@@ -15,6 +15,7 @@ import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailureStderr,
   readCommitsAllSigned,
@@ -260,6 +261,8 @@ export async function rebaseOperation(
   } else {
     assertMultiModeFields(mode, rawRecord, [], ['path', 'mode']);
   }
+
+  assertWorkingTree(repo, 'Rebasing');
 
   const runner = getGitRunner();
 

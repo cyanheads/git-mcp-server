@@ -161,8 +161,10 @@ export function isEmptyReplayOutput(stdout: string, stderr: string): boolean {
 export function buildStandaloneConflictSuggestions(
   conflicts: readonly ConflictEntry[],
   repoPath: string | undefined,
+  message?: string,
 ): NextToolSuggestion[] {
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
+  const commitArgs = message !== undefined ? { ...pathArg, message } : pathArg;
   const paths = conflicts.map((c) => toSuggestedPath(c.path));
   return [
     {
@@ -178,7 +180,7 @@ export function buildStandaloneConflictSuggestions(
     {
       toolName: 'git_commit',
       reason: 'Commit the result once every conflicted file is resolved and staged.',
-      args: pathArg,
+      args: commitArgs,
     },
     {
       toolName: 'git_reset',

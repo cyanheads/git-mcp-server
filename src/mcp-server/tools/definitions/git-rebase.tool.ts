@@ -181,6 +181,14 @@ export const gitRebaseTool = tool('git_rebase', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree to rebase.',
+      recovery:
+        "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',

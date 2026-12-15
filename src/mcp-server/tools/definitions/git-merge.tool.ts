@@ -67,20 +67,22 @@ export const gitMergeTool = tool('git_merge', {
       .boolean()
       .optional()
       .describe(
-        'For `mode: "start"`, report merge conflicts without modifying the index, working tree, or HEAD (requires git >= 2.38). The preview uses git\'s default merge strategy: `strategy` and `strategyOption` are not applied to it.',
+        'For `mode: "start"`, report merge conflicts without modifying the index, working tree, or HEAD (requires git >= 2.38). Honors `fastForward: "only"` by failing `not_fast_forward` on diverged histories; `strategy` and `strategyOption` are not applied to previews.',
       ),
     fastForward: z
       .enum(['allow', 'only', 'never'])
       .optional()
-      .describe('For `mode: "start"`, fast-forward policy (`--ff`, `--ff-only`, or `--no-ff`).'),
+      .describe(
+        'For `mode: "start"`, fast-forward policy (`--ff`, `--ff-only`, or `--no-ff`). Cannot be `"never"` when `squash: true`.',
+      ),
     squash: z
       .boolean()
       .optional()
       .describe(
-        'For `mode: "start"`, stage merged changes without creating a merge commit (`--squash`).',
+        'For `mode: "start"`, stage merged changes without creating a merge commit (`--squash`). Incompatible with `fastForward: "never"`.',
       ),
     message: optionalNonBlank(z.string().max(10_000)).describe(
-      'For `mode: "start"`, custom merge commit message.',
+      'For `mode: "start"`, custom merge commit message (or pre-filled `git_commit` suggestion message when `squash: true`).',
     ),
     strategy: z
       .enum(['ort', 'recursive', 'octopus', 'ours', 'subtree'])
@@ -195,6 +197,14 @@ export const gitMergeTool = tool('git_merge', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare and the merge call is not a preview, so there is no working tree to merge into.',
+      recovery:
+        "Pass preview: true to check for conflicts on the bare repository, add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
@@ -221,8 +231,9 @@ export const gitMergeTool = tool('git_merge', {
     {
       reason: 'invalid_combination',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'Start-only fields were supplied with mode continue or abort.',
-      recovery: 'Remove the fields in data.fields because they only apply to mode start.',
+      when: 'Start-only fields were supplied with mode continue or abort, or squash: true was combined with fastForward: "never".',
+      recovery:
+        "Remove the conflicting fields in data.fields (start-only fields apply only to mode start; squash cannot be combined with fastForward: 'never').",
       thrownBy: 'service',
     },
     {

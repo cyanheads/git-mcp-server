@@ -11,15 +11,17 @@ import { getGitRunner } from '../git-runner.js';
 
 /**
  * Resolves a git ref to its full commit/object SHA, returning `null` when the
- * ref does not exist (such as `HEAD` in an unborn repository) or names no
- * object in the repository. A `rev:path` spec resolves without that object
- * check, so a submodule's gitlink entry still resolves.
+ * ref does not exist (such as `HEAD` in an unborn repository), is a negated
+ * revision spec (such as `^HEAD`), or names no object in the repository. A
+ * `rev:path` spec resolves without that object check, so a submodule's gitlink
+ * entry still resolves.
  */
 export async function resolveRefSha(
   root: string,
   ref: string,
   ctx: Context,
 ): Promise<string | null> {
+  if (ref.startsWith('^')) return null;
   const runner = getGitRunner();
   // `rev-parse --verify` echoes any full-length hex SHA unchecked; `^{object}` requires the object.
   const spec = ref.includes(':') ? ref : `${ref}^{object}`;
@@ -30,7 +32,7 @@ export async function resolveRefSha(
   );
   if (res.exitCode !== 0) return null;
   const sha = res.stdout.trim();
-  return sha.length > 0 ? sha : null;
+  return sha.length > 0 && !sha.startsWith('^') ? sha : null;
 }
 
 /**

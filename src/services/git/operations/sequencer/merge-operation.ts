@@ -7,7 +7,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { configurationError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { configurationError, conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   classifyGitStderr,
   getGitRunner,
@@ -17,6 +17,7 @@ import {
 import { parseMergeTreeOutput } from '../../parsers/merge-tree.js';
 import { detectInProgressOperation } from '../../parsers/status.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailureStderr,
   readCommitSigned,
@@ -128,6 +129,16 @@ export async function mergeOperation(
     assertMultiModeFields(mode, rawRecord, [], ['path', 'mode']);
   }
 
+  if (mode === 'start' && input.squash === true && input.fastForward === 'never') {
+    throw validationError(
+      'Cannot combine squash with fastForward: "never" (git merge --squash cannot be combined with --no-ff).',
+      {
+        reason: 'invalid_combination',
+        fields: ['squash', 'fastForward'],
+      },
+    );
+  }
+
   const runner = getGitRunner();
 
   // Read-only merge preview does not require the repository write lock.
@@ -157,6 +168,27 @@ export async function mergeOperation(
       { reason: 'ref_not_found', ref },
     );
 
+    if (input.fastForward === 'only' && refSha !== previousHead) {
+      const headIsAncestor = await runner.exec(
+        ['merge-base', '--is-ancestor', '--end-of-options', 'HEAD', refSha],
+        { cwd: repo.root, allowNonZeroExit: [1] },
+        ctx,
+      );
+      if (headIsAncestor.exitCode !== 0) {
+        const refIsAncestor = await runner.exec(
+          ['merge-base', '--is-ancestor', '--end-of-options', refSha, 'HEAD'],
+          { cwd: repo.root, allowNonZeroExit: [1] },
+          ctx,
+        );
+        if (refIsAncestor.exitCode !== 0) {
+          throw conflict(
+            `Cannot fast-forward merge "${ref}" into HEAD because histories have diverged.`,
+            { reason: 'not_fast_forward' },
+          );
+        }
+      }
+    }
+
     const res = await runner.exec(
       ['merge-tree', '--write-tree', '--name-only', '-z', '--end-of-options', 'HEAD', refSha],
       { cwd: repo.root, allowNonZeroExit: [1] },
@@ -175,17 +207,20 @@ export async function mergeOperation(
       ...(parsed.conflicts.length > 0
         ? { conflicts: parsed.conflicts.map((p) => ({ path: p })) }
         : {}),
-      nextToolSuggestions: parsed.wouldConflict
-        ? []
-        : [
-            {
-              toolName: 'git_merge',
-              reason: 'Run the merge now that preview showed no conflicts.',
-              args: mergeArgs,
-            },
-          ],
+      nextToolSuggestions:
+        parsed.wouldConflict || repo.bare
+          ? []
+          : [
+              {
+                toolName: 'git_merge',
+                reason: 'Run the merge now that preview showed no conflicts.',
+                args: mergeArgs,
+              },
+            ],
     };
   }
+
+  assertWorkingTree(repo, 'Merging');
 
   return await withRepoWriteLock(repo.root, async () => {
     const previousHead = (await getHeadSha(repo.root, ctx)) ?? '';
@@ -293,8 +328,12 @@ export async function mergeOperation(
     const squash = input.squash ?? false;
     const ffFlag =
       fastForward === 'only' ? '--ff-only' : fastForward === 'never' ? '--no-ff' : '--ff';
-    const normalizedMessage =
+    const rawNormalizedMessage =
       input.message !== undefined ? normalizeCommitMessage(input.message) : undefined;
+    const normalizedMessage =
+      rawNormalizedMessage !== undefined && rawNormalizedMessage.trim().length > 0
+        ? rawNormalizedMessage
+        : undefined;
 
     const abortPartialMerge = async (): Promise<void> => {
       const partialOp = await detectInProgressOperation(repo.gitDir);
@@ -344,7 +383,7 @@ export async function mergeOperation(
       });
 
     const { result: mergeRes, signingWarning } =
-      normalizedMessage !== undefined
+      !squash && normalizedMessage !== undefined
         ? await withPrivateTempMessageFile(normalizedMessage, executeMerge)
         : await executeMerge();
 
@@ -360,7 +399,11 @@ export async function mergeOperation(
           conflicts: statusAfter.conflicts,
           // A squash writes no MERGE_HEAD, so there is no merge to continue or abort.
           nextToolSuggestions: squash
-            ? buildStandaloneConflictSuggestions(statusAfter.conflicts, input.path)
+            ? buildStandaloneConflictSuggestions(
+                statusAfter.conflicts,
+                input.path,
+                normalizedMessage,
+              )
             : buildSequencerSuggestions('merge', statusAfter.conflicts, input.path),
         };
       }
@@ -378,7 +421,22 @@ export async function mergeOperation(
 
     if (squash) {
       const files = await readMergedFiles(repo.root, ['--staged'], ctx);
-      return { result: 'squashed', ...base, files, nextToolSuggestions: [] };
+      const pathArg = input.path !== undefined ? { path: input.path } : {};
+      return {
+        result: 'squashed',
+        ...base,
+        files,
+        nextToolSuggestions:
+          normalizedMessage !== undefined
+            ? [
+                {
+                  toolName: 'git_commit',
+                  reason: 'Commit the squashed changes with the requested message.',
+                  args: { ...pathArg, message: normalizedMessage },
+                },
+              ]
+            : [],
+      };
     }
 
     // On an unborn branch there is no previous commit to diff against.

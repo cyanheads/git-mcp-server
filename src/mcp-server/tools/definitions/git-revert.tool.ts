@@ -169,6 +169,14 @@ export const gitRevertTool = tool('git_revert', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree to revert commits in.',
+      recovery:
+        "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
@@ -204,6 +212,14 @@ export const gitRevertTool = tool('git_revert', {
       code: JsonRpcErrorCode.NotFound,
       when: 'One or more commits or ranges could not be resolved.',
       recovery: 'Check the commit SHAs or branch names with git_log and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'empty_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The supplied commit range or negated commit specs resolved to zero commits.',
+      recovery:
+        'Check the commit range with git_log (ensure base..tip has commits in the right direction) and retry with a non-empty commit set.',
       thrownBy: 'service',
     },
     {

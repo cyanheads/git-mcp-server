@@ -23,6 +23,7 @@ import {
 import { parseNameStatusZ, stripLeadingNewlines } from '../../parsers/diff.js';
 import { readGitDirMarker } from '../../parsers/status.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailureStderr,
   readCommitsAllSigned,
@@ -84,10 +85,11 @@ export interface CommitReplayResult {
 
 /**
  * Resolves `commits` to the full SHAs git replays, in replay order. Single
- * commits replay in the order given. Once any entry is a range, git walks all
- * entries together (an entry reachable from a range's left side drops out),
- * oldest first for a cherry-pick and newest first for a revert; one
- * `rev-list` over the same entries yields that walk.
+ * commits replay in the order given. Once any entry is a range (`..`) or
+ * negated spec (`^`), git walks all entries together (an entry excluded by a
+ * range or negation drops out), oldest first for a cherry-pick and newest first
+ * for a revert; one `rev-list` over the same entries yields that walk. Throws
+ * `empty_range` when the resolved commit set is empty.
  */
 async function resolveReplaySources(
   kind: ReplayKind,
@@ -96,7 +98,7 @@ async function resolveReplaySources(
   runner: GitRunner,
   ctx: Context,
 ): Promise<string[]> {
-  if (!commits.some((spec) => spec.includes('..'))) {
+  if (!commits.some((spec) => spec.includes('..') || spec.startsWith('^'))) {
     return await Promise.all(
       commits.map((spec) =>
         requireRefSha(root, `${spec}^{commit}`, ctx, `Commit "${spec}" could not be resolved.`, {
@@ -119,7 +121,18 @@ async function resolveReplaySources(
       ref: specs,
     });
   }
-  return res.stdout.split('\n').filter(Boolean);
+  const sources = res.stdout.split('\n').filter(Boolean);
+  if (sources.length === 0) {
+    const specs = commits.join(' ');
+    throw validationError(
+      `Commit range "${specs}" resolved to no commits to ${kind}; check the range with git_log.`,
+      {
+        reason: 'empty_range',
+        commits: [...commits],
+      },
+    );
+  }
+  return sources;
 }
 
 /**
@@ -286,6 +299,8 @@ async function runCommitReplayOperation(
   } else {
     assertMultiModeFields(mode, rawRecord, [], ['path', 'mode']);
   }
+
+  assertWorkingTree(repo, kind === 'cherry-pick' ? 'Cherry-picking' : 'Reverting');
 
   const runner = getGitRunner();
 
