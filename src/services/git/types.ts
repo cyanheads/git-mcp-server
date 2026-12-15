@@ -27,12 +27,7 @@ export interface ResolvedRepo {
 
 /** Normalized change type reported by status and diff commands. */
 export type FileChangeKind =
-  | 'added'
-  | 'modified'
-  | 'deleted'
-  | 'renamed'
-  | 'copied'
-  | 'type-changed';
+  'added' | 'modified' | 'deleted' | 'renamed' | 'copied' | 'type-changed';
 
 /** A single staged or unstaged entry from `git status --porcelain=v2`. */
 export interface StatusEntry {
@@ -115,14 +110,7 @@ export interface DiffResult {
 
 /** Verification status for a GPG or SSH commit/tag signature. */
 export type SignatureStatus =
-  | 'good'
-  | 'bad'
-  | 'unsigned'
-  | 'untrusted'
-  | 'expired'
-  | 'revoked'
-  | 'no-trust-config'
-  | 'unknown';
+  'good' | 'bad' | 'unsigned' | 'untrusted' | 'expired' | 'revoked' | 'no-trust-config' | 'unknown';
 
 /** Parsed commit or tag signature verification details. */
 export interface SignatureInfo {
@@ -270,12 +258,7 @@ export interface RecoveryEntry {
 
 /** Outcome for a single ref pushed via `git push --porcelain`. */
 export type PushUpdateResult =
-  | 'new'
-  | 'fast-forward'
-  | 'forced'
-  | 'deleted'
-  | 'up-to-date'
-  | 'rejected';
+  'new' | 'fast-forward' | 'forced' | 'deleted' | 'up-to-date' | 'rejected';
 
 /** Per-ref push outcome parsed from `git push --porcelain`. */
 export interface PushUpdate {
@@ -348,6 +331,12 @@ export interface GitRunOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
   isWrite?: boolean;
+  /**
+   * Stream stdout chunks directly to a consumer instead of buffering into
+   * `result.stdout` (bypassing `GIT_MAX_BUFFER_SIZE_MB`). Returning `true`
+   * stops the child early and resolves with exit code 0 and `stdoutTruncated: true`.
+   */
+  onStdoutChunk?: (chunk: Buffer) => boolean | undefined;
   stdin?: Buffer | string;
   /**
    * Read at most this many stdout bytes. Longer output stops the child and
@@ -364,6 +353,6 @@ export interface GitRunResult {
   exitCode: number;
   stderr: string;
   stdout: string;
-  /** Present when `stdoutLimitBytes` cut the output short. */
+  /** Present when `stdoutLimitBytes` or `onStdoutChunk` cut the output short. */
   stdoutTruncated?: true;
 }

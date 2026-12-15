@@ -347,22 +347,25 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     ],
     ['--max-count='],
   ),
-  'rev-parse': policy([
-    '--show-toplevel',
-    '--git-dir',
-    '--git-common-dir',
-    '--git-path',
-    '--is-bare-repository',
-    '--is-inside-work-tree',
-    '--verify',
-    '--quiet',
-    '-q',
-    '--abbrev-ref',
-    '--symbolic-full-name',
-    '--short',
-    '--end-of-options',
-    '--',
-  ]),
+  'rev-parse': policy(
+    [
+      '--show-toplevel',
+      '--git-dir',
+      '--git-common-dir',
+      '--git-path',
+      '--is-bare-repository',
+      '--is-inside-work-tree',
+      '--verify',
+      '--quiet',
+      '-q',
+      '--abbrev-ref',
+      '--symbolic-full-name',
+      '--short',
+      '--end-of-options',
+      '--',
+    ],
+    ['--since=', '--until='],
+  ),
   revert: policy(
     [
       '-m',
@@ -933,6 +936,36 @@ export function classifyGitStderr(
     });
   }
 
+  // Bare repository work-tree refusal (backstop for operations without assertWorkingTree)
+  if (
+    lower.includes('this operation must be run in a work tree') ||
+    lower.includes('not allowed in a bare repository')
+  ) {
+    return validationError(
+      `${cmd} requires a working tree and cannot run in a bare repository: ${stderr}`,
+      {
+        reason: 'bare_repository',
+        stderr,
+      },
+    );
+  }
+
+  // Invalid branch, tag, remote, or refspec name (checked before ref_not_found)
+  if (
+    lower.includes('is not a valid branch name') ||
+    lower.includes('is not a valid tag name') ||
+    lower.includes('is not a valid remote name') ||
+    lower.includes('invalid initial branch name') ||
+    lower.includes('invalid refspec') ||
+    lower.includes('--delete only accepts plain target ref names') ||
+    lower.includes("refusing to set 'head' to invalid ref")
+  ) {
+    return validationError(`${cmd} received an invalid ref or remote name: ${stderr}`, {
+      reason: 'invalid_ref_name',
+      stderr,
+    });
+  }
+
   // Unknown revision / ref not found
   if (
     lower.includes('unknown revision') ||
@@ -1271,6 +1304,23 @@ export class GitRunner {
 
       child.stdout?.on('data', (chunk: Buffer) => {
         if (settled) return;
+        if (options.onStdoutChunk !== undefined) {
+          try {
+            if (options.onStdoutChunk(chunk) === true) {
+              stopWith(() =>
+                resolve({
+                  exitCode: 0,
+                  stdout: '',
+                  stderr: Buffer.concat(stderrChunks).toString('utf8'),
+                  stdoutTruncated: true,
+                }),
+              );
+            }
+          } catch (err) {
+            killWith(err instanceof Error ? err : new Error(String(err)));
+          }
+          return;
+        }
         stdoutBytes += chunk.byteLength;
         if (stdoutLimitBytes !== undefined && stdoutBytes > stdoutLimitBytes) {
           stdoutChunks.push(chunk);

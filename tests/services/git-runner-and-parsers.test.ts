@@ -9,9 +9,17 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
+import { gitBranchTool } from '@/mcp-server/tools/definitions/git-branch.tool.js';
+import { gitFetchTool } from '@/mcp-server/tools/definitions/git-fetch.tool.js';
+import { gitInitTool } from '@/mcp-server/tools/definitions/git-init.tool.js';
+import { gitPullTool } from '@/mcp-server/tools/definitions/git-pull.tool.js';
+import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
+import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
+import { gitTagTool } from '@/mcp-server/tools/definitions/git-tag.tool.js';
+import { gitWorktreeTool } from '@/mcp-server/tools/definitions/git-worktree.tool.js';
 import {
   classifyGitStderr,
   getGitRunner,
@@ -44,6 +52,7 @@ import {
   detectInProgressOperation,
   parseStatusPorcelainV2,
 } from '@/services/git/parsers/status.js';
+import { initWorkingDirectory, resetWorkingDirectory } from '@/services/git/working-directory.js';
 import {
   createTempDir,
   createTempGitRepo,
@@ -1084,6 +1093,395 @@ describe('GitRunner and real-git parsers', () => {
           tag,
         ).toMatchObject({ code: JsonRpcErrorCode.Conflict, data: { reason: 'tag_exists' } });
       }
+    });
+
+    it('classifies all 7 invalid_ref_name patterns and both bare_repository patterns without regressing ref_not_found or refExists', () => {
+      const invalidRefSamples = [
+        ["fatal: 'bad..name' is not a valid branch name", 'branch'],
+        ["fatal: 'bad..tag' is not a valid tag name.", 'tag'],
+        ["fatal: 'bad..remote' is not a valid remote name", 'remote'],
+        ["fatal: invalid initial branch name: 'bad..branch'", 'init'],
+        ["fatal: invalid refspec '+refs/heads/bad..name:refs/remotes/origin/bad..name'", 'fetch'],
+        ['fatal: --delete only accepts plain target ref names', 'push'],
+        ["fatal: refusing to set 'HEAD' to invalid ref 'refs/heads/bad..branch'", 'symbolic-ref'],
+        // Precedence: invalid_ref_name must match before ref_not_found.
+        ["fatal: invalid refspec 'a:b' — not a valid ref", 'fetch'],
+      ] as const;
+
+      for (const [stderr, command] of invalidRefSamples) {
+        expect(classifyGitStderr(stderr, { command, exitCode: 128 }), stderr).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'invalid_ref_name' },
+        });
+      }
+
+      const bareRepoSamples = [
+        ['fatal: this operation must be run in a work tree', 'commit'],
+        ['fatal: mixed reset is not allowed in a bare repository', 'reset'],
+      ] as const;
+
+      for (const [stderr, command] of bareRepoSamples) {
+        expect(classifyGitStderr(stderr, { command, exitCode: 128 }), stderr).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'bare_repository' },
+        });
+      }
+
+      // Negative controls: ref_not_found, branch_exists, and tag_exists remain unchanged.
+      for (const stderr of [
+        "fatal: not a valid object name: 'nonexistent'",
+        "fatal: ambiguous argument 'missing': unknown revision or path not in the working tree.",
+        "fatal: couldn't find remote ref nonexistent",
+        'error: src refspec refs/heads/nosuch does not match any',
+      ]) {
+        expect(classifyGitStderr(stderr, { exitCode: 128 }), stderr).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'ref_not_found' },
+        });
+      }
+
+      expect(
+        classifyGitStderr("fatal: a branch named 'main' already exists", {
+          command: 'branch',
+          exitCode: 128,
+          refExists: { reason: 'branch_exists', branch: 'main' },
+        }),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'branch_exists', branch: 'main' },
+      });
+
+      expect(
+        classifyGitStderr("fatal: tag 'v1.0.0' already exists", {
+          command: 'tag',
+          exitCode: 128,
+          refExists: { reason: 'tag_exists', tag: 'v1.0.0' },
+        }),
+      ).toMatchObject({
+        code: JsonRpcErrorCode.Conflict,
+        data: { reason: 'tag_exists', tag: 'v1.0.0' },
+      });
+    });
+  });
+
+  describe('invalid_ref_name tool contracts (real git)', () => {
+    beforeEach(() => {
+      vi.stubEnv('GIT_SIGN_COMMITS', 'false');
+      resetServerConfig();
+      resetWorkingDirectory();
+      initServerConfig({});
+      initWorkingDirectory({ mcpTransportType: 'stdio', mcpStatefulSessionStaleTimeoutMs: 60_000 });
+    });
+
+    afterEach(() => {
+      resetWorkingDirectory();
+    });
+
+    function expectContractError(
+      result: Awaited<ReturnType<typeof runToolContract>>,
+      code: number,
+      reason: string,
+      label: string,
+    ): void {
+      expect(result.isError, label).toBe(true);
+      const error = (
+        result.structuredContent as {
+          error?: { code?: number; data?: Record<string, unknown> };
+        }
+      )?.error;
+      expect(error?.code, `${label} code`).toBe(code);
+      expect(error?.data?.reason, `${label} reason`).toBe(reason);
+      expect(error?.data?.recovery, `${label} recovery`).toMatchObject({
+        hint: expect.any(String),
+      });
+      const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(text.length, `${label} content`).toBeGreaterThan(0);
+    }
+
+    it('returns invalid_ref_name across local ref tools (branch, tag, switch, worktree, init)', async () => {
+      const repo = await makeRepo();
+      const scratch = await createTempDir('git-mcp-invalid-ref-');
+      cleanups.push(scratch.cleanup);
+
+      await repo.commitFile('seed.txt', 'seed\n', 'feat: seed');
+
+      // 1. git_branch: create (bad..name, foo.lock, a~b, HEAD) + rename (bad..name) + valid + branch_exists
+      for (const badName of ['bad..name', 'foo.lock', 'a~b', 'HEAD']) {
+        expectContractError(
+          await runToolContract(gitBranchTool, { path: repo.dir, mode: 'create', name: badName }),
+          JsonRpcErrorCode.ValidationError,
+          'invalid_ref_name',
+          `git_branch create ${badName}`,
+        );
+      }
+      expectContractError(
+        await runToolContract(gitBranchTool, {
+          path: repo.dir,
+          mode: 'rename',
+          name: 'main',
+          newName: 'bad..name',
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_branch rename bad..name',
+      );
+      expectContractError(
+        await runToolContract(gitBranchTool, { path: repo.dir, mode: 'create', name: 'main' }),
+        JsonRpcErrorCode.Conflict,
+        'branch_exists',
+        'git_branch existing main',
+      );
+      const validBranch = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'valid/feature-1',
+      });
+      expect(validBranch.isError).not.toBe(true);
+      expect(validBranch.structuredContent).toMatchObject({
+        mode: 'create',
+        branch: { name: 'valid/feature-1' },
+      });
+      expect(
+        validBranch.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n'),
+      ).toContain('valid/feature-1');
+      const validRename = await runToolContract(gitBranchTool, {
+        path: repo.dir,
+        mode: 'rename',
+        name: 'valid/feature-1',
+        newName: 'valid/feature-2',
+      });
+      expect(validRename.isError).not.toBe(true);
+      expect(validRename.structuredContent).toMatchObject({
+        mode: 'rename',
+        branch: { name: 'valid/feature-2' },
+        renamedFrom: 'valid/feature-1',
+      });
+
+      // 2. git_tag: create (bad..tag) + valid + tag_exists + ref_not_found
+      expectContractError(
+        await runToolContract(gitTagTool, { path: repo.dir, mode: 'create', name: 'bad..tag' }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_tag create bad..tag',
+      );
+      const validTag = await runToolContract(gitTagTool, {
+        path: repo.dir,
+        mode: 'create',
+        name: 'v1.0.0',
+      });
+      expect(validTag.isError).not.toBe(true);
+      expect(validTag.structuredContent).toMatchObject({
+        mode: 'create',
+        tag: { name: 'v1.0.0' },
+      });
+      expectContractError(
+        await runToolContract(gitTagTool, { path: repo.dir, mode: 'create', name: 'v1.0.0' }),
+        JsonRpcErrorCode.Conflict,
+        'tag_exists',
+        'git_tag existing v1.0.0',
+      );
+      expectContractError(
+        await runToolContract(gitTagTool, {
+          path: repo.dir,
+          mode: 'create',
+          name: 'v1.0.1',
+          target: 'no-such-ref',
+        }),
+        JsonRpcErrorCode.NotFound,
+        'ref_not_found',
+        'git_tag unknown target',
+      );
+
+      // 3. git_switch: create with whitespace or bad..name + valid
+      for (const badTarget of ['bad branch', 'bad..name']) {
+        expectContractError(
+          await runToolContract(gitSwitchTool, {
+            path: repo.dir,
+            target: badTarget,
+            create: true,
+          }),
+          JsonRpcErrorCode.ValidationError,
+          'invalid_ref_name',
+          `git_switch create ${badTarget}`,
+        );
+      }
+      const validSwitch = await runToolContract(gitSwitchTool, {
+        path: repo.dir,
+        target: 'switched-ok',
+        create: true,
+      });
+      expect(validSwitch.isError).not.toBe(true);
+      expect(validSwitch.structuredContent).toMatchObject({ branch: 'switched-ok', created: true });
+
+      // 4. git_worktree: add with invalid branch + add with invalid path basename + valid
+      expectContractError(
+        await runToolContract(gitWorktreeTool, {
+          path: repo.dir,
+          mode: 'add',
+          worktreePath: path.join(scratch.dir, 'wt-bad-branch'),
+          branch: 'bad..name',
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_worktree add bad..name',
+      );
+      expectContractError(
+        await runToolContract(gitWorktreeTool, {
+          path: repo.dir,
+          mode: 'add',
+          worktreePath: path.join(scratch.dir, 'wt..bad'),
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_worktree add basename wt..bad',
+      );
+      const validWorktree = await runToolContract(gitWorktreeTool, {
+        path: repo.dir,
+        mode: 'add',
+        worktreePath: path.join(scratch.dir, 'wt-ok'),
+        branch: 'wt-ok',
+      });
+      expect(validWorktree.isError).not.toBe(true);
+      expect(validWorktree.structuredContent).toMatchObject({
+        mode: 'add',
+        worktree: { branch: 'wt-ok' },
+      });
+
+      // 5. git_init: invalid initialBranch + valid
+      expectContractError(
+        await runToolContract(gitInitTool, {
+          path: path.join(scratch.dir, 'init-bad'),
+          initialBranch: 'bad..branch',
+          setWorkingDir: false,
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_init bad..branch',
+      );
+      const validInit = await runToolContract(gitInitTool, {
+        path: path.join(scratch.dir, 'init-ok'),
+        initialBranch: 'trunk',
+        setWorkingDir: false,
+      });
+      expect(validInit.isError).not.toBe(true);
+      expect(validInit.structuredContent).toMatchObject({ branch: 'trunk', bare: false });
+    });
+
+    it('returns invalid_ref_name across remote ref tools (remote, fetch, pull)', async () => {
+      const repo = await makeRepo();
+      const bareRemote = await makeRepo({ bare: true });
+
+      await repo.commitFile('seed.txt', 'seed\n', 'feat: seed');
+      repo.git(['remote', 'add', 'origin', bareRemote.dir]);
+      repo.git(['push', '--quiet', '-u', 'origin', 'main']);
+
+      // 6. git_remote: add bad..remote + rename bad..remote + valid add/rename
+      expectContractError(
+        await runToolContract(gitRemoteTool, {
+          path: repo.dir,
+          mode: 'add',
+          name: 'bad..remote',
+          url: bareRemote.dir,
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_remote add bad..remote',
+      );
+      expectContractError(
+        await runToolContract(gitRemoteTool, {
+          path: repo.dir,
+          mode: 'rename',
+          name: 'origin',
+          newName: 'bad..remote',
+        }),
+        JsonRpcErrorCode.ValidationError,
+        'invalid_ref_name',
+        'git_remote rename bad..remote',
+      );
+      const validRemoteAdd = await runToolContract(gitRemoteTool, {
+        path: repo.dir,
+        mode: 'add',
+        name: 'upstream-ok',
+        url: bareRemote.dir,
+      });
+      expect(validRemoteAdd.isError).not.toBe(true);
+      expect(validRemoteAdd.structuredContent).toMatchObject({
+        mode: 'add',
+        remote: { name: 'upstream-ok' },
+      });
+      const validRemoteRename = await runToolContract(gitRemoteTool, {
+        path: repo.dir,
+        mode: 'rename',
+        name: 'upstream-ok',
+        newName: 'upstream-renamed',
+      });
+      expect(validRemoteRename.isError).not.toBe(true);
+      expect(validRemoteRename.structuredContent).toMatchObject({
+        mode: 'rename',
+        remote: { name: 'upstream-renamed' },
+      });
+
+      // 7. git_fetch: bad..name, a:b + valid + ref_not_found
+      for (const badBranch of ['bad..name', 'a:b']) {
+        expectContractError(
+          await runToolContract(gitFetchTool, {
+            path: repo.dir,
+            remote: 'origin',
+            branch: badBranch,
+          }),
+          JsonRpcErrorCode.ValidationError,
+          'invalid_ref_name',
+          `git_fetch ${badBranch}`,
+        );
+      }
+      expectContractError(
+        await runToolContract(gitFetchTool, {
+          path: repo.dir,
+          remote: 'origin',
+          branch: 'no-such-branch',
+        }),
+        JsonRpcErrorCode.NotFound,
+        'ref_not_found',
+        'git_fetch unknown branch',
+      );
+      const validFetch = await runToolContract(gitFetchTool, {
+        path: repo.dir,
+        remote: 'origin',
+        branch: 'main',
+      });
+      expect(validFetch.isError).not.toBe(true);
+      expect(validFetch.structuredContent).toMatchObject({ remotes: ['origin'] });
+
+      // 8. git_pull: bad..name, a:b + valid + ref_not_found
+      for (const badBranch of ['bad..name', 'a:b']) {
+        expectContractError(
+          await runToolContract(gitPullTool, {
+            path: repo.dir,
+            remote: 'origin',
+            branch: badBranch,
+          }),
+          JsonRpcErrorCode.ValidationError,
+          'invalid_ref_name',
+          `git_pull ${badBranch}`,
+        );
+      }
+      expectContractError(
+        await runToolContract(gitPullTool, {
+          path: repo.dir,
+          remote: 'origin',
+          branch: 'no-such-branch',
+        }),
+        JsonRpcErrorCode.NotFound,
+        'ref_not_found',
+        'git_pull unknown branch',
+      );
+      const validPull = await runToolContract(gitPullTool, {
+        path: repo.dir,
+        remote: 'origin',
+        branch: 'main',
+      });
+      expect(validPull.isError).not.toBe(true);
+      expect(validPull.structuredContent).toMatchObject({ result: 'up-to-date' });
     });
   });
 });
