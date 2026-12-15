@@ -8,6 +8,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { listDiffPaths } from '../path-listing.js';
@@ -36,6 +37,7 @@ export async function restorePaths(
   ctx: Context,
 ): Promise<RestorePathsResult> {
   const target: RestoreTarget = input.target ?? 'staged';
+  assertWorkingTree(repo, 'Restoring');
   const runner = getGitRunner();
 
   return await withRepoWriteLock(repo.root, async () => {

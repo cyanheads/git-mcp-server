@@ -123,6 +123,14 @@ export const gitResetTool = tool('git_reset', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare and mode is not soft, so there is no index or working tree to reset.',
+      recovery:
+        "Pass mode: 'soft' to move HEAD in the bare repository, or pass path naming a non-bare clone or linked worktree.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',

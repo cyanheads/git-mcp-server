@@ -10,6 +10,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { requireDestructiveConfirmation } from '../../confirmation.js';
 import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { parseCleanOutput } from '../../parsers/clean.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { CleanResult, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { posixShellQuote } from '../posix-shell-quote.js';
@@ -33,6 +34,7 @@ export async function cleanRepository(
   const ignored = input.ignored ?? false;
   const paths = input.paths ?? [];
 
+  assertWorkingTree(repo, 'Cleaning');
   await assertRepoFilePathsInsideBaseDir(repo.root, paths, ctx);
 
   const runner = getGitRunner();

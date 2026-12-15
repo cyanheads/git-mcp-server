@@ -95,6 +95,14 @@ export const gitRemoteTool = tool('git_remote', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The remote name or newName violates git remote-name rules (for example "..", ".lock", "~", "^", or ":").',
+      recovery:
+        'Choose a valid git remote name without "..", whitespace, control characters, or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'remote_exists',
       code: JsonRpcErrorCode.Conflict,
       when: 'A remote with the requested name already exists.',

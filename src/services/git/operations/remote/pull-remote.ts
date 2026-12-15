@@ -10,6 +10,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import {
   isSigningFailureStderr,
   readCommitSigned,
@@ -80,6 +81,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
   const strategy: PullStrategy = input.strategy ?? 'ff-only';
   const repo = await resolveRepository(ctx, input.path);
   ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
+  assertWorkingTree(repo, 'Pulling');
 
   return withRepoWriteLock(repo.root, async () => {
     const runner = getGitRunner();

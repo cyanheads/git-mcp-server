@@ -20,16 +20,23 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { gitAddTool } from '@/mcp-server/tools/definitions/git-add.tool.js';
 import { gitBlameTool } from '@/mcp-server/tools/definitions/git-blame.tool.js';
+import { gitCleanTool } from '@/mcp-server/tools/definitions/git-clean.tool.js';
 import { gitCloneTool } from '@/mcp-server/tools/definitions/git-clone.tool.js';
+import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js';
 import { gitDiffTool } from '@/mcp-server/tools/definitions/git-diff.tool.js';
 import { gitFetchTool } from '@/mcp-server/tools/definitions/git-fetch.tool.js';
 import { gitInitTool } from '@/mcp-server/tools/definitions/git-init.tool.js';
 import { gitListRefsTool } from '@/mcp-server/tools/definitions/git-list-refs.tool.js';
 import { gitLogTool } from '@/mcp-server/tools/definitions/git-log.tool.js';
+import { gitPullTool } from '@/mcp-server/tools/definitions/git-pull.tool.js';
 import { gitPushTool } from '@/mcp-server/tools/definitions/git-push.tool.js';
 import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
+import { gitResetTool } from '@/mcp-server/tools/definitions/git-reset.tool.js';
+import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
 import { gitSetWorkingDirTool } from '@/mcp-server/tools/definitions/git-set-working-dir.tool.js';
+import { gitStashTool } from '@/mcp-server/tools/definitions/git-stash.tool.js';
 import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
+import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
 import { getGitRunner, initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
 import { listStashes } from '@/services/git/operations/stash-listing.js';
 import {
@@ -406,6 +413,198 @@ describe('Bare repositories (real git)', () => {
         revision: 'HEAD',
       });
       expect(blame.isError).not.toBe(true);
+    });
+
+    it.each(['empty', 'full'] as const)(
+      'refuses local-write and pull tools on %s bare repos with bare_repository and zero stray ref writes',
+      async (label) => {
+        const bareRepo = await createTempGitRepo({ bare: true });
+        cleanups.push(bareRepo.cleanup);
+        if (label === 'full') {
+          const upstream = await createTempGitRepo({ bare: true });
+          cleanups.push(upstream.cleanup);
+          const src = await createTempGitRepo();
+          cleanups.push(src.cleanup);
+
+          await src.commitFile('f.txt', 'one\n', 'feat: add f');
+          await src.commitFile('g.txt', 'two\n', 'feat: add g');
+          src.git(['checkout', '-b', 'side']);
+          await src.commitFile('side.txt', 'side\n', 'feat: add side');
+          src.git(['checkout', 'main']);
+          src.git(['push', '--quiet', bareRepo.dir, 'main', 'side']);
+
+          // Advance upstream ahead of bareRepo and register it as `origin` with no refs/remotes yet.
+          await src.commitFile('upstream.txt', 'three\n', 'feat: upstream advance');
+          src.git(['push', '--quiet', upstream.dir, 'main']);
+          bareRepo.git(['remote', 'add', 'origin', upstream.dir]);
+        }
+
+        const bareDir = bareRepo.dir;
+        const listRefs = (repoDir: string, prefix: string): string[] =>
+          runGitSync(repoDir, ['for-each-ref', '--format=%(refname)', prefix])
+            .trim()
+            .split('\n')
+            .filter(Boolean);
+
+        const expectBareRefusal = (result: ContractResult, caseLabel: string): void => {
+          const data = expectReason(result, 'bare_repository');
+          expect(errorOf(result).code, caseLabel).toBe(JsonRpcErrorCode.ValidationError);
+          expect(data.recovery, `${caseLabel} recovery hint`).toMatchObject({
+            hint: expect.any(String),
+          });
+          const text = result.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+          expect(text.toLowerCase(), `${caseLabel} content`).toContain('bare');
+        };
+
+        // git_commit: normal, amend, and filesToStage
+        expectBareRefusal(
+          await runToolContract(gitCommitTool, { path: bareDir, message: 'feat: nope' }),
+          `${label} git_commit`,
+        );
+        expectBareRefusal(
+          await runToolContract(gitCommitTool, { path: bareDir, amend: true }),
+          `${label} git_commit amend`,
+        );
+        expectBareRefusal(
+          await runToolContract(gitCommitTool, {
+            path: bareDir,
+            message: 'feat: nope',
+            filesToStage: ['f.txt'],
+          }),
+          `${label} git_commit filesToStage`,
+        );
+
+        // git_restore: staged, worktree, both
+        for (const target of ['staged', 'worktree', 'both'] as const) {
+          expectBareRefusal(
+            await runToolContract(gitRestoreTool, { path: bareDir, paths: ['f.txt'], target }),
+            `${label} git_restore ${target}`,
+          );
+        }
+
+        // git_reset: mixed, hard, merge, keep (soft is tested separately as bare-safe)
+        for (const mode of ['mixed', 'hard', 'merge', 'keep'] as const) {
+          expectBareRefusal(
+            await runToolContract(gitResetTool, {
+              path: bareDir,
+              mode,
+              ...(label === 'full' ? { target: 'HEAD~1' } : {}),
+            }),
+            `${label} git_reset ${mode}`,
+          );
+        }
+
+        // git_clean: preview true, preview false (confirmed true and false)
+        expectBareRefusal(
+          await runToolContract(gitCleanTool, { path: bareDir, preview: true }),
+          `${label} git_clean preview`,
+        );
+        const cleanConfirmedInput = { path: bareDir, preview: false, confirmed: true };
+        expectBareRefusal(
+          await runToolContract(gitCleanTool, cleanConfirmedInput),
+          `${label} git_clean confirmed`,
+        );
+        const cleanUnconfirmedInput = { path: bareDir, preview: false, confirmed: false };
+        expectBareRefusal(
+          await runToolContract(gitCleanTool, cleanUnconfirmedInput),
+          `${label} git_clean unconfirmed`,
+        );
+
+        // git_stash: all 5 modes require a working tree
+        for (const mode of ['push', 'pop', 'apply', 'drop', 'clear'] as const) {
+          expectBareRefusal(
+            await runToolContract(gitStashTool, { path: bareDir, mode }),
+            `${label} git_stash ${mode}`,
+          );
+        }
+
+        // git_switch: existing branch, create, detach
+        expectBareRefusal(
+          await runToolContract(gitSwitchTool, { path: bareDir, target: 'side' }),
+          `${label} git_switch existing`,
+        );
+        expectBareRefusal(
+          await runToolContract(gitSwitchTool, {
+            path: bareDir,
+            target: 'new-branch',
+            create: true,
+          }),
+          `${label} git_switch create`,
+        );
+        expectBareRefusal(
+          await runToolContract(gitSwitchTool, { path: bareDir, target: 'HEAD', detach: true }),
+          `${label} git_switch detach`,
+        );
+
+        // git_pull: all strategies
+        for (const strategy of ['ff-only', 'merge', 'rebase'] as const) {
+          expectBareRefusal(
+            await runToolContract(gitPullTool, {
+              path: bareDir,
+              remote: 'origin',
+              branch: 'main',
+              strategy,
+            }),
+            `${label} git_pull ${strategy}`,
+          );
+        }
+
+        // No stray recovery refs written in either bare repo.
+        expect(listRefs(bareDir, 'refs/git-mcp-server/recovery'), `${label} recovery refs`).toEqual(
+          [],
+        );
+
+        if (label === 'full') {
+          // git_pull must refuse before running git fetch, leaving refs/remotes untouched.
+          expect(listRefs(bareDir, 'refs/remotes')).toEqual([]);
+
+          // Input/mode validation still precedes bare_repository.
+          expectReason(await runToolContract(gitCommitTool, { path: bareDir }), 'message_required');
+          expectReason(
+            await runToolContract(gitSwitchTool, {
+              path: bareDir,
+              target: 'x',
+              create: true,
+              detach: true,
+            }),
+            'invalid_combination',
+          );
+          expectReason(
+            await runToolContract(gitStashTool, { path: bareDir, mode: 'clear', stash: '0' }),
+            'invalid_combination',
+          );
+        }
+      },
+    );
+
+    it('preserves bare-safe git_reset { mode: "soft" } on a populated bare repository', async () => {
+      const full = await createTempGitRepo({ bare: true });
+      cleanups.push(full.cleanup);
+      const src = await createTempGitRepo();
+      cleanups.push(src.cleanup);
+
+      const c1 = await src.commitFile('f.txt', 'one\n', 'feat: add f');
+      const c2 = await src.commitFile('g.txt', 'two\n', 'feat: add g');
+      src.git(['push', '--quiet', full.dir, 'main']);
+
+      const res = await runToolContract(gitResetTool, {
+        path: full.dir,
+        mode: 'soft',
+        target: c1,
+      });
+      expect(res.isError).not.toBe(true);
+      expect(res.structuredContent).toMatchObject({
+        mode: 'soft',
+        previousHead: c2,
+        head: c1,
+        commitsLeft: 1,
+        filesAffected: ['g.txt'],
+        recovery: [expect.objectContaining({ kind: 'tip', hash: c2 })],
+      });
+      const text = res.content.map((c) => (c.type === 'text' ? c.text : '')).join('\n');
+      expect(text).toContain('Reset (soft)');
+      expect(text).toContain('Commits left off branch');
+      expect(full.git(['rev-parse', 'HEAD']).trim()).toBe(c1);
     });
   });
 });

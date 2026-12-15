@@ -8,6 +8,7 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
@@ -38,6 +39,8 @@ export async function resetRepository(
 ): Promise<ResetRepositoryResult> {
   const mode: ResetMode = input.mode ?? 'mixed';
   const target = input.target ?? 'HEAD';
+  // Soft reset moves HEAD only and works cleanly on a bare repository.
+  if (mode !== 'soft') assertWorkingTree(repo, `A ${mode} reset`);
   const runner = getGitRunner();
 
   return await withRepoWriteLock(repo.root, async () => {

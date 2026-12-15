@@ -142,6 +142,14 @@ export const gitFetchTool = tool('git_fetch', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested branch produces an invalid git refspec (for example containing "..", ":", "~", or ".lock").',
+      recovery:
+        'Pass a plain valid branch name without refspec syntax (":"), "..", or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'auth_failed',
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'The remote rejected or never received authentication credentials.',

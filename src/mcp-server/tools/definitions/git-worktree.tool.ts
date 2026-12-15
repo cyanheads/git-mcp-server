@@ -143,6 +143,14 @@ export const gitWorktreeTool = tool('git_worktree', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Mode add received a branch name (or derived a branch name from the worktreePath basename) that violates git ref-format rules.',
+      recovery:
+        'Pass a valid git branch name without "..", whitespace, or trailing ".lock", or choose a worktreePath basename that is a valid branch name.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'worktree_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'No linked worktree exists at the specified worktreePath (the main working tree is never removed or moved).',

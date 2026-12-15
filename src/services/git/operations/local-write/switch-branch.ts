@@ -14,6 +14,7 @@ import {
   withRepoWriteLock,
 } from '../../git-runner.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, RepoSnapshot, ResolvedRepo } from '../../types.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
 import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
@@ -69,6 +70,7 @@ export async function switchBranch(
       fields: invalidFields,
     });
   }
+  assertWorkingTree(repo, 'Switching branches');
 
   const runner = getGitRunner();
 

@@ -141,6 +141,14 @@ export const gitPullTool = tool('git_pull', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested branch produces an invalid git refspec (for example containing "..", ":", "~", or ".lock").',
+      recovery:
+        'Pass a plain valid branch name without refspec syntax (":"), "..", or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'auth_failed',
       code: JsonRpcErrorCode.ConfigurationError,
       when: 'The remote rejected or never received authentication credentials.',
@@ -259,6 +267,14 @@ export const gitPullTool = tool('git_pull', {
       when: 'The repository path, or a local URL configured on the target remote, names a git directory inside the working tree of another repository.',
       recovery:
         "Re-point the remote with git_remote { mode: 'set-url' } to a repository outside every other working tree, or pull from another remote.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree to integrate pulled commits into.',
+      recovery:
+        "Use git_fetch to update refs in the bare repository, or add a linked worktree with git_worktree { mode: 'add' } and pull there.",
       thrownBy: 'service',
     },
     {

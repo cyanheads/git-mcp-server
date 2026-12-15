@@ -10,6 +10,7 @@ import { conflict, internalError, McpError, validationError } from '@cyanheads/m
 import { getGitRunner, redactCredentials, withRepoWriteLock } from '../../git-runner.js';
 import { buildLogFormat, parseLogOutput } from '../../parsers/log.js';
 import { captureRef } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import { readCommitSigned, runWithSigningFallback } from '../../signing.js';
 import type {
   CommitPerson,
@@ -75,6 +76,7 @@ export async function commitChanges(
       reason: 'message_required',
     });
   }
+  assertWorkingTree(repo, 'Committing');
 
   const message = input.message !== undefined ? normalizeCommitMessage(input.message) : undefined;
   const runner = getGitRunner();

@@ -167,6 +167,14 @@ export const gitSwitchTool = tool('git_switch', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree to switch branches in.',
+      recovery:
+        "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'repository_locked',
       code: JsonRpcErrorCode.ServiceUnavailable,
       when: 'Another git process held the repository lock across retries.',
@@ -236,6 +244,14 @@ export const gitSwitchTool = tool('git_switch', {
       when: 'create was combined with detach, or startPoint/track was passed without create.',
       recovery:
         'Use create for a new branch or detach for a commit, not both, and pass startPoint/track only with create.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'create: true was given a target branch name that violates git ref-format rules (for example whitespace, "..", ".lock", "~", or "^").',
+      recovery:
+        'Choose a valid git branch name without "..", whitespace, control characters, or trailing ".lock" and retry.',
       thrownBy: 'service',
     },
   ],

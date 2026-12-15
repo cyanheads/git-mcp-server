@@ -162,6 +162,14 @@ export const gitBranchTool = tool('git_branch', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested branch name or newName violates git ref-format rules (for example "..", ".lock", "~", "^", ":", or reserved names like HEAD).',
+      recovery:
+        'Choose a valid git branch name without "..", whitespace, control characters, or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'branch_not_found',
       code: JsonRpcErrorCode.NotFound,
       when: 'The named branch or start point does not exist, or create has no startPoint and HEAD has no commit yet.',

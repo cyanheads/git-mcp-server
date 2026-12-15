@@ -173,6 +173,14 @@ export const gitStashTool = tool('git_stash', {
       thrownBy: 'service',
     },
     {
+      reason: 'bare_repository',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The repository is bare, so it has no working tree for stash operations.',
+      recovery:
+        "Add a linked worktree with git_worktree { mode: 'add' } and pass its path, or pass path naming a non-bare clone.",
+      thrownBy: 'service',
+    },
+    {
       reason: 'outside_repository',
       code: JsonRpcErrorCode.ValidationError,
       when: 'A paths entry resolves outside the repository.',

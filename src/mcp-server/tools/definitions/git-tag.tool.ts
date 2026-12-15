@@ -161,6 +161,14 @@ export const gitTagTool = tool('git_tag', {
       thrownBy: 'service',
     },
     {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The requested tag name violates git ref-format rules (for example "..", ".lock", "~", "^", or ":").',
+      recovery:
+        'Choose a valid git tag name without "..", whitespace, control characters, or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'tag_exists',
       code: JsonRpcErrorCode.Conflict,
       when: 'A tag with the same name already exists and force is false, or an existing tag blocks the name (`v1` blocks `v1/rc`).',

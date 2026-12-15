@@ -9,6 +9,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
+import { assertWorkingTree } from '../../repository-layout.js';
 import type { ConflictEntry, RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
@@ -79,6 +80,7 @@ export async function stashOperation(
       assertMultiModeFields('clear', rawRecord, [], ['path', 'mode']);
       break;
   }
+  assertWorkingTree(repo, 'Stashing');
 
   const runner = getGitRunner();
 

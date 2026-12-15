@@ -120,6 +120,14 @@ export const gitInitTool = tool('git_init', {
         'Pass bare matching the existing repository (data.bare) to re-initialize it, or choose a different path.',
       thrownBy: 'service',
     },
+    {
+      reason: 'invalid_ref_name',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'initialBranch violates git ref-format rules (for example "..", ".lock", "~", "^", or ":").',
+      recovery:
+        'Pass a valid git branch name for initialBranch without "..", whitespace, or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
   ],
 
   handler(input, ctx) {
