@@ -215,9 +215,17 @@ export const gitDiffTool = tool('git_diff', {
     {
       reason: 'no_merge_base',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'mergeBase was true, but base and head (or HEAD when head is omitted) share no common ancestor or HEAD has no commits yet.',
+      when: 'mergeBase was true, but base and head (or HEAD when head is omitted) share no common ancestor, one of them names a blob or tree instead of a commit, or HEAD has no commits yet.',
       recovery:
         'Set mergeBase: false to compare directly without a merge base, or make an initial commit on HEAD first.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'incomparable_refs',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'base or head names a file (a blob or rev:path), and the other side is not exactly one file.',
+      recovery:
+        'Pass a commit, branch, tag, or tree on both sides, or a file on both sides with no paths. To compare one file with the working tree, pass it as base, omit head and staged, and name that file as the only paths entry.',
       thrownBy: 'service',
     },
     {

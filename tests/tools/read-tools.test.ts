@@ -10,6 +10,7 @@
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
@@ -506,7 +507,7 @@ describe('Read tools (real git)', () => {
       expect(baseWt.isError).not.toBe(true);
       expect(getStructured(baseWt).comparison).toBe(`working tree vs ${baseSha}`);
 
-      // 4) includeUntracked: true shows non-empty untracked file via os.devNull without staging it.
+      // 4) includeUntracked: true shows non-empty untracked file without staging it.
       const withUntracked = await runToolContract(gitDiffTool, {
         path: repo.dir,
         includeUntracked: true,
@@ -813,6 +814,162 @@ describe('Read tools (real git)', () => {
       });
       expect(getErrorData(bareRes).data?.reason).toBe('bare_repository');
     });
+
+    describe('a blob or tree where a comparison needs a commit', () => {
+      /** Commits three versions of `a.txt` and returns specs naming a file and a directory listing. */
+      async function commitVersions(): Promise<{ blob: string; tree: string }> {
+        await repo.commitFile('a.txt', 'one\n', 'feat: one');
+        await repo.commitFile('a.txt', 'one\ntwo\n', 'feat: two');
+        await repo.commitFile('b.txt', 'b\n', 'feat: b');
+        return {
+          blob: repo.git(['rev-parse', 'HEAD~2:a.txt']).trim(),
+          tree: repo.git(['rev-parse', 'HEAD~2^{tree}']).trim(),
+        };
+      }
+
+      it('reports no_merge_base for a blob or tree on either side of mergeBase, naming what it is', async () => {
+        const { blob, tree } = await commitVersions();
+        const cases = [
+          { input: { base: blob, head: 'HEAD' }, type: 'blob' },
+          { input: { base: 'HEAD~1', head: blob }, type: 'blob' },
+          { input: { base: tree, head: 'HEAD' }, type: 'tree' },
+          { input: { base: 'HEAD~1', head: tree }, type: 'tree' },
+          { input: { base: 'HEAD~2:a.txt', head: 'HEAD:a.txt' }, type: 'blob' },
+          { input: { base: blob, head: 'HEAD', detail: 'files' as const }, type: 'blob' },
+          { input: { base: blob }, type: 'blob' },
+          { input: { base: tree }, type: 'tree' },
+          { input: { base: 'HEAD:a.txt', staged: true }, type: 'blob' },
+        ];
+
+        for (const { input, type } of cases) {
+          const res = await runToolContract(gitDiffTool, {
+            path: repo.dir,
+            mergeBase: true,
+            ...input,
+          });
+          const label = JSON.stringify(input);
+          expect(res.isError, label).toBe(true);
+          const err = getErrorData(res);
+          expect(err, label).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'no_merge_base',
+              base: input.base,
+              recovery: { hint: expect.stringContaining('commit, branch, or tag') },
+            },
+          });
+          expect(err.message, label).toContain(`is a ${type}, not a commit`);
+          expect(err.message, label).not.toContain('HEAD has no commits yet');
+          expect(getText(res.content), label).toContain('commit, branch, or tag');
+        }
+      });
+
+      it('keeps ref_not_found for a ref that names nothing, with mergeBase or without', async () => {
+        for (const mergeBase of [true, false]) {
+          for (const input of [
+            { base: 'gone', head: 'HEAD' },
+            { base: 'HEAD', head: 'gone' },
+          ]) {
+            const res = await runToolContract(gitDiffTool, { path: repo.dir, mergeBase, ...input });
+            expect(getErrorData(res).data).toMatchObject({ reason: 'ref_not_found', ref: 'gone' });
+          }
+        }
+      });
+
+      it('compares two trees, a tree and a commit, or two files directly', async () => {
+        const { blob, tree } = await commitVersions();
+
+        for (const input of [
+          { base: tree, head: 'HEAD' },
+          { base: 'HEAD~2', head: 'HEAD^{tree}' },
+          { base: tree, head: 'HEAD^{tree}' },
+        ]) {
+          const res = await runToolContract(gitDiffTool, { path: repo.dir, ...input });
+          expect(res.isError).not.toBe(true);
+          expect((getStructured(res).files as Array<{ path: string }>).map((f) => f.path)).toEqual([
+            'a.txt',
+            'b.txt',
+          ]);
+        }
+
+        for (const base of [blob, 'HEAD~2:a.txt']) {
+          const res = await runToolContract(gitDiffTool, {
+            path: repo.dir,
+            base,
+            head: 'HEAD:a.txt',
+          });
+          expect(res.isError).not.toBe(true);
+          expect(getStructured(res).totals).toEqual({ files: 1, insertions: 1, deletions: 0 });
+          expect(getStructured(res).patch).toContain('+two');
+        }
+      });
+
+      it('reports a file compared with anything but one file as incomparable_refs', async () => {
+        const { blob, tree } = await commitVersions();
+        const cases = [
+          { input: { base: blob, head: 'HEAD' }, ref: blob },
+          { input: { base: 'HEAD', head: 'HEAD~2:a.txt' }, ref: 'HEAD~2:a.txt' },
+          { input: { base: tree, head: blob }, ref: blob },
+          { input: { base: blob }, ref: blob },
+          { input: { base: blob, staged: true }, ref: blob },
+          { input: { base: blob, paths: ['a.txt', 'b.txt'] }, ref: blob },
+          { input: { base: blob, paths: ['.'] }, ref: blob },
+          { input: { base: blob, head: 'HEAD:a.txt', paths: ['a.txt'] }, ref: blob },
+          { input: { base: blob, head: 'HEAD', detail: 'files' as const }, ref: blob },
+        ];
+
+        for (const { input, ref } of cases) {
+          const res = await runToolContract(gitDiffTool, { path: repo.dir, ...input });
+          const label = JSON.stringify(input);
+          expect(res.isError, label).toBe(true);
+          expect(getErrorData(res), label).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            data: {
+              reason: 'incomparable_refs',
+              ref,
+              recovery: { hint: expect.stringContaining('only paths entry') },
+            },
+          });
+          expect(getText(res.content), label).not.toContain('usage: git diff');
+        }
+      });
+
+      it('compares a file with the working tree by the single paths entry its recovery names', async () => {
+        const { blob } = await commitVersions();
+        await repo.writeFile('a.txt', 'one\ntwo\nthree\n');
+
+        const res = await runToolContract(gitDiffTool, {
+          path: repo.dir,
+          base: blob,
+          paths: ['a.txt'],
+        });
+
+        expect(res.isError).not.toBe(true);
+        expect(getStructured(res)).toMatchObject({
+          files: [{ path: 'a.txt', insertions: 2 }],
+          totals: { files: 1, insertions: 2, deletions: 0 },
+        });
+      });
+    });
+
+    it('reads untracked files where the platform null device is not a path git opens', async () => {
+      const devNull = Object.getOwnPropertyDescriptor(os, 'devNull') as PropertyDescriptor;
+      Object.defineProperty(os, 'devNull', { ...devNull, value: '\\\\.\\nul' });
+      try {
+        await repo.writeFile('new.txt', 'one\ntwo\n');
+
+        const res = await runToolContract(gitDiffTool, { path: repo.dir, includeUntracked: true });
+
+        expect(res.isError).not.toBe(true);
+        expect(getStructured(res)).toMatchObject({
+          files: [{ path: 'new.txt', change: 'added', insertions: 2 }],
+          totals: { files: 1, insertions: 2, deletions: 0 },
+          patch: expect.stringContaining('+two'),
+        });
+      } finally {
+        Object.defineProperty(os, 'devNull', devNull);
+      }
+    });
   });
 
   // ==========================================================================
@@ -1058,6 +1215,20 @@ describe('Read tools (real git)', () => {
       );
       const stale = await runToolContract(gitLogTool, { path: repo.dir, cursor: staleCursor });
       expect(getErrorData(stale).data?.reason).toBe('invalid_cursor');
+    });
+
+    it('reports a three-dot range with a blob or tree side as ref_not_found', async () => {
+      const blob = repo.git(['rev-parse', 'HEAD:README.md']).trim();
+      const tree = repo.git(['rev-parse', 'HEAD^{tree}']).trim();
+
+      for (const revision of [`HEAD...${blob}`, `${tree}...HEAD`]) {
+        const res = await runToolContract(gitLogTool, { path: repo.dir, revision });
+        expect(res.isError).toBe(true);
+        expect(getErrorData(res)).toMatchObject({
+          code: JsonRpcErrorCode.NotFound,
+          data: { reason: 'ref_not_found', recovery: { hint: expect.any(String) } },
+        });
+      }
     });
 
     it('suggests follow in the zero-result notice only when exactly one path is given', async () => {
@@ -2126,6 +2297,21 @@ describe('Read tools (real git)', () => {
       });
     });
 
+    it('reports a tree passed as revision as ref_not_found', async () => {
+      const res = await runToolContract(gitBlameTool, {
+        path: repo.dir,
+        filePath: 'README.md',
+        revision: 'HEAD^{tree}',
+      });
+
+      expect(res.isError).toBe(true);
+      expect(getErrorData(res)).toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'ref_not_found', recovery: { hint: expect.any(String) } },
+      });
+      expect(getText(res.content)).toContain('needs a commit');
+    });
+
     it('separates a file over the output buffer from blame output that overflows it', async () => {
       await repo.commitFile('huge.txt', `${'h'.repeat(1023)}\n`.repeat(1100), 'chore: add huge');
       // ~60 KB of short lines whose porcelain blame (a header line per line) passes 1 MB.
@@ -2485,6 +2671,43 @@ describe('Read tools (real git)', () => {
           ref: 'no-such-ref',
         });
       }
+    });
+
+    it.each([
+      { kind: 'branches', filter: 'merged' },
+      { kind: 'branches', filter: 'notMerged' },
+      { kind: 'branches', filter: 'contains' },
+      { kind: 'tags', filter: 'contains' },
+    ])(
+      'reports a blob or tree passed as $filter on $kind as ref_not_found',
+      async ({ kind, filter }) => {
+        for (const ref of ['HEAD^{tree}', repo.git(['rev-parse', 'HEAD:README.md']).trim()]) {
+          const res = await runToolContract(gitListRefsTool, {
+            path: repo.dir,
+            kind,
+            [filter]: ref,
+          } as never);
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject({
+            code: JsonRpcErrorCode.NotFound,
+            data: { reason: 'ref_not_found', recovery: { hint: expect.any(String) } },
+          });
+        }
+      },
+    );
+
+    it('lists tags pointing at a blob, which pointsAt accepts', async () => {
+      const blob = repo.git(['rev-parse', 'HEAD:README.md']).trim();
+      repo.git(['tag', 'readme-blob', blob]);
+
+      const res = await runToolContract(gitListRefsTool, {
+        path: repo.dir,
+        kind: 'tags',
+        pointsAt: blob,
+      });
+
+      expect(res.isError).not.toBe(true);
+      expect(getStructured(res).tags).toMatchObject([{ name: 'readme-blob', target: blob }]);
     });
 
     it('names the filters that narrow git output in the output_limit_exceeded recovery hint', async () => {

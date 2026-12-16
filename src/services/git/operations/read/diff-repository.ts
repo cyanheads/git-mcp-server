@@ -6,10 +6,9 @@
  */
 
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner } from '../../git-runner.js';
 import {
   isGeneratedLockFile,
@@ -21,7 +20,7 @@ import { assertWorkingTree } from '../../repository-layout.js';
 import type { DiffFileStat, DiffResult, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
-import { requireRefSha } from '../ref-resolution.js';
+import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
 
 /** Options for `diffRepository`. */
@@ -51,9 +50,38 @@ export interface DiffRepositoryResult {
   truncatedShown?: number;
 }
 
+/**
+ * The empty side of a `--no-index` diff. git reads this literal name as "no
+ * file" on every platform, where `os.devNull` is `\\.\nul` on Windows, a path
+ * git cannot open and reports as an empty diff.
+ */
+const NULL_DEVICE = '/dev/null';
+
+/** git's line naming the object it needed to be a commit. */
+const NON_COMMIT_OBJECT = /^error: object ([0-9a-f]+) is a (blob|tree), not a commit$/m;
+
 const MAX_UNTRACKED_DIFF_FILES = 200;
 /** Untracked files whose `--numstat` line counts are read in parallel. */
 const UNTRACKED_NUMSTAT_CHUNK = 4;
+
+/** Builds the `no_merge_base` refusal for a `mergeBase` side that names a blob or tree. */
+function mergeBaseNeedsCommits(
+  [, sha, type]: RegExpExecArray,
+  refs: { base: string; head?: string },
+  cause?: McpError,
+): McpError {
+  return validationError(
+    `No merge base exists between "${refs.base}" and ${refs.head !== undefined ? `"${refs.head}"` : 'HEAD'}: object ${sha} is a ${type}, not a commit.`,
+    {
+      reason: 'no_merge_base',
+      ...refs,
+      recovery: {
+        hint: 'Pass a commit, branch, or tag as base and head, or set mergeBase: false to compare two trees, a tree and a commit, or two files directly.',
+      },
+    },
+    { cause },
+  );
+}
 
 /**
  * Computes repository differences across the 5-row comparison matrix, applies
@@ -90,18 +118,11 @@ export async function diffRepository(
     await assertRepoFilePathsInsideBaseDir(repo.root, paths, ctx);
   }
 
-  if (base !== undefined) {
-    await requireRefSha(repo.root, base, ctx, `Reference "${base}" not found.`, {
-      reason: 'ref_not_found',
-      ref: base,
-    });
-  }
-
-  if (head !== undefined) {
-    await requireRefSha(repo.root, head, ctx, `Reference "${head}" not found.`, {
-      reason: 'ref_not_found',
-      ref: head,
-    });
+  const sides = new Map<string, string>();
+  for (const ref of [base, head]) {
+    if (ref === undefined) continue;
+    const data = { reason: 'ref_not_found', ref };
+    sides.set(ref, await requireRefSha(repo.root, ref, ctx, `Reference "${ref}" not found.`, data));
   }
 
   // Build comparison args and human-readable comparison label.
@@ -128,6 +149,8 @@ export async function diffRepository(
         ctx,
       );
       if (mbRes.exitCode !== 0) {
+        const nonCommit = NON_COMMIT_OBJECT.exec(mbRes.stderr);
+        if (nonCommit !== null) throw mergeBaseNeedsCommits(nonCommit, { base });
         const mbLower = mbRes.stderr.toLowerCase();
         if (mbRes.exitCode === 1) {
           throw validationError(
@@ -191,19 +214,28 @@ export async function diffRepository(
         : Promise.resolve(undefined),
     ]);
   } catch (error) {
-    if (
-      base !== undefined &&
-      head !== undefined &&
-      mergeBase &&
-      error instanceof McpError &&
-      typeof error.data?.stderr === 'string' &&
-      error.data.stderr.toLowerCase().includes('no merge base')
-    ) {
-      throw validationError(
-        `No merge base exists between "${base}" and "${head}" (unrelated histories).`,
-        { reason: 'no_merge_base', base, head },
-        { cause: error },
-      );
+    if (base === undefined || !(error instanceof McpError)) throw error;
+    const stderr = typeof error.data?.stderr === 'string' ? error.data.stderr : '';
+    if (head !== undefined && mergeBase) {
+      const nonCommit = NON_COMMIT_OBJECT.exec(stderr);
+      if (nonCommit !== null) throw mergeBaseNeedsCommits(nonCommit, { base, head }, error);
+      if (stderr.toLowerCase().includes('no merge base')) {
+        throw validationError(
+          `No merge base exists between "${base}" and "${head}" (unrelated histories).`,
+          { reason: 'no_merge_base', base, head },
+          { cause: error },
+        );
+      }
+    } else if (error.code === JsonRpcErrorCode.InternalError) {
+      // git answers a file it cannot compare with its usage text, which names neither side.
+      for (const [ref, sha] of sides) {
+        if ((await resolveRefSha(repo.root, `${sha}^{blob}`, ctx)) === null) continue;
+        throw validationError(
+          `git cannot compare ${comparison}: "${ref}" names a file, which it compares only with another file or with the one working-tree file that paths names.`,
+          { reason: 'incomparable_refs', ref },
+          { cause: error },
+        );
+      }
     }
     throw error;
   }
@@ -243,7 +275,7 @@ export async function diffRepository(
 
     const readNumstat = async (relPath: string): Promise<NumstatEntry | undefined> => {
       const res = await runner.exec(
-        ['diff', '--no-index', '--numstat', '-z', '--', os.devNull, relPath],
+        ['diff', '--no-index', '--numstat', '-z', '--', NULL_DEVICE, relPath],
         { cwd: repo.root, allowNonZeroExit: [1] },
         ctx,
       );
@@ -313,7 +345,7 @@ export async function diffRepository(
           ? undefined
           : (
               await runner.exec(
-                ['diff', '--no-index', `-U${contextLines}`, '--', os.devNull, relPath],
+                ['diff', '--no-index', `-U${contextLines}`, '--', NULL_DEVICE, relPath],
                 { cwd: repo.root, allowNonZeroExit: [1] },
                 ctx,
               )
