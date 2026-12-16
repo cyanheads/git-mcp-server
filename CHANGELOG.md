@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.0.3](changelog/3.0.x/3.0.3.md) — 2026-12-16 · 🛡️ Security
+
+Refuses wildcard refs in git_push, which pushed every match and skipped the protected-branch gate; adds opt-in GIT_BASE_DIR_FROM_ROOTS to resolve a relative GIT_BASE_DIR against MCP client roots; declares errors for unrelated histories, non-commit objects, and incomparable files; rejects NUL bytes in free-text inputs.
+
 ## [3.0.2](changelog/3.0.x/3.0.2.md) — 2026-12-14
 
 Adds single-tag git_push support and streamed git_show blob line ranges, adds bare-repo and invalid ref-name guards across tools, and fixes git_diff mergeBase, git_merge squash/preview, git_log resolved date reporting, pagination notices, empty replay ranges, and delete+tags pushes.
