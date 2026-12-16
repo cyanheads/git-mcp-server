@@ -23,6 +23,7 @@ import {
   positiveIntSchema,
   safePathSchema,
   safeRefSchema,
+  safeTextSchema,
 } from '../schemas/input-schemas.js';
 import { ConflictEntrySchema, RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
@@ -34,7 +35,7 @@ const RebasePlanEntrySchema = z
         'Action for this commit (`pick`, `reword`, `squash`, `fixup`, or `drop`). First entry cannot be `squash` or `fixup`.',
       ),
     commit: safeRefSchema.describe('Commit SHA or ref from the upstream..HEAD replay set.'),
-    message: optionalNonBlank(z.string().max(10_000)).describe(
+    message: optionalNonBlank(safeTextSchema.max(10_000)).describe(
       'Required commit message for `reword`; optional override message for `squash`.',
     ),
   })

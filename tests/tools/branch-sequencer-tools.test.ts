@@ -1277,6 +1277,95 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
     });
 
+    describe('histories that share no commit', () => {
+      /** Creates branch `island` with its own root commit and two commits, then returns to `main`. */
+      async function makeIsland(): Promise<{ first: string; tip: string }> {
+        await repo.commitFile('main.txt', 'main\n', 'feat: main');
+        repo.git(['switch', '--orphan', 'island']);
+        const first = await repo.commitFile('island-1.txt', '1\n', 'feat: island 1');
+        const tip = await repo.commitFile('island-2.txt', '2\n', 'feat: island 2');
+        repo.git(['switch', 'main']);
+        return { first, tip };
+      }
+
+      it.each([
+        {},
+        { fastForward: 'allow' },
+        { fastForward: 'only' },
+        { fastForward: 'never' },
+        { squash: true },
+        { message: 'chore: join' },
+        { preview: true },
+        { preview: true, fastForward: 'allow' },
+        { preview: true, fastForward: 'only' },
+        { preview: true, fastForward: 'never' },
+        { preview: true, squash: true },
+      ] as const)('refuses as unrelated_histories, changing nothing: %j', async (options) => {
+        await makeIsland();
+        const before = [repo.git(['show-ref']), repo.git(['status', '--porcelain'])];
+
+        const res = await runToolContract(gitMergeTool, {
+          path: repo.dir,
+          ref: 'island',
+          ...options,
+        });
+
+        expect(res.isError).toBe(true);
+        expect(getErrorData(res)).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'unrelated_histories',
+            recovery: { hint: expect.stringContaining('git_rebase') },
+          },
+        });
+        expect(getText(res.content)).toContain('git_rebase');
+        expect([repo.git(['show-ref']), repo.git(['status', '--porcelain'])]).toEqual(before);
+        await expect(fs.stat(path.join(repo.dir, '.git', 'MERGE_HEAD'))).rejects.toThrow();
+      });
+
+      it('joins them by the rebase or cherry-pick its recovery names', async () => {
+        const { first } = await makeIsland();
+
+        const picked = await runToolContract(gitCherryPickTool, {
+          path: repo.dir,
+          commits: [first],
+        });
+        expect(picked.isError).not.toBe(true);
+        expect(getStructured(picked).result).toBe('applied');
+
+        const rebased = await runToolContract(gitRebaseTool, {
+          path: repo.dir,
+          mode: 'start',
+          upstream: 'island',
+        });
+        expect(rebased.isError).not.toBe(true);
+        expect(repo.git(['ls-tree', '--name-only', 'HEAD']).trim().split('\n')).toEqual([
+          'README.md',
+          'island-1.txt',
+          'island-2.txt',
+          'main.txt',
+        ]);
+        expect(repo.git(['merge-base', 'HEAD', 'island'])).toBe(repo.git(['rev-parse', 'island']));
+      });
+
+      it('still reports diverged branches with a shared commit as not_fast_forward', async () => {
+        repo.git(['branch', 'side']);
+        await repo.commitFile('main.txt', 'main\n', 'feat: main');
+        repo.git(['switch', 'side']);
+        await repo.commitFile('side.txt', 'side\n', 'feat: side');
+
+        for (const preview of [undefined, true]) {
+          const res = await runToolContract(gitMergeTool, {
+            path: repo.dir,
+            ref: 'main',
+            fastForward: 'only',
+            preview,
+          });
+          expect(getErrorData(res).data?.reason).toBe('not_fast_forward');
+        }
+      });
+    });
+
     it('maps caret-negated refs such as ^HEAD to ref_not_found on git_merge and git_rebase', async () => {
       const mergeMutating = await runToolContract(gitMergeTool, {
         path: repo.dir,
@@ -2071,6 +2160,29 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
         });
       }
     });
+
+    it.each([
+      ['git_cherry_pick', gitCherryPickTool],
+      ['git_revert', gitRevertTool],
+    ] as const)(
+      'reports a range that starts at a blob or tree as ref_not_found on %s',
+      async (_name, toolDef) => {
+        await repo.commitFile('second.txt', '2\n', 'feat: second');
+        const head = repo.git(['rev-parse', 'HEAD']);
+        const blob = repo.git(['rev-parse', 'HEAD:README.md']).trim();
+        const tree = repo.git(['rev-parse', 'HEAD^{tree}']).trim();
+
+        for (const spec of [`${blob}..HEAD`, `${tree}..HEAD`]) {
+          const res = await runToolContract(toolDef, { path: repo.dir, commits: [spec] });
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject({
+            code: JsonRpcErrorCode.NotFound,
+            data: { reason: 'ref_not_found', recovery: { hint: expect.any(String) } },
+          });
+        }
+        expect(repo.git(['rev-parse', 'HEAD'])).toBe(head);
+      },
+    );
 
     it.each([
       ['git_cherry_pick', gitCherryPickTool],

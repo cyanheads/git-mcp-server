@@ -156,7 +156,7 @@ export const gitRestoreTool = tool('git_restore', {
     {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The source ref did not resolve.',
+      when: 'The source ref did not resolve, or names a file instead of a commit or tree.',
       recovery: 'Check the reference name with git_log or git_list_refs and retry.',
       thrownBy: 'service',
     },

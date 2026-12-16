@@ -19,7 +19,12 @@ import {
   resolvedRepoEnrichmentTrailer,
   safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import {
+  optionalNonBlank,
+  safePathSchema,
+  safeRefSchema,
+  safeTextSchema,
+} from '../schemas/input-schemas.js';
 import {
   CommitSummarySchema,
   DiffFileStatSchema,
@@ -41,7 +46,7 @@ export const gitCommitTool = tool('git_commit', {
     path: optionalNonBlank(safePathSchema).describe(
       'Repository path (absolute, or relative to the active session repository). Omit to use the active repository.',
     ),
-    message: optionalNonBlank(z.string().max(10_000)).describe(
+    message: optionalNonBlank(safeTextSchema.max(10_000)).describe(
       'Commit message (up to 10,000 characters). Required unless `fixup` or `amend` is set; escaped `\\n`/`\\t` sequences normalize when no real newline is present.',
     ),
     filesToStage: z
@@ -67,7 +72,7 @@ export const gitCommitTool = tool('git_commit', {
     ),
     author: z
       .object({
-        name: z.string().trim().min(1).describe('Commit author full name.'),
+        name: safeTextSchema.trim().min(1).describe('Commit author full name.'),
         email: z.email().describe('Commit author email address.'),
       })
       .optional()

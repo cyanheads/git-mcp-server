@@ -30,6 +30,30 @@ export interface RestorePathsResult {
   target: RestoreTarget;
 }
 
+/**
+ * Resolves the restore source to the SHA of the object it names, refusing one
+ * that holds no tree to restore from. The tree check runs on the resolved SHA
+ * because `^{tree}` appended to a `rev:directory` source reads as part of the path.
+ */
+async function resolveSource(root: string, source: string, ctx: Context): Promise<string> {
+  const data = { reason: 'ref_not_found', ref: source };
+  const sha = await requireRefSha(
+    root,
+    source,
+    ctx,
+    `Restore source "${source}" could not be resolved.`,
+    data,
+  );
+  await requireRefSha(
+    root,
+    `${sha}^{tree}`,
+    ctx,
+    `Restore source "${source}" names a file, not a commit or tree to restore from.`,
+    data,
+  );
+  return sha;
+}
+
 /** Restores staged index entries and/or working-tree files (`git_restore`). */
 export async function restorePaths(
   repo: ResolvedRepo,
@@ -46,15 +70,7 @@ export async function restorePaths(
     const [headSha, statusBefore, sourceSha] = await Promise.all([
       getHeadSha(repo.root, ctx),
       getRepositoryStatus(repo, ctx),
-      input.source !== undefined
-        ? requireRefSha(
-            repo.root,
-            input.source,
-            ctx,
-            `Restore source "${input.source}" could not be resolved.`,
-            { reason: 'ref_not_found', ref: input.source },
-          )
-        : undefined,
+      input.source !== undefined ? resolveSource(repo.root, input.source, ctx) : undefined,
     ]);
 
     // The paths whose index or working-tree entry differs from what the restore writes there.

@@ -9,21 +9,27 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { gitAddTool } from '@/mcp-server/tools/definitions/git-add.tool.js';
 import { gitBlameTool } from '@/mcp-server/tools/definitions/git-blame.tool.js';
 import { gitCleanTool } from '@/mcp-server/tools/definitions/git-clean.tool.js';
 import { gitCloneTool } from '@/mcp-server/tools/definitions/git-clone.tool.js';
+import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js';
+import { gitLogTool } from '@/mcp-server/tools/definitions/git-log.tool.js';
+import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
+import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
 import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
 import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
+import { gitStashTool } from '@/mcp-server/tools/definitions/git-stash.tool.js';
 import { gitUrlSchema, isValidGitUrl } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
   safeBranchOrTagNameSchema,
   safePathSchema,
   safeRefSchema,
   safeRemoteNameSchema,
+  safeTextSchema,
 } from '@/mcp-server/tools/schemas/input-schemas.js';
 import { initGitRunner, resetGitRunner, validateGitArgs } from '@/services/git/git-runner.js';
 import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
@@ -123,6 +129,81 @@ describe('Argument safety and option delimiter handling', () => {
       for (const url of validUrls) {
         expect(isValidGitUrl(url), `expected isValidGitUrl to accept ${url}`).toBe(true);
       }
+    });
+  });
+
+  describe('Layer 1: NUL bytes in free text', () => {
+    const nul = 'be\0fore';
+
+    it.each([
+      { tool: gitLogTool, field: 'author', input: { author: nul } },
+      { tool: gitLogTool, field: 'grep', input: { grep: nul } },
+      { tool: gitLogTool, field: 'pickaxe', input: { pickaxe: nul } },
+      { tool: gitLogTool, field: 'pickaxe', input: { pickaxe: nul, pickaxeRegex: true } },
+      { tool: gitLogTool, field: 'since', input: { since: nul } },
+      { tool: gitLogTool, field: 'until', input: { until: nul } },
+      { tool: gitStashTool, field: 'message', input: { mode: 'push', message: nul } },
+      { tool: gitCommitTool, field: 'message', input: { message: nul, allowEmpty: true } },
+      {
+        tool: gitCommitTool,
+        field: 'author.name',
+        input: {
+          message: 'feat: author',
+          allowEmpty: true,
+          author: { name: nul, email: 'dev@example.com' },
+        },
+      },
+      {
+        tool: gitMergeTool,
+        field: 'message',
+        input: { ref: 'side', fastForward: 'never', message: nul },
+      },
+      { tool: gitMergeTool, field: 'message', input: { ref: 'side', message: nul } },
+      {
+        tool: gitRebaseTool,
+        field: 'plan.0.message',
+        input: {
+          upstream: 'HEAD~1',
+          plan: [{ action: 'reword', commit: 'HEAD', message: nul }],
+        },
+      },
+    ])(
+      '$tool.name refuses a NUL byte in $field as invalid input, changing nothing (case %#)',
+      async ({ tool, field, input }) => {
+        const repo = await makeRepo();
+        repo.git(['switch', '-c', 'side']);
+        await repo.commitFile('side.txt', 'side\n', 'feat: side');
+        repo.git(['switch', 'main']);
+        await repo.commitFile('main.txt', 'main\n', 'feat: main');
+        await repo.writeFile('main.txt', 'edited\n');
+        const snapshot = () =>
+          [['show-ref'], ['status', '--porcelain'], ['rev-parse', 'HEAD']].map((a) => repo.git(a));
+        const before = snapshot();
+
+        const res = await runToolContract(
+          tool as typeof gitLogTool,
+          {
+            path: repo.dir,
+            ...input,
+          } as never,
+        );
+
+        const { error } = res.structuredContent as {
+          error: { code: number; data: { reason: string }; message: string };
+        };
+        expect(res.isError).toBe(true);
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data.reason).toBe('invalid_arguments');
+        expect(error.message).toContain(field);
+        expect(error.message).toContain('must not contain NUL bytes');
+        expect(snapshot()).toEqual(before);
+        await expect(fs.access(path.join(repo.dir, '.git', 'MERGE_HEAD'))).rejects.toThrow();
+      },
+    );
+
+    it('keeps every other character, line breaks and control characters included', () => {
+      const text = 'feat: a\n\n\tbody \x01 \x1b[0m \u{1F680} \u0301\r\n';
+      expect(safeTextSchema.parse(text)).toBe(text);
     });
   });
 

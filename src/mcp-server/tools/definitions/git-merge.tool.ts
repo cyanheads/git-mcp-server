@@ -19,7 +19,12 @@ import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
+import {
+  optionalNonBlank,
+  safePathSchema,
+  safeRefSchema,
+  safeTextSchema,
+} from '../schemas/input-schemas.js';
 import { DiffFileStatSchema, RecoveryEntrySchema } from '../schemas/output-schemas.js';
 
 const MergeConflictSchema = z
@@ -81,7 +86,7 @@ export const gitMergeTool = tool('git_merge', {
       .describe(
         'For `mode: "start"`, stage merged changes without creating a merge commit (`--squash`). Incompatible with `fastForward: "never"`.',
       ),
-    message: optionalNonBlank(z.string().max(10_000)).describe(
+    message: optionalNonBlank(safeTextSchema.max(10_000)).describe(
       'For `mode: "start"`, custom merge commit message (or pre-filled `git_commit` suggestion message when `squash: true`).',
     ),
     strategy: z
@@ -241,6 +246,14 @@ export const gitMergeTool = tool('git_merge', {
       code: JsonRpcErrorCode.NotFound,
       when: 'The target ref to merge did not resolve.',
       recovery: "Check the reference name with git_list_refs { kind: 'branches', scope: 'all' }.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'unrelated_histories',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'HEAD and ref share no commit, in a merge or a preview; git refuses to merge them.',
+      recovery:
+        "In a shallow clone the shared commits may be missing: call git_fetch { unshallow: true }, then merge again. Otherwise replay HEAD's commits onto ref with git_rebase { mode: 'start', upstream: ref }, or copy chosen commits with git_cherry_pick.",
       thrownBy: 'service',
     },
     {

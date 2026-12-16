@@ -118,6 +118,14 @@ export const gitPullTool = tool('git_pull', {
       thrownBy: 'service',
     },
     {
+      reason: 'unrelated_histories',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'Strategy is merge and the local and remote branches share no commit; git refuses to merge them.',
+      recovery:
+        'In a shallow clone the shared commits may be missing: call git_fetch { unshallow: true }, then pull again. Otherwise call git_pull with strategy rebase to replay local commits onto the remote branch.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'no_upstream',
       code: JsonRpcErrorCode.ValidationError,
       when: 'No upstream branch is configured and remote or branch was omitted.',

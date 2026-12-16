@@ -601,6 +601,50 @@ describe('Local write tools (real git)', () => {
       );
     });
 
+    it('restores from a tree, whether named by SHA or as rev:directory', async () => {
+      await repo.commitFile('snapshot/file.txt', 'from the snapshot\n', 'feat: snapshot');
+      await repo.commitFile('file.txt', 'current\n', 'feat: file');
+      const tree = repo.git(['rev-parse', 'HEAD:snapshot']).trim();
+
+      for (const source of [tree, 'HEAD:snapshot']) {
+        await repo.writeFile('file.txt', 'edited\n');
+        const res = await runToolContract(gitRestoreTool, {
+          path: repo.dir,
+          paths: ['file.txt'],
+          target: 'worktree',
+          source,
+        });
+        expect(res.isError).not.toBe(true);
+        expect(await fs.readFile(path.join(repo.dir, 'file.txt'), 'utf8')).toBe(
+          'from the snapshot\n',
+        );
+      }
+    });
+
+    it('reports a source that is a file, not a commit or tree, as ref_not_found, changing nothing', async () => {
+      await repo.writeFile('README.md', 'edited\n');
+      const blob = repo.git(['rev-parse', 'HEAD:README.md']).trim();
+
+      for (const source of [blob, 'HEAD:README.md']) {
+        for (const target of ['staged', 'worktree', 'both'] as const) {
+          const res = await runToolContract(gitRestoreTool, {
+            path: repo.dir,
+            paths: ['README.md'],
+            target,
+            source,
+          });
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res)).toMatchObject({
+            code: JsonRpcErrorCode.NotFound,
+            data: { reason: 'ref_not_found', ref: source, recovery: { hint: expect.any(String) } },
+          });
+        }
+      }
+      expect(await fs.readFile(path.join(repo.dir, 'README.md'), 'utf8')).toBe('edited\n');
+      // Refused before the recovery capture, so no ref is left behind.
+      expect(repo.git(['for-each-ref', 'refs/git-mcp-server'])).toBe('');
+    });
+
     it('lists the paths a restore rewrites, not paths it leaves alone', async () => {
       const v1Sha = await repo.commitFile('a.txt', 'v1\n', 'feat: a v1');
       await repo.commitFile('a.txt', 'v2\n', 'feat: a v2');

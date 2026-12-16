@@ -28,6 +28,7 @@ import {
   positiveIntSchema,
   safePathSchema,
   safeRefSchema,
+  safeTextSchema,
 } from '../schemas/input-schemas.js';
 import {
   CommitPersonSchema,
@@ -124,23 +125,23 @@ export const gitLogTool = tool('git_log', {
       .describe(
         'Track history across file renames (--follow). Requires exactly one entry in paths.',
       ),
-    author: optionalNonBlank(z.string().trim().min(1)).describe(
+    author: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
       'Filter commits whose author name or email matches this substring or extended regular expression.',
     ),
-    grep: optionalNonBlank(z.string().trim().min(1)).describe(
+    grep: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
       'Filter commits whose message matches this extended regular expression.',
     ),
-    pickaxe: optionalNonBlank(z.string().min(1)).describe(
+    pickaxe: optionalNonBlank(safeTextSchema.min(1)).describe(
       'Find commits that add or remove occurrences of this string (-S), or regex when pickaxeRegex is true (-G).',
     ),
     pickaxeRegex: z
       .boolean()
       .default(false)
       .describe('Treat pickaxe as a regular expression matched against diff lines (-G).'),
-    since: optionalNonBlank(z.string().trim().min(1)).describe(
+    since: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
       'Include commits more recent than this date (ISO 8601 recommended).',
     ),
-    until: optionalNonBlank(z.string().trim().min(1)).describe(
+    until: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
       'Include commits older than this date (ISO 8601 recommended).',
     ),
     noMerges: z.boolean().default(false).describe('Exclude merge commits (--no-merges).'),

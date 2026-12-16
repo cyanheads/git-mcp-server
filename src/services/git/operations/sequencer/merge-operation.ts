@@ -181,6 +181,17 @@ export async function mergeOperation(
           ctx,
         );
         if (refIsAncestor.exitCode !== 0) {
+          const mergeBase = await runner.exec(
+            ['merge-base', '--end-of-options', 'HEAD', refSha],
+            { cwd: repo.root, allowNonZeroExit: [1] },
+            ctx,
+          );
+          if (mergeBase.exitCode !== 0) {
+            throw validationError(
+              `Cannot merge "${ref}" into HEAD because the two histories share no commit.`,
+              { reason: 'unrelated_histories', ref },
+            );
+          }
           throw conflict(
             `Cannot fast-forward merge "${ref}" into HEAD because histories have diverged.`,
             { reason: 'not_fast_forward' },

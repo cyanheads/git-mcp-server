@@ -210,7 +210,7 @@ export const gitRevertTool = tool('git_revert', {
     {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'One or more commits or ranges could not be resolved.',
+      when: 'One or more commits or ranges could not be resolved to commits.',
       recovery: 'Check the commit SHAs or branch names with git_log and retry.',
       thrownBy: 'service',
     },

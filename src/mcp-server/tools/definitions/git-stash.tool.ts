@@ -26,6 +26,7 @@ import {
   optionalNonBlank,
   safePathSchema,
   safePositionalString,
+  safeTextSchema,
 } from '../schemas/input-schemas.js';
 import {
   ConflictEntrySchema,
@@ -67,7 +68,7 @@ export const gitStashTool = tool('git_stash', {
       .describe(
         'Stash action: `push` (optional: `message`, `includeUntracked`, `keepIndex`, `paths`), `pop` or `apply` (optional: `stash`, `restoreIndex`), `drop` (optional: `stash`), `clear` (no mode-specific fields).',
       ),
-    message: optionalNonBlank(z.string().max(1000)).describe(
+    message: optionalNonBlank(safeTextSchema.max(1000)).describe(
       'Optional description for `mode: "push"`.',
     ),
     includeUntracked: z

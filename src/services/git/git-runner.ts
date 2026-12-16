@@ -903,6 +903,13 @@ export function classifyGitStderr(
       stderr,
     });
   }
+  // git dies on this line, so it is the last one; a path, pattern, or hook can echo the same words elsewhere.
+  if (/(?:^|\n)fatal: refusing to merge unrelated histories$/.test(stderr)) {
+    return validationError(`${cmd} found no commit the two histories share: ${stderr}`, {
+      reason: 'unrelated_histories',
+      stderr,
+    });
+  }
   if (lower.includes('not possible to fast-forward')) {
     return conflict(`${cmd} cannot fast-forward diverged histories: ${stderr}`, {
       reason: 'not_fast_forward',
@@ -962,6 +969,18 @@ export function classifyGitStderr(
   ) {
     return validationError(`${cmd} received an invalid ref or remote name: ${stderr}`, {
       reason: 'invalid_ref_name',
+      stderr,
+    });
+  }
+
+  // A blob or tree where the command needs a commit: ref filters and `...` ranges, then cherry-pick and revert, then blame.
+  if (
+    /^error: object [0-9a-f]+ is a (?:blob|tree), not a commit$/m.test(stderr) ||
+    /^error: .+: can't cherry-pick a (?:blob|tree)$/m.test(stderr) ||
+    /^fatal: non commit /im.test(stderr)
+  ) {
+    return notFound(`${cmd} needs a commit, and the reference names a blob or tree: ${stderr}`, {
+      reason: 'ref_not_found',
       stderr,
     });
   }

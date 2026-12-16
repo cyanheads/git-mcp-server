@@ -254,7 +254,7 @@ export const gitListRefsTool = tool('git_list_refs', {
     {
       reason: 'ref_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'A filter ref (merged, notMerged, contains, or pointsAt) does not resolve.',
+      when: 'A filter ref (merged, notMerged, contains, or pointsAt) does not resolve, or merged, notMerged, or contains names a blob or tree instead of a commit.',
       recovery: 'Check the name with git_list_refs { kind: "branches", scope: "all" }.',
       thrownBy: 'service',
     },

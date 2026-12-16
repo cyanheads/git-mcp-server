@@ -1,8 +1,9 @@
 /**
  * @fileoverview Shared Zod input building blocks for `git-mcp-server` tool
- * definitions: positional, ref, branch/tag, remote, and path validators that
- * enforce leading-dash / leading-plus argument safety without regex
- * lookarounds, integer bounds, and form-client blank-string normalization.
+ * definitions: positional, ref, branch/tag, remote, path, and free-text
+ * validators that enforce leading-dash / leading-plus argument safety and
+ * refuse NUL bytes without regex lookarounds, integer bounds, and form-client
+ * blank-string normalization.
  * @module mcp-server/tools/schemas/input-schemas
  */
 
@@ -57,13 +58,20 @@ export function nonNegativeIntSchema(max?: number) {
   return max !== undefined ? base.max(max) : base;
 }
 
-/** Required non-empty positional string rejecting leading `-` and NUL bytes. */
-export const safePositionalString = z
+/**
+ * Free text (messages, names, patterns, dates) rejecting only NUL bytes, which
+ * neither a process argument nor a commit message can carry. Chain `.trim()`,
+ * `.min()`, and `.max()` as the field needs.
+ */
+export const safeTextSchema = z
   .string()
+  .refine((v) => !v.includes('\0'), 'Value must not contain NUL bytes.');
+
+/** Required non-empty positional string rejecting leading `-` and NUL bytes. */
+export const safePositionalString = safeTextSchema
   .trim()
   .min(1, 'Value must not be empty.')
-  .refine((v) => !v.startsWith('-'), 'Value must not start with "-".')
-  .refine((v) => !v.includes('\0'), 'Value must not contain NUL bytes.');
+  .refine((v) => !v.startsWith('-'), 'Value must not start with "-".');
 
 /** Git ref or revision range rejecting leading `-`, NUL, and ASCII control chars. */
 export const safeRefSchema = z

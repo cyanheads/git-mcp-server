@@ -1095,6 +1095,24 @@ describe('GitRunner and real-git parsers', () => {
       }
     });
 
+    it("maps git's own refusal to merge unrelated histories, and not the same words echoed from an argument or a hook", () => {
+      const refusal = 'fatal: refusing to merge unrelated histories';
+      for (const [stderr, reason] of [
+        [refusal, 'unrelated_histories'],
+        [`warning: something first\n${refusal}`, 'unrelated_histories'],
+        [`fatal: pathspec '${refusal}' did not match any files`, 'pathspec_no_match'],
+        [`fatal: command line, '${refusal}(': parentheses not balanced`, 'invalid_pattern'],
+        [
+          `${refusal}\nNot committing merge; use 'git commit' to complete the merge.`,
+          'hook_rejected',
+        ],
+      ] as const) {
+        expect(classifyGitStderr(stderr, { exitCode: 128 }), stderr).toMatchObject({
+          data: { reason },
+        });
+      }
+    });
+
     it('classifies all 7 invalid_ref_name patterns and both bare_repository patterns without regressing ref_not_found or refExists', () => {
       const invalidRefSamples = [
         ["fatal: 'bad..name' is not a valid branch name", 'branch'],
