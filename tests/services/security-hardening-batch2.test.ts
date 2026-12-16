@@ -468,6 +468,7 @@ describe('Security hardening regressions (Batch 2)', () => {
 
       const err = await assertLocalUrlInsideBaseDir(
         'file://alice:supersecretpass@bad host/repo',
+        createMockContext(),
       ).catch((e) => e);
       expect(err).toBeInstanceOf(Error);
       expect((err as Error).message).not.toContain('supersecretpass');

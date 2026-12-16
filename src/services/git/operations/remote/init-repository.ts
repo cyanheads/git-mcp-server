@@ -11,14 +11,14 @@ import type { Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { conflict, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner } from '../../git-runner.js';
 import { pathExists } from '../../path-exists.js';
 import {
   assertBareTargetOutsideWorkingTrees,
   assertPathInsideBaseDir,
   hasSessionStorage,
+  resolveNewRepositoryPath,
   setSessionWorkingDir,
 } from '../../working-directory.js';
 import { readCurrentBranch } from '../ref-resolution.js';
@@ -58,18 +58,7 @@ export async function initRepository(
 ): Promise<InitRepositoryResult> {
   const initialBranch = input.initialBranch ?? 'main';
   const isBare = input.bare === true;
-  const { baseDir } = getServerConfig();
-  if (!path.isAbsolute(input.path) && baseDir === undefined) {
-    throw validationError(
-      `Init path "${input.path}" must be an absolute path when GIT_BASE_DIR is not configured.`,
-      { reason: 'path_not_absolute', path: input.path },
-    );
-  }
-  // No ctx: its hint (git_set_working_dir) cannot fix an init target, so git_init's declared
-  // outside_base_dir recovery reaches the caller instead.
-  const resolvedTarget = await assertPathInsideBaseDir(
-    baseDir === undefined ? input.path : path.resolve(baseDir, input.path),
-  );
+  const resolvedTarget = await resolveNewRepositoryPath(input.path, 'Init path', ctx);
   if (isBare) await assertBareTargetOutsideWorkingTrees(resolvedTarget);
 
   const targetStat = await statIfPresent(resolvedTarget);
@@ -129,7 +118,7 @@ export async function initRepository(
 
   await runner.exec(initArgs, { isWrite: true }, ctx);
 
-  const root = await assertPathInsideBaseDir(resolvedTarget);
+  const root = await assertPathInsideBaseDir(resolvedTarget, ctx, { declaredRecovery: true });
 
   // Fallback for git 2.24–2.27 (before `--initial-branch` existed) on fresh repos.
   if (!supportsInitialBranchFlag && !reinitialized) {

@@ -21,6 +21,7 @@
         "MCP_AUTH_MODE": "none",
         "NODE_ENV": "production",
         "GIT_BASE_DIR": "${user_config.git_base_dir}",
+        "GIT_BASE_DIR_FROM_ROOTS": "${user_config.git_base_dir_from_roots}",
         "GIT_SIGN_COMMITS": "${user_config.git_sign_commits}",
         "GIT_AUTHOR_NAME": "${user_config.git_author_name}",
         "GIT_AUTHOR_EMAIL": "${user_config.git_author_email}",
@@ -45,6 +46,13 @@
       "type": "string",
       "title": "Git Base Directory",
       "description": "Optional directory path to confine all git operations and paths inside (absolute, or relative to launch directory).",
+      "required": false,
+      "default": ""
+    },
+    "git_base_dir_from_roots": {
+      "type": "string",
+      "title": "Base Directory From Client Roots",
+      "description": "Opt-in (default false). Set 'true' to resolve a relative GIT_BASE_DIR such as '.' against the MCP roots the client sends on each call, instead of the launch directory.",
       "required": false,
       "default": ""
     },

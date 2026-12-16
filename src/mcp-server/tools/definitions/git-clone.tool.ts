@@ -129,7 +129,7 @@ export const gitCloneTool = tool('git_clone', {
     {
       reason: 'path_not_absolute',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A relative destination path was passed while GIT_BASE_DIR is not configured.',
+      when: 'A relative destination path was passed while GIT_BASE_DIR is not configured, or covers several client roots (data.baseDir).',
       recovery: 'Pass an absolute destination path for the clone before retrying.',
       thrownBy: 'service',
     },

@@ -336,7 +336,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 Git-specific:
 
 - **Three-layer argument safety** — schema validation rejects leading `-` (and leading `+` on branch, tag, and remote names) and unsafe URL schemes; per-subcommand flag allow-lists block dangerous flags (`--upload-pack`, `--config`, `--exec`, `--output`); `--end-of-options` and `--` isolate positional values
-- **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes
+- **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes; opt in to `GIT_BASE_DIR_FROM_ROOTS` to take the directories from the client's MCP roots
 - **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs
 - **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, force-pushing tags (bulk or single-tag `force: "always"`), and deleting remote tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
 - **Read-only mode & parallel worktree safety** — `GIT_READ_ONLY=true` exposes only the 9 read tools and disables write tools and `git_wrapup`; writes serialize per working tree with lock-contention retries while reads stay lock-free (`GIT_OPTIONAL_LOCKS=0`), and parallel agents isolate in linked worktrees (`git_worktree add`)
@@ -370,13 +370,14 @@ For other clients, add this to your MCP client configuration file:
 }
 ```
 
-Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git operations to a single directory tree, or `GIT_READ_ONLY=true` for inspection-only sessions. For Docker or a source build, see [Running the server](#running-the-server).
+Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git operations to a single directory tree, `GIT_BASE_DIR=.` with `GIT_BASE_DIR_FROM_ROOTS=true` to confine them to the folders open in a client that sends MCP roots, or `GIT_READ_ONLY=true` for inspection-only sessions. For Docker or a source build, see [Running the server](#running-the-server).
 
 ## Configuration
 
 | Variable | Description | Default |
 |:---|:---|:---|
 | `GIT_BASE_DIR` | Confine all git operations and paths inside this directory tree (symlinks resolved via `realpath`; relative paths resolve against the launch directory at startup). | unset |
+| `GIT_BASE_DIR_FROM_ROOTS` | Opt-in, stdio only. Set `true` to resolve a relative `GIT_BASE_DIR` (such as `.`) against the MCP roots the client sends on each call instead of the launch directory. A client that sends no `file://` root naming a folder has every path refused. | `false` |
 | `GIT_SIGN_COMMITS` | Commit and tag signing policy: unset follows git config (`commit.gpgSign`, `tag.gpgSign`, `tag.forceSignAnnotated`, failure throws `signing_failed`); `true` forces signing with unsigned fallback (`signingWarning`); `false` disables signing. | unset |
 | `GIT_AUTHOR_NAME` | Override git author name. Aliases: `GIT_USERNAME`, `GIT_USER`. Falls back to git config. | git config |
 | `GIT_AUTHOR_EMAIL` | Override git author email. Aliases: `GIT_EMAIL`, `GIT_USER_EMAIL`. Falls back to git config. | git config |

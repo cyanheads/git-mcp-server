@@ -30,6 +30,14 @@
           "isSecret": false
         },
         {
+          "name": "GIT_BASE_DIR_FROM_ROOTS",
+          "description": "Opt-in (default false), stdio only. Set 'true' to resolve a relative GIT_BASE_DIR such as '.' against the MCP roots the client sends on each call, instead of the launch directory.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "false"
+        },
+        {
           "name": "GIT_SIGN_COMMITS",
           "description": "Commit and tag signing policy: unset uses git config; 'true' signs with unsigned fallback; 'false' disables signing.",
           "format": "string",

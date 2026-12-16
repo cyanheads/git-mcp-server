@@ -108,7 +108,7 @@ export const gitInitTool = tool('git_init', {
     {
       reason: 'path_not_absolute',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A relative path was passed while GIT_BASE_DIR is not configured.',
+      when: 'A relative path was passed while GIT_BASE_DIR is not configured, or covers several client roots (data.baseDir).',
       recovery: 'Pass an absolute path for the repository to initialize, then retry.',
       thrownBy: 'service',
     },

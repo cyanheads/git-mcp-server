@@ -52,6 +52,12 @@
       "description": "Optional directory path to confine all git operations and paths inside (absolute, or relative to launch directory).",
       "default": ""
     },
+    "git_base_dir_from_roots": {
+      "type": "string",
+      "title": "Base Directory From Client Roots",
+      "description": "Opt-in (default false). Set 'true' to resolve a relative GIT_BASE_DIR such as '.' against the MCP roots the client sends on each call, instead of the launch directory.",
+      "default": ""
+    },
     "git_sign_commits": {
       "type": "string",
       "title": "Git Sign Commits",
@@ -126,6 +132,7 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "GIT_BASE_DIR": "${user_config.git_base_dir}",
+        "GIT_BASE_DIR_FROM_ROOTS": "${user_config.git_base_dir_from_roots}",
         "GIT_SIGN_COMMITS": "${user_config.git_sign_commits}",
         "GIT_AUTHOR_NAME": "${user_config.git_author_name}",
         "GIT_AUTHOR_EMAIL": "${user_config.git_author_email}",

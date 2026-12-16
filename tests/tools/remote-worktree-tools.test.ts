@@ -520,6 +520,66 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
     const operationInProgressHint =
       'Finish or abort the operation named in data.operation with its tool (git_merge, git_rebase, git_cherry_pick, or git_revert, mode continue or abort), then pull again.';
 
+    it('refuses to merge a remote branch that shares no commit as unrelated_histories, and rebases it', async () => {
+      const { peer } = await setupBareAndPeer();
+      peer.git(['switch', '--orphan', 'island']);
+      await peer.commitFile('island.txt', 'island\n', 'feat: island');
+      peer.git(['push', 'origin', 'island']);
+      const head = repo.git(['rev-parse', 'HEAD']);
+      const input = { path: repo.dir, remote: 'origin', branch: 'island' };
+
+      const merged = await runToolContract(gitPullTool, { ...input, strategy: 'merge' });
+
+      const err = expectErrorReason(merged, 'unrelated_histories');
+      expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(err.data?.recovery).toEqual({ hint: expect.stringContaining('strategy rebase') });
+      expect(repo.git(['rev-parse', 'HEAD'])).toBe(head);
+      expect(repo.git(['status', '--porcelain'])).toBe('');
+
+      const rebased = await runToolContract(gitPullTool, { ...input, strategy: 'rebase' });
+      expect(rebased.isError).not.toBe(true);
+      expect(repo.git(['ls-tree', '--name-only', 'HEAD']).trim().split('\n')).toEqual([
+        'README.md',
+        'island.txt',
+      ]);
+    });
+
+    it('merges across a shallow boundary once git_fetch unshallow brings the shared commit in', async () => {
+      const { bare, peer } = await setupBareAndPeer();
+      peer.git(['switch', '-c', 'side']);
+      await peer.commitFile('side.txt', 'side\n', 'feat: side');
+      peer.git(['switch', 'main']);
+      await peer.commitFile('main.txt', 'main\n', 'feat: main');
+      peer.git(['push', 'origin', 'main', 'side']);
+      const parent = await track(createTempDir('git-mcp-shallow-'));
+      const shallow = path.join(parent.dir, 'shallow');
+      const cloned = await runToolContract(gitCloneTool, {
+        url: `file://${bare.dir}`,
+        path: shallow,
+        depth: 1,
+        setWorkingDir: false,
+      });
+      expect(cloned.isError).not.toBe(true);
+      repo.git(['-C', shallow, 'config', 'user.name', 'Shallow User']);
+      repo.git(['-C', shallow, 'config', 'user.email', 'shallow@example.com']);
+      const pull = () =>
+        runToolContract(gitPullTool, {
+          path: shallow,
+          remote: 'origin',
+          branch: 'side',
+          strategy: 'merge',
+        });
+
+      const err = expectErrorReason(await pull(), 'unrelated_histories');
+      expect(err.data?.recovery).toEqual({ hint: expect.stringContaining('unshallow: true') });
+
+      const fetched = await runToolContract(gitFetchTool, { path: shallow, unshallow: true });
+      expect(fetched.isError).not.toBe(true);
+      const merged = await pull();
+      expect(merged.isError).not.toBe(true);
+      expect(getStructured(merged).result).toBe('merged');
+    });
+
     it('refuses to pull mid-rebase, with its conflicts staged, as operation_in_progress', async () => {
       const { peer } = await setupBareAndPeer();
       await peer.commitFile('conflict.txt', 'peer version\n', 'feat: peer conflict');
@@ -1125,7 +1185,69 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
     );
 
     const invalidRefNameHint =
-      'Pass a plain branch or tag name that satisfies git check-ref-format (no "..", control characters, or ":" refspec separators).';
+      'Pass one plain branch or tag name that satisfies git check-ref-format (no "..", "*", control characters, or ":" refspec separators).';
+
+    it.each([
+      { input: { branch: '*' }, fields: ['branch'] },
+      { input: { branch: 'ma*' }, fields: ['branch'] },
+      { input: { branch: '*', force: 'always' as const }, fields: ['branch'] },
+      { input: { branch: '*', force: 'with-lease' as const }, fields: ['branch'] },
+      {
+        input: { branch: 'ma*', remoteBranch: 'ma*', force: 'always' as const },
+        fields: ['branch', 'remoteBranch'],
+      },
+      { input: { remoteBranch: 'ma*', delete: true }, fields: ['remoteBranch'] },
+      { input: { branch: '*', dryRun: true }, fields: ['branch'] },
+      { input: { branch: '*', setUpstream: true }, fields: ['branch'] },
+      { input: { tag: '*' }, fields: ['tag'] },
+      { input: { tag: 'v*' }, fields: ['tag'] },
+      { input: { tag: 'v*', force: 'always' as const, confirmed: true }, fields: ['tag'] },
+      { input: { tag: 'v*', delete: true }, fields: ['tag'] },
+    ])(
+      'refuses a wildcard in $fields as invalid_ref_name, pushing nothing: $input',
+      async ({ input, fields }) => {
+        const { bare } = await setupBareAndPeer();
+        repo.git(['tag', 'v1.0.0']);
+        repo.git(['push', 'origin', 'refs/tags/v1.0.0']);
+        repo.git(['commit', '--amend', '--allow-empty', '-m', 'rewritten main']);
+        repo.git(['branch', 'side']);
+        repo.git(['tag', '-f', 'v1.0.0']);
+        repo.git(['tag', 'v2.0.0']);
+        const remoteRefs = bare.git(['show-ref']);
+
+        const res = await runToolContract(gitPushTool, {
+          path: repo.dir,
+          remote: 'origin',
+          ...input,
+        });
+
+        const err = expectDeclaredFailure(
+          res,
+          'invalid_ref_name',
+          JsonRpcErrorCode.ValidationError,
+          invalidRefNameHint,
+        );
+        expect(err.data?.fields).toEqual(fields);
+        expect(getText(res.content)).toContain('one branch or tag');
+        expect(bare.git(['show-ref'])).toBe(remoteRefs);
+      },
+    );
+
+    it('still confirms a force-push of a protected branch named in full', async () => {
+      const { bare } = await setupBareAndPeer();
+      repo.git(['commit', '--amend', '--allow-empty', '-m', 'rewritten main']);
+      const remoteRefs = bare.git(['show-ref']);
+
+      const res = await runToolContract(gitPushTool, {
+        path: repo.dir,
+        remote: 'origin',
+        branch: 'main',
+        force: 'always',
+      });
+
+      expectErrorReason(res, 'confirmation_required');
+      expect(bare.git(['show-ref'])).toBe(remoteRefs);
+    });
 
     it.each([
       { label: 'branch with ".."', input: { branch: 'bad..name' } },

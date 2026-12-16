@@ -1,9 +1,10 @@
 /**
  * @fileoverview Server-specific configuration parsed from environment variables
  * via `@cyanheads/mcp-ts-core/config`'s `parseEnvConfig`. Handles `GIT_BASE_DIR`
- * normalization, author/committer alias precedence, startup wrap-up instruction
- * file loading, protected-branch glob matching, and lightweight import-time
- * feature flags for read-only and elicitation modes.
+ * and `GIT_BASE_DIR_FROM_ROOTS` normalization, author/committer alias
+ * precedence, startup wrap-up instruction file loading, protected-branch glob
+ * matching, and lightweight import-time feature flags for read-only and
+ * elicitation modes.
  * @module config/server-config
  */
 
@@ -23,6 +24,7 @@ const LAUNCH_CWD = process.cwd();
 /** Raw environment schema mapped 1:1 to environment variable names. */
 const RawServerConfigSchema = z.object({
   baseDir: z.string().optional(),
+  baseDirFromRoots: z.stringbool().default(false),
   signCommits: z.stringbool().optional(),
   authorName: z.string().optional(),
   authorEmail: z.string().optional(),
@@ -42,6 +44,7 @@ const RawServerConfigSchema = z.object({
 
 const RAW_ENV_MAP = {
   baseDir: 'GIT_BASE_DIR',
+  baseDirFromRoots: 'GIT_BASE_DIR_FROM_ROOTS',
   signCommits: 'GIT_SIGN_COMMITS',
   authorName: 'GIT_AUTHOR_NAME',
   authorEmail: 'GIT_AUTHOR_EMAIL',
@@ -62,11 +65,19 @@ const RAW_ENV_MAP = {
 const ReadOnlyFlagSchema = RawServerConfigSchema.pick({ readOnly: true });
 const ElicitConfirmationFlagSchema = RawServerConfigSchema.pick({ elicitConfirmation: true });
 
+/**
+ * Where `GIT_BASE_DIR` containment comes from: one real path fixed at startup,
+ * or, with `GIT_BASE_DIR_FROM_ROOTS`, a relative path that each request
+ * resolves against its client's MCP roots.
+ */
+export type BaseDirConfig =
+  { kind: 'fixed'; path: string } | { kind: 'client-roots'; relativePath: string };
+
 /** Resolved, validated server configuration for `git-mcp-server`. */
 export interface ServerConfig {
   authorEmail?: string;
   authorName?: string;
-  baseDir?: string;
+  baseDir?: BaseDirConfig;
   committerEmail?: string;
   committerName?: string;
   elicitConfirmation: boolean;
@@ -116,11 +127,37 @@ function resolveRealPathSync(targetPath: string): string {
 }
 
 /**
+ * Builds the containment config from `GIT_BASE_DIR` and `GIT_BASE_DIR_FROM_ROOTS`.
+ *
+ * @throws {McpError} `ConfigurationError` when the option is on and `GIT_BASE_DIR`
+ * is unset or not relative: no client root could take part in resolving it.
+ */
+function resolveBaseDirConfig(
+  baseDir: string | undefined,
+  fromRoots: boolean,
+): BaseDirConfig | undefined {
+  if (!fromRoots) {
+    return baseDir === undefined
+      ? undefined
+      : { kind: 'fixed', path: resolveRealPathSync(baseDir) };
+  }
+  // `C:repos` is not absolute on Windows, but its drive overrides the root it would resolve against.
+  if (baseDir === undefined || path.parse(baseDir).root !== '') {
+    throw configurationError(
+      'GIT_BASE_DIR_FROM_ROOTS resolves GIT_BASE_DIR against the client\'s MCP roots, so GIT_BASE_DIR must be a relative path such as ".".',
+      { variable: 'GIT_BASE_DIR_FROM_ROOTS', ...(baseDir !== undefined ? { baseDir } : {}) },
+    );
+  }
+  return { kind: 'client-roots', relativePath: baseDir };
+}
+
+/**
  * Parses and caches the server configuration. Reads `GIT_WRAPUP_INSTRUCTIONS_PATH`
  * synchronously when configured, failing fast with `ConfigurationError` if the
  * file cannot be read.
  *
- * @throws {McpError} `ConfigurationError` on invalid env vars or unreadable wrap-up file.
+ * @throws {McpError} `ConfigurationError` on invalid env vars, `GIT_BASE_DIR_FROM_ROOTS`
+ * without a relative `GIT_BASE_DIR`, or an unreadable wrap-up file.
  */
 export function initServerConfig(env?: Record<string, string | undefined>): ServerConfig {
   const raw = parseEnvConfig(RawServerConfigSchema, RAW_ENV_MAP, env);
@@ -130,7 +167,7 @@ export function initServerConfig(env?: Record<string, string | undefined>): Serv
   const committerName = raw.committerName ?? raw.usernameAlias ?? raw.userAlias;
   const committerEmail = raw.committerEmail ?? raw.emailAlias ?? raw.userEmailAlias;
 
-  const baseDir = raw.baseDir !== undefined ? resolveRealPathSync(raw.baseDir) : undefined;
+  const baseDir = resolveBaseDirConfig(raw.baseDir, raw.baseDirFromRoots);
 
   let wrapupInstructionsPath: string | undefined;
   let wrapupInstructionsContent: string | undefined;
@@ -291,6 +328,15 @@ export function matchGlobPattern(pattern: string, value: string): boolean {
 }
 
 /**
+ * Folds a branch name the way a case-insensitive filesystem compares the file a
+ * loose ref is stored in. Uppercase first: `toLowerCase()` alone keeps U+017F,
+ * the long s APFS treats as `s`.
+ */
+function foldBranchName(name: string): string {
+  return name.normalize('NFC').toUpperCase().toLowerCase();
+}
+
+/**
  * Checks whether a short branch name matches any configured protected-branch
  * glob pattern (`GIT_PROTECTED_BRANCHES`). Strips a leading `refs/heads/`
  * prefix if present so callers passing either form match consistently.
@@ -303,6 +349,6 @@ export function matchesProtectedBranch(
     ? branchName.slice('refs/heads/'.length)
     : branchName;
   if (shortName.length === 0) return false;
-  const lowerShortName = shortName.toLowerCase();
-  return patterns.some((pattern) => matchGlobPattern(pattern.toLowerCase(), lowerShortName));
+  const foldedName = foldBranchName(shortName);
+  return patterns.some((pattern) => matchGlobPattern(foldBranchName(pattern), foldedName));
 }

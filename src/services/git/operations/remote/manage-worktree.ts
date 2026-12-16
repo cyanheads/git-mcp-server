@@ -97,15 +97,27 @@ async function findLinkedWorktree(
   return target;
 }
 
+/**
+ * Resolves a worktree path (relative to `from`) to its real path inside
+ * `GIT_BASE_DIR`, leaving the hint to git_worktree's declared recovery.
+ */
+function assertWorktreePathContained(
+  from: string,
+  worktreePath: string | undefined,
+  ctx: Context,
+): Promise<string> {
+  return assertPathInsideBaseDir(path.resolve(from, worktreePath ?? ''), ctx, {
+    declaredRecovery: true,
+  });
+}
+
 /** Adds a linked worktree, mapping git's refusals to typed errors. */
 async function addWorktree(
   root: string,
   input: ManageWorktreeInput,
   ctx: Context,
 ): Promise<ManageWorktreeResult> {
-  // Worktree containment checks pass no ctx: its hint (git_set_working_dir) cannot fix a worktree
-  // path, so git_worktree's declared outside_base_dir recovery reaches the caller instead.
-  const worktreePath = await assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? ''));
+  const worktreePath = await assertWorktreePathContained(root, input.worktreePath, ctx);
   if (await pathExists(worktreePath)) {
     throw conflict(`Worktree destination "${worktreePath}" already exists.`, {
       reason: 'path_exists',
@@ -193,7 +205,7 @@ async function removeWorktree(
   const runner = getGitRunner();
   const target = await findLinkedWorktree(
     root,
-    await assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? '')),
+    await assertWorktreePathContained(root, input.worktreePath, ctx),
     ctx,
   );
 
@@ -205,8 +217,10 @@ async function removeWorktree(
       { cwd: target.path, isWrite: false },
       ctx,
     );
-    const gitDir = await assertPathInsideBaseDir(
-      path.resolve(target.path, gitDirRes.stdout.replace(/\r?\n$/, '')),
+    const gitDir = await assertWorktreePathContained(
+      target.path,
+      gitDirRes.stdout.replace(/\r?\n$/, ''),
+      ctx,
     );
 
     const [status, untrackedRes] = await Promise.all([
@@ -288,8 +302,8 @@ async function moveWorktree(
   ctx: Context,
 ): Promise<ManageWorktreeResult> {
   const [worktreePath, newPath] = await Promise.all([
-    assertPathInsideBaseDir(path.resolve(root, input.worktreePath ?? '')),
-    assertPathInsideBaseDir(path.resolve(root, input.newPath ?? '')),
+    assertWorktreePathContained(root, input.worktreePath, ctx),
+    assertWorktreePathContained(root, input.newPath, ctx),
   ]);
   const target = await findLinkedWorktree(root, worktreePath, ctx);
 

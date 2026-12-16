@@ -144,9 +144,9 @@ export const gitPushTool = tool('git_push', {
     {
       reason: 'invalid_ref_name',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'branch, remoteBranch, or tag violates git ref-format rules or contains a refspec separator.',
+      when: 'branch, remoteBranch, or tag violates git ref-format rules, or contains "*" or a refspec separator.',
       recovery:
-        'Pass a plain branch or tag name that satisfies git check-ref-format (no "..", control characters, or ":" refspec separators).',
+        'Pass one plain branch or tag name that satisfies git check-ref-format (no "..", "*", control characters, or ":" refspec separators).',
       thrownBy: 'service',
     },
     {

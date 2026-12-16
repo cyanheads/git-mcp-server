@@ -7,6 +7,7 @@
     },
     "env_vars": [
       "GIT_BASE_DIR",
+      "GIT_BASE_DIR_FROM_ROOTS",
       "GIT_SIGN_COMMITS",
       "GIT_AUTHOR_NAME",
       "GIT_AUTHOR_EMAIL",

@@ -8,6 +8,7 @@
  * @module services/git/operations/remote/remote-url-containment
  */
 
+import type { Context } from '@cyanheads/mcp-ts-core';
 import { notFound } from '@cyanheads/mcp-ts-core/errors';
 import { assertLocalUrlInsideBaseDir, assertLocalUrlNotEmbedded } from '../../working-directory.js';
 import type { RemoteConfig } from '../remote-config.js';
@@ -25,6 +26,7 @@ export async function assertRemotesContained(
   root: string,
   remoteConfig: RemoteConfig,
   remoteNames: readonly string[],
+  ctx: Context,
 ): Promise<void> {
   for (const name of remoteNames) {
     if (!remoteConfig.remotes.some((r) => r.name === name)) {
@@ -72,7 +74,7 @@ export async function assertRemotesContained(
         .map(({ base, prefix }) => `${base}${url.slice(prefix.length)}`),
     ];
     for (const effectiveUrl of effectiveUrls) {
-      await assertLocalUrlInsideBaseDir(effectiveUrl, root);
+      await assertLocalUrlInsideBaseDir(effectiveUrl, ctx, root);
       await assertLocalUrlNotEmbedded(effectiveUrl, root);
     }
   }

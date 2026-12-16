@@ -8,10 +8,8 @@
  */
 
 import fs from 'node:fs/promises';
-import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getServerConfig } from '@/config/server-config.js';
+import { conflict, notFound } from '@cyanheads/mcp-ts-core/errors';
 import { classifyGitStderr, getGitRunner, redactCredentials } from '../../git-runner.js';
 import type { RepoSnapshot } from '../../types.js';
 import {
@@ -20,6 +18,7 @@ import {
   assertLocalUrlNotEmbedded,
   assertPathInsideBaseDir,
   hasSessionStorage,
+  resolveNewRepositoryPath,
   setSessionWorkingDir,
 } from '../../working-directory.js';
 import { getHeadSha, readCurrentBranch } from '../ref-resolution.js';
@@ -62,21 +61,10 @@ export async function cloneRepository(
   input: CloneRepositoryInput,
   ctx: Context,
 ): Promise<CloneRepositoryResult> {
-  await assertLocalUrlInsideBaseDir(input.url);
+  await assertLocalUrlInsideBaseDir(input.url, ctx);
   await assertLocalUrlNotEmbedded(input.url);
 
-  const { baseDir } = getServerConfig();
-  if (!path.isAbsolute(input.path) && baseDir === undefined) {
-    throw validationError(
-      `Clone destination "${input.path}" must be an absolute path when GIT_BASE_DIR is not configured.`,
-      { reason: 'path_not_absolute', path: input.path },
-    );
-  }
-  // No ctx: its hint (git_set_working_dir) cannot fix a destination, so git_clone's declared
-  // outside_base_dir recovery reaches the caller instead.
-  const destination = await assertPathInsideBaseDir(
-    baseDir === undefined ? input.path : path.resolve(baseDir, input.path),
-  );
+  const destination = await resolveNewRepositoryPath(input.path, 'Clone destination', ctx);
 
   const existing = await fs.stat(destination).catch((error: NodeJS.ErrnoException) => {
     if (error.code === 'ENOENT') return null;
@@ -138,7 +126,7 @@ export async function cloneRepository(
     throw classifyGitStderr(res.stderr, { command: 'clone', exitCode: res.exitCode });
   }
 
-  const root = await assertPathInsideBaseDir(destination);
+  const root = await assertPathInsideBaseDir(destination, ctx, { declaredRecovery: true });
 
   const [head, branch, remotes, recentCommits] = await Promise.all([
     getHeadSha(root, ctx),

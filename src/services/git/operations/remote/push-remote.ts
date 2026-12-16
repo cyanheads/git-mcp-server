@@ -59,10 +59,10 @@ export interface PushRemoteResult {
 /**
  * Publishes local refs, sets upstream tracking, pushes tags (bulk or a single
  * named tag), or deletes a remote branch or tag. Rejects incompatible option
- * combinations up front, verifies the target remote is configured, gates
- * force-push and delete of a `GIT_PROTECTED_BRANCHES` branch, forced tag
- * pushes, and remote tag deletion on `requireDestructiveConfirmation`, builds
- * refspecs server-side, and classifies `git push --porcelain` rejections.
+ * combinations and wildcard names up front, verifies the target remote is
+ * configured, gates force-push and delete of a `GIT_PROTECTED_BRANCHES` branch,
+ * forced tag pushes, and remote tag deletion on `requireDestructiveConfirmation`,
+ * builds refspecs server-side, and classifies `git push --porcelain` rejections.
  */
 export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<PushRemoteResult> {
   const forceMode: PushForceMode = input.force ?? 'none';
@@ -98,6 +98,17 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
     }
   }
 
+  // In a refspec `*` is a pattern: one push could move every branch or tag past the protected-branch check below.
+  const wildcardFields = (['branch', 'remoteBranch', 'tag'] as const).filter((field) =>
+    input[field]?.includes('*'),
+  );
+  if (wildcardFields.length > 0) {
+    throw validationError(
+      `git_push publishes one branch or tag per call, so ${wildcardFields.join(' and ')} cannot contain "*". Push each branch by name; tags: "all" publishes every local tag.`,
+      { reason: 'invalid_ref_name', fields: wildcardFields },
+    );
+  }
+
   const repo = await resolveRepository(ctx, input.path);
   ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
@@ -124,7 +135,7 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
       );
     }
 
-    await assertRemotesContained(repo.root, remoteConfig, [targetRemote]);
+    await assertRemotesContained(repo.root, remoteConfig, [targetRemote], ctx);
 
     const localBranch = targetTag === undefined ? upstreamLookupBranch : undefined;
     const targetRemoteBranch =

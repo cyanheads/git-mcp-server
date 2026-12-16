@@ -120,7 +120,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       );
     }
 
-    await assertRemotesContained(repo.root, remoteConfig, [targetRemote]);
+    await assertRemotesContained(repo.root, remoteConfig, [targetRemote], ctx);
 
     const previousHead = await getHeadSha(repo.root, ctx);
     const trackingRef = `refs/remotes/${targetRemote}/${targetBranch}`;

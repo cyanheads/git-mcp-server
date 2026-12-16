@@ -10,13 +10,22 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { AnyToolDefinition, Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  expectInputRequired,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getLaunchCwd, initServerConfig, resetServerConfig } from '@/config/server-config.js';
+import { gitFetchTool } from '@/mcp-server/tools/definitions/git-fetch.tool.js';
+import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
+import { gitWorktreeTool } from '@/mcp-server/tools/definitions/git-worktree.tool.js';
 import { initGitRunner, resetGitRunner } from '@/services/git/git-runner.js';
 import { cloneRepository } from '@/services/git/operations/remote/clone-repository.js';
 import { fetchRemote } from '@/services/git/operations/remote/fetch-remote.js';
+import { initRepository } from '@/services/git/operations/remote/init-repository.js';
 import { manageRemote } from '@/services/git/operations/remote/manage-remote.js';
 import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
 import {
@@ -270,6 +279,24 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
     });
   });
 
+  it('step 3 (client-root): skips a root URI with no path or with a raw ? or #', async () => {
+    initWorkingDirectory({ mcpTransportType: 'http', mcpStatefulSessionStaleTimeoutMs: 60_000 });
+    const repo = await makeRepo();
+    const { href } = pathToFileURL(repo.dir);
+    const withRoot = (uri: string) =>
+      createMockContext({
+        clientCapabilities: { roots: {} },
+        inputResponses: { roots: { roots: [{ uri }] } },
+      });
+
+    expect((await resolveRepository(withRoot(href))).root).toBe(repo.dir);
+    for (const uri of ['file://', 'file://localhost', `${href}?x`, `${href}#x`, `${href}/#x`]) {
+      await expect(resolveRepository(withRoot(uri))).rejects.toMatchObject({
+        data: { reason: 'no_working_directory' },
+      });
+    }
+  });
+
   describe('tryResolveRepository', () => {
     it('returns null when no repository resolves and propagates ambiguity and cancellation', async () => {
       initWorkingDirectory({ mcpTransportType: 'http', mcpStatefulSessionStaleTimeoutMs: 60_000 });
@@ -378,12 +405,13 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
     it('resolves a relative GIT_BASE_DIR once against launch cwd', async () => {
       const expected = await fs.realpath(path.resolve(getLaunchCwd(), 'src'));
       const cfg = initServerConfig({ GIT_BASE_DIR: './src' });
-      expect(cfg.baseDir).toBe(expected);
+      expect(cfg.baseDir).toEqual({ kind: 'fixed', path: expected });
 
       // Paths inside launch-cwd/src pass; sibling paths fail.
-      const inside = await assertPathInsideBaseDir(path.join(expected, 'index.ts'));
+      const ctx = createMockContext();
+      const inside = await assertPathInsideBaseDir(path.join(expected, 'index.ts'), ctx);
       expect(inside).toBe(path.join(expected, 'index.ts'));
-      await expect(assertPathInsideBaseDir(os.tmpdir())).rejects.toMatchObject({
+      await expect(assertPathInsideBaseDir(os.tmpdir(), ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
       });
@@ -395,22 +423,23 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
       const outsideRepo = await makeRepo({ prefix: 'outside-url-' });
 
       initServerConfig({ GIT_BASE_DIR: baseDir });
+      const ctx = createMockContext();
 
       // Local outside paths and file:// URLs must be rejected.
       await expect(
-        assertLocalUrlInsideBaseDir(pathToFileURL(outsideRepo.dir).href),
+        assertLocalUrlInsideBaseDir(pathToFileURL(outsideRepo.dir).href, ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
       });
-      await expect(assertLocalUrlInsideBaseDir(outsideRepo.dir)).rejects.toMatchObject({
+      await expect(assertLocalUrlInsideBaseDir(outsideRepo.dir, ctx)).rejects.toMatchObject({
         code: JsonRpcErrorCode.Forbidden,
         data: { reason: 'outside_base_dir' },
       });
 
       // A file:// URL naming another host has no local path to check.
       await expect(
-        assertLocalUrlInsideBaseDir(`file://otherhost${insideRepo.dir}`),
+        assertLocalUrlInsideBaseDir(`file://otherhost${insideRepo.dir}`, ctx),
       ).rejects.toMatchObject({
         code: JsonRpcErrorCode.ValidationError,
         data: { reason: 'invalid_url' },
@@ -418,14 +447,14 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
 
       // Local inside paths/file:// URLs and network URLs pass.
       await expect(
-        assertLocalUrlInsideBaseDir(pathToFileURL(insideRepo.dir).href),
+        assertLocalUrlInsideBaseDir(pathToFileURL(insideRepo.dir).href, ctx),
       ).resolves.toBeUndefined();
-      await expect(assertLocalUrlInsideBaseDir(insideRepo.dir)).resolves.toBeUndefined();
+      await expect(assertLocalUrlInsideBaseDir(insideRepo.dir, ctx)).resolves.toBeUndefined();
       await expect(
-        assertLocalUrlInsideBaseDir('https://github.com/cyanheads/git-mcp-server.git'),
+        assertLocalUrlInsideBaseDir('https://github.com/cyanheads/git-mcp-server.git', ctx),
       ).resolves.toBeUndefined();
       await expect(
-        assertLocalUrlInsideBaseDir('git@github.com:cyanheads/git-mcp-server.git'),
+        assertLocalUrlInsideBaseDir('git@github.com:cyanheads/git-mcp-server.git', ctx),
       ).resolves.toBeUndefined();
     });
 
@@ -637,21 +666,55 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
         );
       });
 
+      it('accepts a URL naming GIT_BASE_DIR itself, unless a suffixed sibling outside exists', async () => {
+        const parent = await makeDir('git-mcp-base-self-');
+        const repo = await makeRepo({ parentDir: parent, prefix: 'base-' });
+        const ctx = createMockContext();
+        initServerConfig({ GIT_BASE_DIR: repo.dir });
+        const urls = [repo.dir, `${repo.dir}/`, pathToFileURL(repo.dir).href];
+
+        for (const url of urls) {
+          await expect(assertLocalUrlInsideBaseDir(url, ctx)).resolves.toBeUndefined();
+        }
+        expect((await clone(repo.dir, 'copy')).root).toBe(path.join(repo.dir, 'copy'));
+        // A path that does not exist is still refused when it is the one the URL names.
+        await expect(
+          assertLocalUrlInsideBaseDir(path.join(parent, 'missing'), ctx),
+        ).rejects.toMatchObject(forbidden);
+
+        // git tries `<path>.git` and `<path>.bundle` beside the base; a dangling link may resolve later.
+        for (const [suffix, create] of [
+          ['.git', (p: string) => fs.mkdir(p)],
+          ['.bundle', (p: string) => fs.writeFile(p, '')],
+          ['.git', (p: string) => fs.symlink(path.join(parent, 'gone'), p)],
+        ] as const) {
+          const sibling = `${repo.dir}${suffix}`;
+          await create(sibling);
+          for (const url of urls) {
+            await expect(assertLocalUrlInsideBaseDir(url, ctx)).rejects.toMatchObject(forbidden);
+          }
+          await fs.rm(sibling, { recursive: true });
+        }
+      });
+
       it('refuses configured local remote URLs git reads as a bracketed host or a home directory', async () => {
         const baseDir = await makeDir('git-mcp-base-urlforms-');
         const repo = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+        const ctx = createMockContext();
         initServerConfig({ GIT_BASE_DIR: baseDir });
 
         // Relative URLs reach these checks only from remote config set outside the server.
         for (const url of ['~/repo.git', '~root/repo.git', '[x]/repo.git', `${baseDir}/a@[b]/c`]) {
-          await expect(assertLocalUrlInsideBaseDir(url, repo.dir)).rejects.toMatchObject(
+          await expect(assertLocalUrlInsideBaseDir(url, ctx, repo.dir)).rejects.toMatchObject(
             invalidUrl,
           );
         }
         for (const url of [`file://${baseDir}/a%00b`, `file://${baseDir}/%zz`]) {
-          await expect(assertLocalUrlInsideBaseDir(url)).rejects.toMatchObject(invalidUrl);
+          await expect(assertLocalUrlInsideBaseDir(url, ctx)).rejects.toMatchObject(invalidUrl);
         }
-        await expect(assertLocalUrlInsideBaseDir('../sibling', repo.dir)).resolves.toBeUndefined();
+        await expect(
+          assertLocalUrlInsideBaseDir('../sibling', ctx, repo.dir),
+        ).resolves.toBeUndefined();
       });
 
       it('reads a gitfile target as git does, ending at a NUL byte', async () => {
@@ -663,10 +726,382 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
           path.join(baseDir, 'nul-pointer'),
           `gitdir: ${outsideGitDir}\0/${climb}${baseDir.slice(1)}/x\n`,
         );
-        await expect(assertLocalUrlInsideBaseDir(`${baseDir}/nul-pointer`)).rejects.toMatchObject(
-          forbidden,
-        );
+        await expect(
+          assertLocalUrlInsideBaseDir(`${baseDir}/nul-pointer`, createMockContext()),
+        ).rejects.toMatchObject(forbidden);
       });
+    });
+  });
+
+  describe('GIT_BASE_DIR_FROM_ROOTS resolves GIT_BASE_DIR against client roots', () => {
+    const stdio = {
+      mcpTransportType: 'stdio',
+      mcpStatefulSessionStaleTimeoutMs: 60_000,
+    } as const;
+    const http = { ...stdio, mcpTransportType: 'http' } as const;
+    const forbidden = { code: JsonRpcErrorCode.Forbidden, data: { reason: 'outside_base_dir' } };
+
+    /** Turns the option on over stdio, with `GIT_BASE_DIR` set to `baseDir`. */
+    function enable(baseDir = '.') {
+      initServerConfig({ GIT_BASE_DIR: baseDir, GIT_BASE_DIR_FROM_ROOTS: 'true' });
+      initWorkingDirectory(stdio);
+    }
+
+    /** Context options of a client that answered `roots/list` with `uris`. */
+    function answered(uris: readonly string[]) {
+      return {
+        clientCapabilities: { roots: {} },
+        inputResponses: { roots: { roots: uris.map((uri) => ({ uri })) } },
+      };
+    }
+
+    function withRoots(...dirs: string[]) {
+      return createMockContext(answered(dirs.map((dir) => pathToFileURL(dir).href)));
+    }
+
+    /** Clients that give the server no directory to resolve against. */
+    const rootless = [
+      ['declares no roots capability', {}],
+      ['returns an empty roots list', answered([])],
+      [
+        'returns no usable file:// root',
+        answered(['https://example.com/repo', 'file://otherhost/srv/%zz']),
+      ],
+      // A URL reader takes both for the filesystem root, which would allow every path.
+      ['returns file:// roots with no path', answered(['file://', 'file://localhost'])],
+      ['returns file:// roots with a raw ? or #', answered(['file:///?x', 'file:///#x'])],
+    ] as const;
+
+    it('fails at startup unless GIT_BASE_DIR is a relative path', async () => {
+      for (const baseDir of [undefined, '', '/srv/repos', os.tmpdir()]) {
+        expect(() =>
+          initServerConfig({ GIT_BASE_DIR: baseDir, GIT_BASE_DIR_FROM_ROOTS: 'true' }),
+        ).toThrow(
+          expect.objectContaining({
+            code: JsonRpcErrorCode.ConfigurationError,
+            message: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS'),
+          }),
+        );
+      }
+
+      expect(
+        initServerConfig({ GIT_BASE_DIR: '../repos', GIT_BASE_DIR_FROM_ROOTS: 'true' }).baseDir,
+      ).toEqual({ kind: 'client-roots', relativePath: '../repos' });
+
+      // Off or blank: GIT_BASE_DIR keeps resolving against the launch directory.
+      const launchSrc = await fs.realpath(path.resolve(getLaunchCwd(), 'src'));
+      for (const flag of ['false', '', undefined]) {
+        expect(
+          initServerConfig({ GIT_BASE_DIR: './src', GIT_BASE_DIR_FROM_ROOTS: flag }).baseDir,
+        ).toEqual({ kind: 'fixed', path: launchSrc });
+        expect(initServerConfig({ GIT_BASE_DIR_FROM_ROOTS: flag }).baseDir).toBeUndefined();
+      }
+    });
+
+    it('fails at startup over HTTP, where the remote caller would choose its own boundary', () => {
+      initServerConfig({ GIT_BASE_DIR: '.', GIT_BASE_DIR_FROM_ROOTS: 'true' });
+      expect(() => initWorkingDirectory(http)).toThrow(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS'),
+        }),
+      );
+      expect(() => initWorkingDirectory(stdio)).not.toThrow();
+
+      initServerConfig({ GIT_BASE_DIR: '.' });
+      expect(() => initWorkingDirectory(http)).not.toThrow();
+    });
+
+    it('asks for roots before judging an explicit path, then confines the call to them', async () => {
+      const inside = await makeRepo();
+      const outside = await makeRepo();
+      enable();
+
+      const asked = await expectInputRequired(() =>
+        resolveRepository(createMockContext({ clientCapabilities: { roots: {} } }), inside.dir),
+      );
+      expect(asked.inputRequests?.roots?.method).toBe('roots/list');
+
+      const resolved = await resolveRepository(withRoots(inside.dir), inside.dir);
+      expect(resolved).toMatchObject({ root: inside.dir, source: 'argument' });
+      // The same root also supplies the repository when no path is passed.
+      expect(await resolveRepository(withRoots(inside.dir))).toMatchObject({
+        root: inside.dir,
+        source: 'client-root',
+      });
+
+      await expect(resolveRepository(withRoots(inside.dir), outside.dir)).rejects.toMatchObject({
+        ...forbidden,
+        data: {
+          reason: 'outside_base_dir',
+          baseDir: inside.dir,
+          recovery: { hint: expect.stringContaining(inside.dir) },
+        },
+      });
+    });
+
+    it.each(rootless)('refuses every path when the client %s', async (_case, context) => {
+      const repo = await makeRepo();
+      enable();
+
+      const error = await resolveRepository(createMockContext(context), repo.dir).then(
+        () => undefined,
+        (reason: unknown) => reason as { data: Record<string, unknown>; message: string },
+      );
+      expect(error).toMatchObject({
+        ...forbidden,
+        message: expect.stringMatching(/GIT_BASE_DIR_FROM_ROOTS.*file:\/\/ root/),
+        data: { recovery: { hint: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS') } },
+      });
+      expect(error?.data).not.toHaveProperty('baseDir');
+      await expect(
+        tryResolveRepository(createMockContext(context), repo.dir),
+      ).rejects.toMatchObject(forbidden);
+
+      // The launch directory is a repository, and is refused like any other path.
+      await expect(resolveRepository(createMockContext(context))).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS'),
+        data: {
+          reason: 'no_working_directory',
+          recovery: { hint: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS') },
+        },
+      });
+      expect(await tryResolveRepository(createMockContext(context))).toBeNull();
+    });
+
+    it('accepts a path inside any of several roots and lists them all on a refusal', async () => {
+      const [first, second, outside] = [await makeRepo(), await makeRepo(), await makeRepo()];
+      enable();
+
+      for (const repo of [first, second]) {
+        const resolved = await resolveRepository(withRoots(first.dir, second.dir), repo.dir);
+        expect(resolved.root).toBe(repo.dir);
+      }
+      await expect(
+        resolveRepository(withRoots(first.dir, second.dir), outside.dir),
+      ).rejects.toMatchObject({
+        ...forbidden,
+        data: {
+          baseDir: [first.dir, second.dir],
+          recovery: { hint: expect.stringContaining('data.baseDir') },
+        },
+      });
+    });
+
+    it('resolves .. and a subdirectory against each root', async () => {
+      const workspace = await makeDir('git-mcp-ws-');
+      const app = await makeRepo({ parentDir: workspace, prefix: 'app-' });
+      const sibling = await makeRepo({ parentDir: workspace, prefix: 'sibling-' });
+      const outside = await makeRepo();
+
+      enable('..');
+      expect((await resolveRepository(withRoots(app.dir), sibling.dir)).root).toBe(sibling.dir);
+      await expect(resolveRepository(withRoots(app.dir), outside.dir)).rejects.toMatchObject({
+        ...forbidden,
+        data: { baseDir: workspace },
+      });
+
+      await fs.mkdir(path.join(workspace, 'nested'));
+      const nested = await makeRepo({ parentDir: path.join(workspace, 'nested') });
+      enable('./nested');
+      expect((await resolveRepository(withRoots(workspace), nested.dir)).root).toBe(nested.dir);
+      await expect(resolveRepository(withRoots(workspace), app.dir)).rejects.toMatchObject({
+        ...forbidden,
+        data: { baseDir: path.join(workspace, 'nested') },
+      });
+    });
+
+    it('follows a symlinked root and refuses a symlink that leaves it', async () => {
+      const workspace = await makeDir('git-mcp-ws-real-');
+      const links = await makeDir('git-mcp-ws-links-');
+      const repo = await makeRepo({ parentDir: workspace });
+      const outside = await makeRepo();
+      const rootLink = path.join(links, 'workspace');
+      await fs.symlink(workspace, rootLink);
+      await fs.symlink(outside.dir, path.join(workspace, 'escape'));
+      enable();
+
+      expect((await resolveRepository(withRoots(rootLink), repo.dir)).root).toBe(repo.dir);
+      await expect(
+        resolveRepository(withRoots(rootLink), path.join(workspace, 'escape')),
+      ).rejects.toMatchObject({ ...forbidden, data: { baseDir: workspace } });
+      await expect(
+        assertRepoFilePathsInsideBaseDir(repo.dir, ['../escape/x'], withRoots(rootLink)),
+      ).rejects.toMatchObject(forbidden);
+    });
+
+    it('reads a root URI as one folder, and skips one whose raw ? or # hides part of the path', async () => {
+      const workspace = await makeDir('git-mcp-root-uri-');
+      for (const name of ['#app', 'why?']) await fs.mkdir(path.join(workspace, name));
+      const hash = await makeRepo({ parentDir: path.join(workspace, '#app') });
+      const query = await makeRepo({ parentDir: path.join(workspace, 'why?') });
+      const sibling = await makeRepo({ parentDir: workspace });
+      enable();
+
+      for (const [name, repo] of [
+        ['#app', hash],
+        ['why?', query],
+      ] as const) {
+        const { href } = pathToFileURL(path.join(workspace, name));
+        const encoded = () => createMockContext(answered([href]));
+        expect((await resolveRepository(encoded(), repo.dir)).root).toBe(repo.dir);
+        await expect(resolveRepository(encoded(), sibling.dir)).rejects.toMatchObject(forbidden);
+
+        // Written raw, the same folder would read as the workspace that holds it.
+        const raw = `${pathToFileURL(workspace).href}/${name}`;
+        for (const dir of [repo.dir, sibling.dir]) {
+          const refused = resolveRepository(createMockContext(answered([raw])), dir);
+          await expect(refused).rejects.toMatchObject({
+            ...forbidden,
+            data: { recovery: { hint: expect.stringContaining('%23') } },
+          });
+          // A usable root beside it still counts, and only that one.
+          const mixed = createMockContext(answered([raw, href]));
+          if (dir === repo.dir) expect((await resolveRepository(mixed, dir)).root).toBe(dir);
+          else await expect(resolveRepository(mixed, dir)).rejects.toMatchObject(forbidden);
+        }
+      }
+
+      // The filesystem root named outright is the client's choice.
+      const everything = createMockContext(
+        answered([pathToFileURL(path.parse(sibling.dir).root).href]),
+      );
+      expect((await resolveRepository(everything, sibling.dir)).root).toBe(sibling.dir);
+    });
+
+    it('honors every root for an explicit path, however many the client sends', async () => {
+      const parent = await makeDir('git-mcp-many-roots-');
+      const repo = await makeRepo();
+      const roots = Array.from({ length: 54 }, (_, i) => path.join(parent, `r${i}`));
+      enable();
+
+      const resolved = await resolveRepository(withRoots(...roots, repo.dir), repo.dir);
+      expect(resolved.root).toBe(repo.dir);
+    });
+
+    it('judges each call by the roots that call sends', async () => {
+      const [first, second] = [await makeRepo(), await makeRepo()];
+      enable();
+
+      const firstCall = withRoots(first.dir);
+      await setSessionWorkingDir(firstCall, (await resolveRepository(firstCall, first.dir)).root);
+      expect((await resolveRepository(withRoots(first.dir))).source).toBe('session');
+      await expect(resolveRepository(withRoots(second.dir))).rejects.toMatchObject({
+        ...forbidden,
+        data: { baseDir: second.dir },
+      });
+    });
+
+    it('checks a local URL against the roots and asks for none to pass a network URL', async () => {
+      const [inside, outside] = [await makeRepo(), await makeRepo()];
+      enable();
+      const unanswered = () => createMockContext({ clientCapabilities: { roots: {} } });
+
+      for (const url of ['https://example.com/org/repo.git', 'git@example.com:org/repo.git']) {
+        await expect(assertLocalUrlInsideBaseDir(url, unanswered())).resolves.toBeUndefined();
+      }
+      for (const url of [inside.dir, pathToFileURL(inside.dir).href]) {
+        await expectInputRequired(() => assertLocalUrlInsideBaseDir(url, unanswered()));
+        await expect(
+          assertLocalUrlInsideBaseDir(url, withRoots(inside.dir)),
+        ).resolves.toBeUndefined();
+      }
+      await expect(
+        assertLocalUrlInsideBaseDir(outside.dir, withRoots(inside.dir)),
+      ).rejects.toMatchObject({ ...forbidden, data: { baseDir: inside.dir } });
+      await expect(
+        assertLocalUrlInsideBaseDir(inside.dir, createMockContext()),
+      ).rejects.toMatchObject({
+        ...forbidden,
+        data: { recovery: { hint: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS') } },
+      });
+    });
+
+    it('git_clone and git_init place a relative path under a single root only', async () => {
+      const workspace = await makeDir('git-mcp-ws-create-');
+      const other = await makeDir('git-mcp-ws-other-');
+      const source = await makeRepo({ parentDir: workspace, prefix: 'source-' });
+      const before = (await fs.readdir(workspace)).length;
+      enable();
+
+      const create = (tool: 'clone' | 'init', target: string, ctx: Context) =>
+        tool === 'clone'
+          ? cloneRepository({ url: source.dir, path: target, setWorkingDir: false }, ctx)
+          : initRepository({ path: target, setWorkingDir: false }, ctx);
+
+      for (const tool of ['clone', 'init'] as const) {
+        await expect(
+          create(tool, `${tool}-several`, withRoots(workspace, other)),
+        ).rejects.toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'path_not_absolute', baseDir: [workspace, other] },
+        });
+        await expect(create(tool, `${tool}-none`, withRoots())).rejects.toMatchObject({
+          ...forbidden,
+          data: { recovery: { hint: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS') } },
+        });
+        await expect(create(tool, `../${tool}-above`, withRoots(workspace))).rejects.toMatchObject({
+          ...forbidden,
+          data: { baseDir: workspace },
+        });
+      }
+      expect(await fs.readdir(workspace)).toHaveLength(before);
+      expect(await fs.readdir(other)).toEqual([]);
+
+      for (const tool of ['clone', 'init'] as const) {
+        const made = await create(tool, `${tool}-one`, withRoots(workspace));
+        expect(made.root).toBe(path.join(workspace, `${tool}-one`));
+        // An absolute path names its root, so several roots are no obstacle.
+        const absolute = path.join(other, `${tool}-absolute`);
+        expect((await create(tool, absolute, withRoots(workspace, other))).root).toBe(absolute);
+      }
+    });
+
+    it('answers through the tools with the declared recovery, or the missing-roots one', async () => {
+      const repo = await makeRepo();
+      const outside = await makeRepo({ bare: true });
+      repo.git(['remote', 'add', 'origin', outside.dir]);
+      enable();
+
+      const cases = [
+        {
+          tool: gitWorktreeTool,
+          input: { path: repo.dir, mode: 'add', worktreePath: `${outside.dir}-wt`, branch: 'wt' },
+          hint: 'Use paths inside GIT_BASE_DIR shown in data.baseDir.',
+        },
+        {
+          tool: gitRemoteTool,
+          input: { path: repo.dir, mode: 'add', name: 'extra', url: outside.dir },
+          hint: 'Use a path or local URL inside GIT_BASE_DIR shown in data.baseDir.',
+        },
+        {
+          tool: gitFetchTool,
+          input: { path: repo.dir, remote: 'origin' },
+          hint: 'Use a repository inside GIT_BASE_DIR (data.baseDir); a remote whose local URL resolves outside it cannot be fetched, so fetch another remote.',
+        },
+      ];
+      for (const { tool, input, hint } of cases) {
+        const context = answered([pathToFileURL(repo.dir).href]);
+        const refused = await runToolContract(tool as AnyToolDefinition, input, { context });
+        expect(refused.structuredContent).toMatchObject({
+          error: {
+            ...forbidden,
+            data: { reason: 'outside_base_dir', baseDir: repo.dir, recovery: { hint } },
+          },
+        });
+
+        const noRoots = await runToolContract(tool as AnyToolDefinition, input, { context: {} });
+        expect(noRoots.structuredContent).toMatchObject({
+          error: {
+            ...forbidden,
+            data: { recovery: { hint: expect.stringContaining('GIT_BASE_DIR_FROM_ROOTS') } },
+          },
+        });
+        expect(JSON.stringify(noRoots.content)).toContain('GIT_BASE_DIR_FROM_ROOTS');
+      }
+      await expect(fs.stat(`${outside.dir}-wt`)).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(repo.git(['remote']).trim()).toBe('origin');
     });
   });
 });

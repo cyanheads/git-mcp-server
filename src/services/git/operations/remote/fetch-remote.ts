@@ -120,7 +120,7 @@ export async function fetchRemote(
     const singleRemote = input.all ? undefined : (input.remote ?? upstreamRemote ?? 'origin');
     const targetRemotes =
       singleRemote === undefined ? remoteConfig.remotes.map((r) => r.name) : [singleRemote];
-    await assertRemotesContained(repo.root, remoteConfig, targetRemotes);
+    await assertRemotesContained(repo.root, remoteConfig, targetRemotes, ctx);
 
     const beforeRefs = await snapshotFetchRefs(repo.root, ctx);
 
