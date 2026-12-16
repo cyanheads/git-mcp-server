@@ -11,6 +11,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import type { Context } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, expectInputRequired } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -178,6 +179,14 @@ describe('Security hardening regressions (Batch 1)', () => {
       expect(matchesProtectedBranch('feature/abc', ['main', 'production'])).toBe(false);
     });
 
+    it('matchesProtectedBranch matches names a case-folding filesystem stores as the protected one', () => {
+      // APFS opens refs/heads/ma\u017fter as refs/heads/master, and a decomposed name as its composed form.
+      expect(matchesProtectedBranch('ma\u017fter', ['master'])).toBe(true);
+      expect(matchesProtectedBranch('refs/heads/MA\u017fTER', ['master'])).toBe(true);
+      expect(matchesProtectedBranch('cafe\u0301/1', ['caf\u00e9/*'])).toBe(true);
+      expect(matchesProtectedBranch('ma\u200bster', ['master'])).toBe(false);
+    });
+
     it('pushRemote rejects unconfirmed force-push and delete targeting uppercase MAIN', async () => {
       const bare = await makeRepo({ bare: true });
       const repo = await makeRepo();
@@ -272,6 +281,92 @@ describe('Security hardening regressions (Batch 1)', () => {
         ),
       );
       expect(reasked.requestState).not.toBe(asked.requestState);
+    });
+
+    describe('a confirmation on a repository that came from client roots', () => {
+      const accept = { action: 'accept', content: { confirm: true } };
+
+      /** Runs a destructive `git_clean` with no path, as one round of a multi-round call. */
+      function cleanFromRoots(ctx: Context): Promise<unknown> {
+        return resolveRepository(ctx).then((repo) =>
+          cleanRepository(repo, { preview: false }, ctx),
+        );
+      }
+
+      /** A round answering with `responses`, sharing the approval store of the round before it. */
+      function round(
+        previous: Context | undefined,
+        responses?: Record<string, unknown>,
+        requestState?: unknown,
+      ): Context {
+        const ctx = createMockContext({
+          clientCapabilities: { roots: {}, elicitation: { form: {} } },
+          ...(responses !== undefined ? { inputResponses: responses } : {}),
+          ...(requestState !== undefined ? { requestState } : {}),
+        });
+        return previous === undefined ? ctx : Object.assign(ctx, { state: previous.state });
+      }
+
+      async function makeJunkRepo(): Promise<{ junk: string; repo: TempGitRepo }> {
+        initServerConfig({ GIT_ELICIT_CONFIRMATION: 'true' });
+        const repo = await makeRepo();
+        return { repo, junk: await repo.writeFile('junk.txt', 'junk\n') };
+      }
+
+      const rootsOf = (repo: TempGitRepo) => ({ roots: [{ uri: pathToFileURL(repo.dir).href }] });
+
+      it('asks for the roots again beside the confirmation, so the answered round acts', async () => {
+        const { junk, repo } = await makeJunkRepo();
+
+        const first = round(undefined);
+        const askedRoots = await expectInputRequired(() => cleanFromRoots(first));
+        expect(Object.keys(askedRoots.inputRequests ?? {})).toEqual(['roots']);
+
+        const second = round(first, { roots: rootsOf(repo) }, askedRoots.requestState);
+        const askedConfirm = await expectInputRequired(() => cleanFromRoots(second));
+        expect(Object.keys(askedConfirm.inputRequests ?? {}).toSorted()).toEqual([
+          'confirm',
+          'roots',
+        ]);
+        expect(await fs.readFile(junk, 'utf8')).toBe('junk\n');
+
+        const third = round(
+          second,
+          { roots: rootsOf(repo), confirm: accept },
+          askedConfirm.requestState,
+        );
+        await expect(cleanFromRoots(third)).resolves.toMatchObject({ files: ['junk.txt'] });
+        await expect(fs.access(junk)).rejects.toThrow();
+      });
+
+      it('never acts on a confirmation no round asked for, or one asked for another repository', async () => {
+        const { junk, repo } = await makeJunkRepo();
+        const other = await makeRepo();
+        const otherJunk = await other.writeFile('junk.txt', 'junk\n');
+
+        const unasked = round(undefined, { roots: rootsOf(repo), confirm: accept });
+        const asked = await expectInputRequired(() => cleanFromRoots(unasked));
+
+        const switched = round(
+          unasked,
+          { roots: rootsOf(other), confirm: accept },
+          asked.requestState,
+        );
+        const reasked = await expectInputRequired(() => cleanFromRoots(switched));
+        expect(reasked.requestState).not.toBe(asked.requestState);
+        expect(await fs.readFile(junk, 'utf8')).toBe('junk\n');
+        expect(await fs.readFile(otherJunk, 'utf8')).toBe('junk\n');
+      });
+
+      it('asks only for the confirmation when the repository came from a path', async () => {
+        const { repo } = await makeJunkRepo();
+
+        const asked = await expectInputRequired(() =>
+          cleanRepository(toResolvedRepo(repo), { preview: false }, round(undefined)),
+        );
+
+        expect(Object.keys(asked.inputRequests ?? {})).toEqual(['confirm']);
+      });
     });
 
     it('pushRemote approval bound to one commit SHA cannot be redeemed after a new commit is made', async () => {

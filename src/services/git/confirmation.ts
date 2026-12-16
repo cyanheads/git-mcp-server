@@ -119,7 +119,9 @@ export async function requireDestructiveConfirmation(
 
   /**
    * 4. Missing, mismatched, expired, or replayed: mint a fresh single-use record
-   *    and suspend the handler via ctx.requestInput.
+   *    and suspend the handler via ctx.requestInput. A round carries only the
+   *    answers it asked for, so when this one resolved the repository from
+   *    client roots, ask for them again: the approved round needs both.
    */
   const freshId = randomUUID();
   await ctx.state.set(`${CONFIRM_STATE_PREFIX}${freshId}`, expected, {
@@ -133,6 +135,7 @@ export async function requireDestructiveConfirmation(
           message: request.message,
           requestedSchema: ElicitConfirmSchema,
         }),
+        ...(ctx.inputs.view('roots').kind === 'roots' ? { roots: inputRequired.listRoots() } : {}),
       },
       requestState: freshId,
     },

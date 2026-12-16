@@ -10,7 +10,7 @@ import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createTempDir, createTempGitRepo } from '../helpers/git-test-repo.js';
 
@@ -840,6 +840,113 @@ describe('git-mcp-server built stdio end-to-end tests', () => {
     } finally {
       await client.close();
       await repo.cleanup();
+    }
+  });
+
+  it('finishes an elicited confirmation on a repository resolved from client roots', async () => {
+    const repo = await createTempGitRepo({ prefix: 'git-mcp-elicit-roots-' });
+    const client = new StdioMcpClient({
+      cwd: scratchCwd.dir,
+      env: { GIT_ELICIT_CONFIRMATION: 'true' },
+    });
+    const answers: Record<string, unknown> = {
+      roots: { roots: [{ uri: pathToFileURL(repo.dir).href, name: 'repo' }] },
+      confirm: { action: 'accept', content: { confirm: true } },
+    };
+
+    try {
+      const junk = await repo.writeFile('junk.txt', 'junk\n');
+      const asked: string[][] = [];
+      let result: ToolCallWireResult | undefined;
+      let answer: Record<string, unknown> = {};
+      // A client answers only what each round asks for, and stops after a few rounds.
+      while (asked.length < 6) {
+        const res = await client.request('tools/call', {
+          name: 'git_clean',
+          arguments: { preview: false },
+          _meta: {
+            [META_PROTOCOL_VERSION]: PROTOCOL_2026,
+            [META_CLIENT_CAPABILITIES]: { roots: {}, elicitation: { form: {} } },
+          },
+          ...answer,
+        });
+        expect(res.error).toBeUndefined();
+        result = res.result as ToolCallWireResult;
+        if (result.resultType !== 'input_required') break;
+        const keys = Object.keys(result.inputRequests ?? {}).toSorted();
+        asked.push(keys);
+        answer = {
+          inputResponses: Object.fromEntries(keys.map((key) => [key, answers[key]])),
+          ...(result.requestState !== undefined ? { requestState: result.requestState } : {}),
+        };
+      }
+
+      expect(asked).toEqual([['roots'], ['confirm', 'roots']]);
+      expect(result?.isError).not.toBe(true);
+      expect(result?.structuredContent).toMatchObject({ preview: false, files: ['junk.txt'] });
+      expect(await fileExists(junk)).toBe(false);
+    } finally {
+      await client.close();
+      await repo.cleanup();
+    }
+  });
+
+  it('confines calls to the client roots with GIT_BASE_DIR_FROM_ROOTS', async () => {
+    const repo = await createTempGitRepo({ prefix: 'git-mcp-base-roots-' });
+    const outside = await createTempGitRepo({ prefix: 'git-mcp-base-roots-out-' });
+    const client = new StdioMcpClient({
+      cwd: scratchCwd.dir,
+      env: { GIT_BASE_DIR: '.', GIT_BASE_DIR_FROM_ROOTS: 'true' },
+    });
+    /** One `git_status` round from a client that does or does not declare roots. */
+    async function status(
+      dir: string,
+      capabilities: Record<string, unknown>,
+      answer: Record<string, unknown> = {},
+    ): Promise<ToolCallWireResult> {
+      const res = await client.request('tools/call', {
+        name: 'git_status',
+        arguments: { path: dir },
+        _meta: {
+          [META_PROTOCOL_VERSION]: PROTOCOL_2026,
+          [META_CLIENT_CAPABILITIES]: capabilities,
+        },
+        ...answer,
+      });
+      expect(res.error).toBeUndefined();
+      return res.result as ToolCallWireResult;
+    }
+
+    try {
+      for (const [dir, expected] of [
+        [repo.dir, { branch: 'main' }],
+        [outside.dir, { error: { data: { reason: 'outside_base_dir', baseDir: repo.dir } } }],
+      ] as const) {
+        const asked = await status(dir, { roots: {} });
+        expect(asked.resultType).toBe('input_required');
+        expect(Object.keys(asked.inputRequests ?? {})).toEqual(['roots']);
+
+        const answered = await status(
+          dir,
+          { roots: {} },
+          {
+            inputResponses: { roots: { roots: [{ uri: pathToFileURL(repo.dir).href }] } },
+            ...(asked.requestState !== undefined ? { requestState: asked.requestState } : {}),
+          },
+        );
+        expect(answered.structuredContent).toMatchObject(expected);
+      }
+
+      const rootless = await status(repo.dir, {});
+      expect(rootless.isError).toBe(true);
+      expect(rootless.structuredContent).toMatchObject({
+        error: { data: { reason: 'outside_base_dir' } },
+      });
+      expect(rootless.content?.[0]?.text).toContain('GIT_BASE_DIR_FROM_ROOTS');
+    } finally {
+      await client.close();
+      await repo.cleanup();
+      await outside.cleanup();
     }
   });
 });
