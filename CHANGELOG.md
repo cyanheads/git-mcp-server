@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [3.0.4](changelog/3.0.x/3.0.4.md) — 2026-12-22 · 🛡️ Security
+
+git_clone reports or checks out submodules; failing hooks return hook_rejected or a notice; oversized limits are clamped; calls that would destroy files in a nested repository are refused; commit and tag messages keep # lines; with GIT_BASE_DIR set, a clone source is checked however git reads it.
+
 ## [3.0.3](changelog/3.0.x/3.0.3.md) — 2026-12-16 · 🛡️ Security
 
 Refuses wildcard refs in git_push, which pushed every match and skipped the protected-branch gate; adds opt-in GIT_BASE_DIR_FROM_ROOTS to resolve a relative GIT_BASE_DIR against MCP client roots; declares errors for unrelated histories, non-commit objects, and incomparable files; rejects NUL bytes in free-text inputs.
