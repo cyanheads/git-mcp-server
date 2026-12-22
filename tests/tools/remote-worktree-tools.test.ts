@@ -258,6 +258,27 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
   // 2. git_fetch
   // ==========================================================================
   describe('git_fetch', () => {
+    it('fetches from the only remote, whatever its name, when no upstream is configured', async () => {
+      await setupBareAndPeer();
+      repo.git(['switch', '--detach']);
+      repo.git(['remote', 'rename', 'origin', 'hub']);
+
+      const only = await runToolContract(gitFetchTool, { path: repo.dir });
+      expect(only.isError, getText(only.content)).not.toBe(true);
+      expect(getStructured(only)).toMatchObject({ remotes: ['hub'] });
+      expect(getText(only.content)).toContain('Fetch from `hub`');
+
+      // With two remotes and none named origin, there is nothing to choose by.
+      repo.git(['remote', 'add', 'second', repo.dir]);
+      const undecided = await runToolContract(gitFetchTool, { path: repo.dir });
+      expect(getErrorData(undecided).data?.reason).toBe('remote_not_found');
+
+      // origin wins among several.
+      repo.git(['remote', 'rename', 'hub', 'origin']);
+      const several = await runToolContract(gitFetchTool, { path: repo.dir });
+      expect(getStructured(several)).toMatchObject({ remotes: ['origin'] });
+    });
+
     it('reports new, updated, forced, and deleted refs, and rejects raw URLs as remote_not_found', async () => {
       const { bare, peer } = await setupBareAndPeer();
 
@@ -1493,6 +1514,37 @@ describe('Remote, clone/init, and worktree tools (real git)', () => {
         path: 'relative-clone-dest',
       });
       expectErrorReason(relRes, 'path_not_absolute');
+    });
+
+    it('reports the remote git configured, whatever clone.defaultRemoteName and the user config name', async () => {
+      const cloneBase = await track(createTempDir('git-mcp-clones-'));
+      const userConfig = path.join(cloneBase.dir, 'gitconfig');
+      const clone = (dest: string, extra: Record<string, unknown> = {}) =>
+        runToolContract(gitCloneTool, {
+          url: repo.dir,
+          path: path.join(cloneBase.dir, dest),
+          setWorkingDir: false,
+          ...extra,
+        });
+
+      expect(getStructured(await clone('default')).remote).toEqual({
+        name: 'origin',
+        fetchUrl: repo.dir,
+      });
+
+      // A remote in the user's own config belongs to no clone.
+      await fs.writeFile(
+        userConfig,
+        '[clone]\n\tdefaultRemoteName = up\n[remote "origin"]\n\turl = https://example.invalid/other.git\n',
+      );
+      vi.stubEnv('GIT_CONFIG_GLOBAL', userConfig);
+      const renamed = await clone('renamed');
+      expect(getStructured(renamed).remote).toEqual({ name: 'up', fetchUrl: repo.dir });
+      expect(getText(renamed.content)).toContain(`**Remote:** \`up\` (fetch: \`${repo.dir}\`)`);
+      expect(getStructured(await clone('mirrored.git', { mirror: true })).remote).toEqual({
+        name: 'up',
+        fetchUrl: repo.dir,
+      });
     });
 
     it('maps a branch missing from the source to ref_not_found', async () => {

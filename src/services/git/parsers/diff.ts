@@ -294,6 +294,42 @@ function fileLinePath(line: string, prefix: 'a/' | 'b/'): string | undefined {
   return raw === '/dev/null' ? undefined : sidePath(raw, prefix);
 }
 
+/** Lines a patch shows for `text`: a last line without a newline counts as one. */
+export function countPatchLines(text: string): number {
+  if (text.length === 0) return 0;
+  return text.split('\n').length - (text.endsWith('\n') ? 1 : 0);
+}
+
+/**
+ * Renders the section git prints for a newly added symbolic link, whose content
+ * is its target text. `quotedPath` is the path as git quotes it (`ls-files`
+ * without `-z`), and `blobId` the abbreviated ID of the target text.
+ */
+export function renderAddedSymlinkPatch(link: {
+  blobId: string;
+  quotedPath: string;
+  target: string;
+}): string {
+  const { blobId, quotedPath, target } = link;
+  // git quotes the side prefix together with the path: `"b/tab\there"`.
+  const side = (prefix: 'a/' | 'b/') =>
+    quotedPath.startsWith('"') ? `"${prefix}${quotedPath.slice(1)}` : `${prefix}${quotedPath}`;
+  const newSide = side('b/');
+  const lineCount = countPatchLines(target);
+  const body = target.endsWith('\n') ? target.slice(0, -1) : target;
+  return [
+    `diff --git ${side('a/')} ${newSide}`,
+    'new file mode 120000',
+    `index ${'0'.repeat(blobId.length)}..${blobId}`,
+    '--- /dev/null',
+    `+++ ${newSide}${newSide.includes(' ') ? '\t' : ''}`,
+    `@@ -0,0 +1${lineCount === 1 ? '' : `,${lineCount}`} @@`,
+    ...body.split('\n').map((line) => `+${line}`),
+    ...(target.endsWith('\n') ? [] : ['\\ No newline at end of file']),
+    '',
+  ].join('\n');
+}
+
 /**
  * Extracts the canonical repository-relative file path from a single file's
  * unified or combined diff block.
@@ -332,6 +368,26 @@ function extractPathFromDiffBlock(block: string): string | undefined {
   return sidePath(sides.slice((sides.length + 1) / 2), 'b/');
 }
 
+/** Splits a raw patch into its file blocks; empty when it has no file-block header. */
+function splitFileBlocks(rawPatch: string): string[] {
+  const starts = Array.from(rawPatch.matchAll(DIFF_BLOCK_START_RE), (match) => match.index);
+  return starts.map((start, i) => rawPatch.slice(start, starts[i + 1]));
+}
+
+/**
+ * Sizes each file's own patch in UTF-8 bytes, by path. A file with two blocks
+ * (a change of type) counts both.
+ */
+export function measureFilePatches(rawPatch: string): Map<string, number> {
+  const bytesByPath = new Map<string, number>();
+  for (const block of splitFileBlocks(rawPatch)) {
+    const filePath = extractPathFromDiffBlock(block);
+    if (filePath === undefined) continue;
+    bytesByPath.set(filePath, (bytesByPath.get(filePath) ?? 0) + Buffer.byteLength(block, 'utf8'));
+  }
+  return bytesByPath;
+}
+
 /**
  * Splits a raw patch on its file-block headers without cutting mid-hunk. Drops
  * generated lock files when `excludeGenerated` is true, then admits whole file
@@ -349,9 +405,9 @@ export function splitAndBudgetPatch(
     return { patch: '', excludedFiles: [], truncatedFiles: [] };
   }
 
-  const starts = Array.from(rawPatch.matchAll(DIFF_BLOCK_START_RE), (match) => match.index);
+  const blocks = splitFileBlocks(rawPatch);
 
-  if (starts.length === 0) {
+  if (blocks.length === 0) {
     const bytes = Buffer.byteLength(rawPatch, 'utf8');
     if (bytes <= options.maxBytes) {
       return { patch: rawPatch, excludedFiles: [], truncatedFiles: [] };
@@ -359,7 +415,6 @@ export function splitAndBudgetPatch(
     return { patch: '', excludedFiles: [], truncatedFiles: ['<patch>'] };
   }
 
-  const blocks = starts.map((start, i) => rawPatch.slice(start, starts[i + 1]));
   const keptBlocks: string[] = [];
   const excludedFiles: string[] = [];
   const truncatedFiles: string[] = [];

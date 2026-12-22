@@ -27,11 +27,13 @@ import { cloneRepository } from '@/services/git/operations/remote/clone-reposito
 import { fetchRemote } from '@/services/git/operations/remote/fetch-remote.js';
 import { initRepository } from '@/services/git/operations/remote/init-repository.js';
 import { manageRemote } from '@/services/git/operations/remote/manage-remote.js';
+import { pullRemote } from '@/services/git/operations/remote/pull-remote.js';
 import { pushRemote } from '@/services/git/operations/remote/push-remote.js';
 import {
   assertLocalUrlInsideBaseDir,
   assertPathInsideBaseDir,
   assertRepoFilePathsInsideBaseDir,
+  clientRootPath,
   getSessionWorkingDir,
   initWorkingDirectory,
   normalizeRepositoryRoot,
@@ -297,6 +299,28 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
     }
   });
 
+  it('step 3 (client-root): reads a Windows drive path straight after file://', () => {
+    for (const [uri, expected] of [
+      ['file://C:\\Users\\me\\proj', 'C:\\Users\\me\\proj'],
+      ['file://c:\\Users\\me\\my%20proj', 'c:\\Users\\me\\my proj'],
+      ['file://C:\\Users/me\\proj', 'C:\\Users\\me\\proj'],
+      ['file://C:/Users/me/proj', 'C:\\Users\\me\\proj'],
+      ['file:///C:/Users/me/proj', 'C:\\Users\\me\\proj'],
+      // No folder is named, or a raw `?` or `#` would name another one.
+      ['file://', undefined],
+      ['file://\\', undefined],
+      ['file://C:', undefined],
+      ['file://localhost', undefined],
+      ['file://C:\\Users\\me\\#proj', undefined],
+      ['file://C:\\Users\\me\\proj?x', undefined],
+      ['file://C:\\Users\\me\\%zz', undefined],
+    ] as const) {
+      expect(clientRootPath(uri, true), uri).toBe(expected);
+    }
+    // On a POSIX host a lone backslash still names no folder.
+    expect(clientRootPath('file://\\', false)).toBeUndefined();
+  });
+
   describe('tryResolveRepository', () => {
     it('returns null when no repository resolves and propagates ambiguity and cancellation', async () => {
       initWorkingDirectory({ mcpTransportType: 'http', mcpStatefulSessionStaleTimeoutMs: 60_000 });
@@ -557,6 +581,128 @@ describe('WorkingDirectory resolution and GIT_BASE_DIR containment', () => {
         await expect(
           clone(`file://${baseDir}/pointer`, 'stolen-gitfile-url'),
         ).rejects.toMatchObject(forbidden);
+      });
+
+      describe('a clone URL that also names something in the directory git runs in', () => {
+        const embedded = {
+          code: JsonRpcErrorCode.Forbidden,
+          data: { reason: 'embedded_repository' },
+        };
+
+        const originalCwd = process.cwd();
+
+        /** Runs the clone from `cwd`, the way a server launched there does. */
+        function launchedIn(cwd: string) {
+          process.chdir(cwd);
+        }
+
+        afterEach(() => {
+          process.chdir(originalCwd);
+        });
+
+        it('git_clone refuses one that leads outside GIT_BASE_DIR, in every form git opens', async () => {
+          const { baseDir, outsideDir, outsideName, source } = await makeEscapeFixture();
+          launchedIn(baseDir);
+          runGitSync(source.dir, ['bundle', 'create', `${outsideDir}/pack.bundle`, 'HEAD', 'main']);
+          for (const dir of ['repos:', 'git@host:', 'https:/host', 'file:/x']) {
+            await fs.mkdir(path.join(baseDir, dir), { recursive: true });
+          }
+          await fs.symlink(source.dir, path.join(baseDir, 'link:repo'));
+          await fs.writeFile(
+            path.join(baseDir, 'gitfile:repo'),
+            `gitdir: ${path.join(source.dir, '.git')}\n`,
+          );
+          await fs.symlink(`${outsideDir}/pack.bundle`, path.join(baseDir, 'packed:repo.bundle'));
+          const before = (await fs.readdir(baseDir)).sort();
+
+          for (const url of [
+            `repos:/../../${outsideName}/src.git`,
+            `repos:/../../${outsideName}/src`,
+            `repos:/../../${outsideName}/pack.bundle`,
+            `git@host:/../../${outsideName}/src.git`,
+            `https://host/../../../${outsideName}/pack.bundle`,
+            `file:///x/../../../${outsideName}/pack.bundle`,
+            'link:repo',
+            'gitfile:repo',
+            'packed:repo',
+          ]) {
+            const escaping = clone(url, 'stolen');
+            await expect(escaping, url).rejects.toMatchObject(forbidden);
+          }
+          // Refused the same way when nothing is there, so the answer says nothing about outside paths.
+          await expect(clone('repos:/../../no-such-dir', 'stolen')).rejects.toMatchObject(
+            forbidden,
+          );
+          expect((await fs.readdir(baseDir)).sort()).toEqual(before);
+        });
+
+        it('git_clone still clones one that stays inside, and refuses it as an embedded repository', async () => {
+          const { baseDir, source } = await makeEscapeFixture();
+          launchedIn(baseDir);
+          const head = source.git(['rev-parse', 'HEAD']).trim();
+          await fs.mkdir(path.join(baseDir, 'repos:'));
+          runGitSync(baseDir, ['clone', '--bare', source.dir, 'repos:/in.git']);
+          expect((await clone('repos:/in.git', 'copy')).head).toBe(head);
+
+          await makeRepo({ parentDir: path.join(baseDir, 'repos:'), prefix: 'tree-' });
+          const [tree] = (await fs.readdir(path.join(baseDir, 'repos:'))).filter((name) =>
+            name.startsWith('tree-'),
+          );
+          runGitSync(baseDir, ['clone', '--bare', source.dir, `repos:/${tree}/planted.git`]);
+          await expect(clone(`repos:/${tree}/planted.git`, 'copy-2')).rejects.toMatchObject(
+            embedded,
+          );
+        });
+
+        it('git_clone leaves a remote that names nothing on disk to git, wherever the server was launched', async () => {
+          const { baseDir, outsideDir } = await makeEscapeFixture();
+          vi.stubEnv('GIT_SSH_COMMAND', 'false');
+          await fs.mkdir(path.join(baseDir, 'host.invalid:'));
+          await fs.mkdir(path.join(outsideDir, 'host.invalid:'));
+
+          for (const cwd of [baseDir, outsideDir]) {
+            launchedIn(cwd);
+            for (const url of [
+              'host.invalid:/srv/repo.git',
+              'git@host.invalid:org/repo.git',
+              `git@host.invalid:${'a'.repeat(300)}/repo.git`,
+            ]) {
+              await expect(clone(url, 'net'), `${cwd} ${url}`).rejects.toMatchObject({
+                data: { reason: 'repository_not_found' },
+              });
+            }
+          }
+        });
+
+        it('git_clone keeps cloning one outside when GIT_BASE_DIR is unset', async () => {
+          const { baseDir, outsideName, source } = await makeEscapeFixture();
+          initServerConfig({});
+          launchedIn(baseDir);
+          await fs.mkdir(path.join(baseDir, 'repos:'));
+          const result = await clone(
+            `repos:/../../${outsideName}/src.git`,
+            path.join(baseDir, 'copy'),
+          );
+          expect(result.head).toBe(source.git(['rev-parse', 'HEAD']).trim());
+        });
+
+        it('git_fetch, git_pull, and git_push never open one as a path', async () => {
+          const { baseDir, source } = await makeEscapeFixture();
+          vi.stubEnv('GIT_SSH_COMMAND', 'false');
+          const inside = await makeRepo({ parentDir: baseDir, prefix: 'inside-' });
+          await fs.symlink(source.dir, path.join(inside.dir, 'link:repo'));
+          const ctx = createMockContext();
+          await manageRemote({ path: inside.dir, mode: 'add', name: 'scp', url: 'link:repo' }, ctx);
+          const viaSsh = { data: { reason: 'repository_not_found' } };
+          const target = { path: inside.dir, remote: 'scp' };
+          await expect(fetchRemote(target, ctx)).rejects.toMatchObject(viaSsh);
+          await expect(pullRemote({ ...target, branch: 'main' }, ctx)).rejects.toMatchObject(
+            viaSsh,
+          );
+          await expect(pushRemote({ ...target, branch: 'main' }, ctx)).rejects.toMatchObject(
+            viaSsh,
+          );
+        });
       });
 
       it('git_remote add and git_push refuse both forms, and nothing is pushed outside', async () => {

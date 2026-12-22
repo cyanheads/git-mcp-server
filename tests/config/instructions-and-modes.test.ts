@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests for server instructions across all 8 flag combinations,
- * `GIT_READ_ONLY` tool gating and read-only tool behavior, and
- * `requireDestructiveConfirmation` single-use elicitation replay/decline rules.
+ * `GIT_CLAMP_LIMITS` parsing, `GIT_READ_ONLY` tool gating and read-only tool
+ * behavior, and `requireDestructiveConfirmation` single-use elicitation replay/decline rules.
  * @module tests/config/instructions-and-modes.test
  */
 
@@ -14,7 +14,7 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildServerInstructions, MAX_SERVER_INSTRUCTIONS_LENGTH } from '@/config/instructions.js';
-import { resetServerConfig } from '@/config/server-config.js';
+import { initServerConfig, isClampLimitsMode, resetServerConfig } from '@/config/server-config.js';
 import { createGitReflogTool } from '@/mcp-server/tools/definitions/git-reflog.tool.js';
 import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
 import { getToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
@@ -96,6 +96,39 @@ describe('buildServerInstructions (all 8 mode combinations)', () => {
       }
     });
   }
+});
+
+describe('GIT_CLAMP_LIMITS', () => {
+  afterEach(() => {
+    resetServerConfig();
+  });
+
+  // Plugin manifests pass a blank string when the user leaves the option empty.
+  it.each([
+    [undefined, true],
+    ['', true],
+    ['true', true],
+    ['false', false],
+    ['0', false],
+    ['off', false],
+  ])('reads %j as %s, at import and in the server config', (value, expected) => {
+    const env = { GIT_CLAMP_LIMITS: value };
+    expect(isClampLimitsMode(env)).toBe(expected);
+    expect(initServerConfig(env).clampLimits).toBe(expected);
+    expect(isClampLimitsMode()).toBe(expected);
+  });
+
+  it('refuses a value that is not a boolean, naming the variable', () => {
+    const env = { GIT_CLAMP_LIMITS: 'maybe' };
+    for (const read of [() => isClampLimitsMode(env), () => initServerConfig(env)]) {
+      expect(read).toThrow(
+        expect.objectContaining({
+          code: JsonRpcErrorCode.ConfigurationError,
+          message: expect.stringContaining('GIT_CLAMP_LIMITS'),
+        }),
+      );
+    }
+  });
 });
 
 describe('GIT_READ_ONLY tool gating and read-only behavior', () => {

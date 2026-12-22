@@ -199,6 +199,14 @@ export const gitStashTool = tool('git_stash', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'push, pop, or apply would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing stash commits or at-risk paths failed before mutating.',

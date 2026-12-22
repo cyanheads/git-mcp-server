@@ -10,6 +10,7 @@ import { getGitRunner } from '../git-runner.js';
 import { detectInProgressOperation, parseStatusPorcelainV2 } from '../parsers/status.js';
 import type { GitStatusResult, ResolvedRepo } from '../types.js';
 import { getHeadSha, readCurrentBranch } from './ref-resolution.js';
+import { describeUnreadDirectories } from './unread-directories.js';
 
 /** Compact working-tree counts embedded in mutation results. */
 export interface StatusCounts {
@@ -79,9 +80,13 @@ export async function getRepositoryStatus(
     stashRes.exitCode === 0 ? Number.parseInt(stashRes.stdout.trim(), 10) : Number.NaN;
   const stashCount = Number.isFinite(parsedStash) && parsedStash >= 0 ? parsedStash : 0;
 
-  return parseStatusPorcelainV2(statusRes.stdout, {
-    includeUntracked,
-    stashCount,
-    ...(operation !== undefined ? { operation } : {}),
-  });
+  const unreadNotice = await describeUnreadDirectories(repo.root, statusRes.stderr);
+  return {
+    ...parseStatusPorcelainV2(statusRes.stdout, {
+      includeUntracked,
+      stashCount,
+      ...(operation !== undefined ? { operation } : {}),
+    }),
+    ...(unreadNotice !== undefined ? { unreadNotice } : {}),
+  };
 }

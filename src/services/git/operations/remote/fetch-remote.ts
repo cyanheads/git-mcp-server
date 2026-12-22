@@ -6,9 +6,11 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
+import { type McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
+import type { FailedHook, GitRunResult } from '../../types.js';
 import { resolveRepository } from '../../working-directory.js';
+import { failedHookOf, hookRejectedError } from '../hook-failure.js';
 import { readCurrentBranch } from '../ref-resolution.js';
 import { readRemoteConfig } from '../remote-config.js';
 import { getRepositoryStatus } from '../repository-status.js';
@@ -83,6 +85,40 @@ async function readCurrentUpstreamRemote(root: string, ctx: Context): Promise<st
   return branch === null ? undefined : (await readBranchUpstreamConfig(root, branch, ctx)).remote;
 }
 
+/** `hook_rejected` for a fetch whose ref updates a hook refused, naming the remotes and any ref that did move. */
+async function refusedFetchError(
+  root: string,
+  input: FetchRemoteInput,
+  fetched: {
+    failedHook: FailedHook;
+    res: GitRunResult;
+    targetRemotes: readonly string[];
+    updated: FetchUpdatedRef[];
+  },
+  ctx: Context,
+): Promise<McpError> {
+  const { failedHook, res, targetRemotes, updated } = fetched;
+  // `git fetch --all` runs one `git fetch … <remote>` per remote.
+  const refused = (res.hookTrace?.failed ?? []).map((hook) =>
+    hook.nested ? (hook.command.at(-1) ?? '') : (targetRemotes[0] ?? ''),
+  );
+  const moved =
+    updated.length > 0
+      ? `Updated before or beside that: ${updated.map(({ ref }) => ref).join(', ')}.`
+      : 'No ref was updated.';
+  // Fetching the history can finish before the refs are refused, and git then refuses --unshallow.
+  const isShallow = input.unshallow
+    ? (await getGitRunner().exec(['rev-parse', '--is-shallow-repository'], { cwd: root }, ctx))
+        .stdout
+    : 'true';
+  return hookRejectedError(res, failedHook, {
+    command: 'fetch',
+    data: { remotes: refused, ...(updated.length > 0 ? { updated } : {}) },
+    state: `The hook refused ref updates from ${refused.map((name) => `"${name}"`).join(', ')}. ${moved}`,
+    hint: `Fix what data.hookOutput reports, then call git_fetch again with the same input${isShallow.trim() === 'true' ? '' : ' but without unshallow, since the full history is here now'}.`,
+  });
+}
+
 /**
  * Fetches objects and refs from one configured remote or all remotes,
  * computing ref deltas by diffing `for-each-ref refs/remotes refs/tags`
@@ -117,7 +153,11 @@ export async function fetchRemote(
         : readCurrentUpstreamRemote(repo.root, ctx),
     ]);
 
-    const singleRemote = input.all ? undefined : (input.remote ?? upstreamRemote ?? 'origin');
+    // With no upstream, git reads from the only remote whatever its name, and from origin among several.
+    const [onlyRemote, ...otherRemotes] = remoteConfig.remotes;
+    const defaultRemote =
+      onlyRemote !== undefined && otherRemotes.length === 0 ? onlyRemote.name : 'origin';
+    const singleRemote = input.all ? undefined : (input.remote ?? upstreamRemote ?? defaultRemote);
     const targetRemotes =
       singleRemote === undefined ? remoteConfig.remotes.map((r) => r.name) : [singleRemote];
     await assertRemotesContained(repo.root, remoteConfig, targetRemotes, ctx);
@@ -126,7 +166,8 @@ export async function fetchRemote(
 
     const fetchArgs: string[] = ['fetch'];
     if (input.all) fetchArgs.push('--all');
-    if (input.prune) fetchArgs.push('--prune');
+    // Always explicit: `remote.<name>.prune` and `.pruneTags` outrank the runner's `fetch.*` pins.
+    fetchArgs.push(input.prune ? '--prune' : '--no-prune', '--no-prune-tags');
     if (input.tags) fetchArgs.push('--tags');
     if (input.depth !== undefined) fetchArgs.push(`--depth=${input.depth}`);
     if (input.unshallow) fetchArgs.push('--unshallow');
@@ -146,8 +187,17 @@ export async function fetchRemote(
       prune: Boolean(input.prune),
     });
 
-    if (targetRemotes.length > 0) {
-      await runner.exec(fetchArgs, { cwd: repo.root, isWrite: true }, ctx);
+    const res =
+      targetRemotes.length > 0
+        ? await runner.exec(
+            fetchArgs,
+            { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
+            ctx,
+          )
+        : undefined;
+    // Another remote failed for its own reason: that error stands, and stderr has both.
+    if (res?.hookTrace?.otherFailures) {
+      throw classifyGitStderr(res.stderr, { command: 'fetch', exitCode: res.exitCode });
     }
 
     const [afterRefs, postStatus] = await Promise.all([
@@ -183,6 +233,12 @@ export async function fetchRemote(
     }
 
     updated.sort((a, b) => a.ref.localeCompare(b.ref));
+
+    const failedHook = res !== undefined ? failedHookOf(res) : undefined;
+    if (res !== undefined && failedHook !== undefined) {
+      const fetched = { failedHook, res, targetRemotes, updated };
+      throw await refusedFetchError(repo.root, input, fetched, ctx);
+    }
 
     if (updated.length === 0) {
       ctx.enrich.notice('Already up to date.');

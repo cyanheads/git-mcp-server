@@ -22,6 +22,7 @@ import { renderListSection } from '../format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import {
   nonNegativeIntSchema,
@@ -114,9 +115,14 @@ export const gitSwitchTool = tool('git_switch', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe('Says that the post-checkout hook failed after the switch, with its output.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -184,6 +190,14 @@ export const gitSwitchTool = tool('git_switch', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Switching would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing at-risk untracked or ignored files failed before switching.',
@@ -194,9 +208,17 @@ export const gitSwitchTool = tool('git_switch', {
     {
       reason: 'branch_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'No local or matching remote branch was found, or target names a tag or commit without detach: true.',
+      when: 'No local or matching remote branch was found, or target names a remote-tracking branch, tag, or commit without create or detach.',
       recovery:
-        "List branches with git_list_refs { kind: 'branches', scope: 'all' }; pass create: true for a new branch, or detach: true for a tag or commit.",
+        "List branches with git_list_refs { kind: 'branches', scope: 'all' }. For a remote-tracking name such as origin/topic, call git_switch { target: 'topic', create: true, startPoint: 'origin/topic', track: true }; otherwise pass create: true for a new branch, or detach: true for a tag or commit.",
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_branch',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'target is no local branch and matches a branch on several remotes (data.candidates), with no checkout.defaultRemote to choose one.',
+      recovery:
+        'Call git_switch again with the same target plus create: true, startPoint set to one of data.candidates, and track: true; that creates the local branch from the one you pick.',
       thrownBy: 'service',
     },
     {
@@ -204,7 +226,7 @@ export const gitSwitchTool = tool('git_switch', {
       code: JsonRpcErrorCode.NotFound,
       when: 'startPoint (with create) or target (with detach) does not resolve to a commit (data.ref).',
       recovery:
-        "Check the name in data.ref with git_list_refs { kind: 'branches', scope: 'all' } or git_log, then retry with a commit that exists.",
+        "Pass one of data.candidates when present. Otherwise check the name in data.ref with git_list_refs { kind: 'branches', scope: 'all' } or git_log, then retry with a commit that exists.",
       thrownBy: 'service',
     },
     {
@@ -252,6 +274,14 @@ export const gitSwitchTool = tool('git_switch', {
       when: 'create: true was given a target branch name that violates git ref-format rules (for example whitespace, "..", ".lock", "~", or "^").',
       recovery:
         'Choose a valid git branch name without "..", whitespace, control characters, or trailing ".lock" and retry.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A git hook stopped the switch or moved HEAD away again (data.hook, with its output in data.hookOutput); the message says what the switch left behind.',
+      recovery:
+        'Fix what data.hookOutput reports, check git_status for files the switch already wrote, then switch again.',
       thrownBy: 'service',
     },
   ],

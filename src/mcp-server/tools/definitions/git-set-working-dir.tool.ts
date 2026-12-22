@@ -144,7 +144,9 @@ export const gitSetWorkingDirTool = tool('git_set_working_dir', {
     snapshotWarnings: z
       .array(z.string().describe('Non-fatal warning from a snapshot sub-query.'))
       .optional()
-      .describe('Partial snapshot warnings when one or more orientation sub-queries failed.'),
+      .describe(
+        'Partial snapshot warnings when an orientation sub-query failed or git could not read a directory.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,

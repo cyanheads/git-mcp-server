@@ -21,6 +21,7 @@ import type {
   RecoveryEntry,
   ResolvedRepo,
 } from '../../types.js';
+import { failedHookOf, hookRejectedError } from '../hook-failure.js';
 import { type NextToolSuggestion, toSuggestedPath } from '../next-tool-suggestions.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha } from '../ref-resolution.js';
@@ -88,7 +89,9 @@ export async function assertConflictsResolved(
  * (another commit the discard resets to, such as the pre-rebase tip; `null`
  * adds none). Both sides of a rename are probed: a file recreated at a path
  * the index records as renamed away is untracked, and the reset writes over it
- * when it is ignored. Throws `capture_failed`.
+ * when it is ignored. A rebase discards with a hard reset, which also rewrites
+ * tracked paths replaced on disk, so those are probed too; the other kinds
+ * leave them alone. Throws `nested_repository` or `capture_failed`.
  */
 export async function captureBeforeDiscard(
   repo: ResolvedRepo,
@@ -106,11 +109,14 @@ export async function captureBeforeDiscard(
       ? [discard.previousHead, discard.incomingHead]
       : [discard.previousHead];
   const incomingPaths = (
-    await Promise.all(
-      resetTargets.map((treeish) =>
+    await Promise.all([
+      ...resetTargets.map((treeish) =>
         listDiffPaths(repo.root, { cached: true, treeish }, runner, ctx),
       ),
-    )
+      ...(discard.tool === 'git_rebase'
+        ? [listDiffPaths(repo.root, { cached: false }, runner, ctx)]
+        : []),
+    ])
   ).flat();
   const capture = await captureWorkingTreeAndPaths({
     root: repo.root,
@@ -119,6 +125,7 @@ export async function captureBeforeDiscard(
     mode: discard.mode,
     includeTracked: true,
     incomingPaths,
+    incomingTrees: resetTargets,
     runner,
     ctx,
   });
@@ -128,7 +135,7 @@ export async function captureBeforeDiscard(
 /**
  * Aborts the active `kind` operation (`git <kind> --abort`) after
  * `captureBeforeDiscard`. Throws `no_operation_in_progress` when nothing is
- * active and `capture_failed` (nothing aborted) when the capture fails.
+ * active, and `nested_repository` or `capture_failed` with nothing aborted.
  */
 export async function abortOperationInProgress(
   repo: ResolvedRepo,
@@ -143,7 +150,25 @@ export async function abortOperationInProgress(
 ): Promise<{ head: string; recovery: RecoveryEntry[] }> {
   await requireOperationInProgress(repo.gitDir, operation.kind, 'abort');
   const recovery = await captureBeforeDiscard(repo, { ...operation, mode: 'abort' }, runner, ctx);
-  await runner.exec([operation.kind, '--abort'], { cwd: repo.root, isWrite: true }, ctx);
+  const res = await runner.exec(
+    [operation.kind, '--abort'],
+    { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
+    ctx,
+  );
+  const failedHook = failedHookOf(res);
+  if (failedHook !== undefined) {
+    const inProgress = (await detectInProgressOperation(repo.gitDir))?.kind === operation.kind;
+    throw hookRejectedError(res, failedHook, {
+      captures: recovery,
+      command: `${operation.kind} --abort`,
+      state: inProgress
+        ? `The ${operation.kind} is still in progress, though its files may already be reset.`
+        : `The ${operation.kind} is no longer in progress, but HEAD or its files may not be back where it started.`,
+      hint: inProgress
+        ? `Fix what data.hookOutput reports, then call ${operation.tool} { mode: 'abort' } again.`
+        : "Fix what data.hookOutput reports, then check git_status and call git_reset { mode: 'merge' } if changes are left staged.",
+    });
+  }
   return { head: (await getHeadSha(repo.root, ctx)) ?? '', recovery };
 }
 
@@ -151,6 +176,27 @@ export async function abortOperationInProgress(
 export function isEmptyReplayOutput(stdout: string, stderr: string): boolean {
   const lower = `${stdout}\n${stderr}`.toLowerCase();
   return lower.includes('is now empty') || lower.includes('nothing to commit');
+}
+
+/** Suggests inspecting the conflicted files, then staging them once resolved. */
+export function buildResolveSuggestions(
+  conflicts: readonly ConflictEntry[],
+  repoPath: string | undefined,
+): NextToolSuggestion[] {
+  const pathArg = repoPath !== undefined ? { path: repoPath } : {};
+  const paths = conflicts.map((c) => toSuggestedPath(c.path));
+  return [
+    {
+      toolName: 'git_diff',
+      reason: 'Inspect conflict markers in the conflicted files.',
+      args: { ...pathArg, paths },
+    },
+    {
+      toolName: 'git_add',
+      reason: 'Stage the conflicted files once markers are resolved.',
+      args: { ...pathArg, paths },
+    },
+  ];
 }
 
 /**
@@ -165,18 +211,8 @@ export function buildStandaloneConflictSuggestions(
 ): NextToolSuggestion[] {
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
   const commitArgs = message !== undefined ? { ...pathArg, message } : pathArg;
-  const paths = conflicts.map((c) => toSuggestedPath(c.path));
   return [
-    {
-      toolName: 'git_diff',
-      reason: 'Inspect conflict markers in the conflicted files.',
-      args: { ...pathArg, paths },
-    },
-    {
-      toolName: 'git_add',
-      reason: 'Stage the conflicted files once markers are resolved.',
-      args: { ...pathArg, paths },
-    },
+    ...buildResolveSuggestions(conflicts, repoPath),
     {
       toolName: 'git_commit',
       reason: 'Commit the result once every conflicted file is resolved and staged.',

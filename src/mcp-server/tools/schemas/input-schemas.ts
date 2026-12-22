@@ -8,17 +8,7 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-
-/** Checks whether a string contains ASCII control characters (0x00–0x1F or 0x7F). */
-export function hasAsciiControlChar(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f) {
-      return true;
-    }
-  }
-  return false;
-}
+import { hasAsciiControlChar } from '@/services/git/ascii-control-char.js';
 
 /** Checks whether a string contains any ASCII whitespace character. */
 function hasWhitespace(value: string): boolean {
@@ -45,17 +35,16 @@ export function optionalNonBlank<T extends z.ZodType>(schema: T) {
 
 /**
  * Positive integer schema using `.int().min(1)` (never `.positive()`, which
- * emits Draft-7-only numeric `exclusiveMinimum: 0`).
+ * emits Draft-7-only numeric `exclusiveMinimum: 0`). An input with a maximum
+ * uses `cappedIntSchema` instead.
  */
-export function positiveIntSchema(max?: number) {
-  const base = z.number().int().min(1);
-  return max !== undefined ? base.max(max) : base;
+export function positiveIntSchema() {
+  return z.number().int().min(1);
 }
 
 /** Non-negative integer schema using `.int().min(0)`. */
-export function nonNegativeIntSchema(max?: number) {
-  const base = z.number().int().min(0);
-  return max !== undefined ? base.max(max) : base;
+export function nonNegativeIntSchema() {
+  return z.number().int().min(0);
 }
 
 /**

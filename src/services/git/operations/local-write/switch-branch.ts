@@ -1,12 +1,13 @@
 /**
  * @fileoverview `switchBranch` backing `git_switch`: switches branches or
  * detaches HEAD without force, capturing untracked or ignored files the switch
- * would overwrite.
+ * would overwrite. A `post-checkout` hook that fails after the switch is
+ * reported in a notice.
  * @module services/git/operations/local-write/switch-branch
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, type McpError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   classifyGitStderr,
   getGitRunner,
@@ -15,11 +16,25 @@ import {
 } from '../../git-runner.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
-import type { RecoveryEntry, RepoSnapshot, ResolvedRepo } from '../../types.js';
+import type {
+  FailedHook,
+  GitRunResult,
+  GitStatusResult,
+  RecoveryEntry,
+  RepoSnapshot,
+  ResolvedRepo,
+} from '../../types.js';
+import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
-import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
+import { resolveRefSha } from '../ref-resolution.js';
 import { getRecentCommits } from '../repo-snapshot.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import {
+  ambiguousBranchError,
+  findTrackingBranches,
+  quoteCandidates,
+  type TrackingBranches,
+} from '../tracking-branches.js';
 
 export interface SwitchBranchInput {
   create?: boolean;
@@ -42,6 +57,69 @@ export interface SwitchBranchResult {
     unstagedCount: number;
   };
   upstream?: string;
+}
+
+/**
+ * Resolves `ref` to a commit, or throws `ref_not_found` with `subject` naming
+ * the input. Git guesses a remote only for a plain switch, so a bare name that
+ * just remotes have is answered with their branches as `data.candidates`.
+ */
+async function requireCommitSha(
+  root: string,
+  ref: string,
+  subject: string,
+  ctx: Context,
+): Promise<string> {
+  const sha = await resolveRefSha(root, `${ref}^{commit}`, ctx);
+  if (sha !== null) return sha;
+  const { candidates } = await findTrackingBranches(root, ref, ctx);
+  const problem = `${subject} "${ref}" does not resolve to a commit`;
+  if (candidates.length === 0) {
+    throw notFound(`${problem}.`, { reason: 'ref_not_found', ref });
+  }
+  throw notFound(
+    `${problem}; remote-tracking ${candidates.length === 1 ? `branch ${quoteCandidates(candidates)} matches` : `branches ${quoteCandidates(candidates)} match`} it.`,
+    { reason: 'ref_not_found', ref, candidates },
+  );
+}
+
+/**
+ * `hook_rejected` for a switch whose HEAD is not where it was asked to go. git
+ * writes the target's files and creates the branch before it moves HEAD, so a
+ * `reference-transaction` refusal can leave either one done.
+ */
+async function stoppedSwitchError(
+  repo: ResolvedRepo,
+  input: SwitchBranchInput,
+  { before, after }: { after: GitStatusResult; before: GitStatusResult },
+  res: GitRunResult,
+  ctx: Context,
+  { failedHook, recovery }: { failedHook: FailedHook; recovery: RecoveryEntry[] | undefined },
+): Promise<McpError> {
+  const created =
+    input.create === true &&
+    (await resolveRefSha(repo.root, `refs/heads/${input.target}`, ctx)) !== null;
+  const stagedPaths = (status: GitStatusResult): string =>
+    JSON.stringify(status.staged.map((entry) => entry.path));
+  const filesSwitched = after.head === before.head && stagedPaths(after) !== stagedPaths(before);
+
+  const again = created
+    ? `call git_switch { target: ${JSON.stringify(input.target)} } without create, since the branch exists now`
+    : 'call git_switch again with the same input';
+  return hookRejectedError(res, failedHook, {
+    captures: recovery,
+    command: 'switch',
+    state: [
+      after.branch !== null
+        ? `HEAD is on branch "${after.branch}".`
+        : `HEAD is detached at ${after.head}.`,
+      ...(created ? [`Branch "${input.target}" was created.`] : []),
+      filesSwitched
+        ? `The working tree and index already hold the files of "${input.target}", so they show as staged changes.`
+        : 'No switched files were left behind.',
+    ].join(' '),
+    hint: `Fix what data.hookOutput reports, then ${again}.${filesSwitched ? " To put the files of HEAD back instead, call git_reset { mode: 'merge' }." : ''}`,
+  });
 }
 
 /** Switches branches or detaches HEAD without force, capturing at-risk untracked/ignored files (`git_switch`). */
@@ -98,36 +176,26 @@ export async function switchBranch(
 
     // Resolve target commit SHA to probe at-risk untracked/ignored files that switch would overwrite.
     let targetCommitSha: string | null = null;
+    /** The branch HEAD ends up on, when the target names one (`@{-1}` does not). */
+    let expectedBranch = create ? input.target : undefined;
+    /** Set when no local ref has the target's name, so git guesses from the remotes. */
+    let tracking: TrackingBranches | undefined;
     if (create) {
       if (input.startPoint !== undefined) {
-        targetCommitSha = await requireRefSha(
-          repo.root,
-          `${input.startPoint}^{commit}`,
-          ctx,
-          `Start point "${input.startPoint}" does not resolve to a commit.`,
-          { reason: 'ref_not_found', ref: input.startPoint },
-        );
+        targetCommitSha = await requireCommitSha(repo.root, input.startPoint, 'Start point', ctx);
       }
     } else if (detach) {
-      targetCommitSha = await requireRefSha(
-        repo.root,
-        `${input.target}^{commit}`,
-        ctx,
-        `Detach target "${input.target}" does not resolve to a commit.`,
-        { reason: 'ref_not_found', ref: input.target },
-      );
+      targetCommitSha = await requireCommitSha(repo.root, input.target, 'Detach target', ctx);
     } else {
-      targetCommitSha =
-        (await resolveRefSha(repo.root, `refs/heads/${input.target}^{commit}`, ctx)) ??
-        (await resolveRefSha(repo.root, `${input.target}^{commit}`, ctx));
+      targetCommitSha = await resolveRefSha(repo.root, `refs/heads/${input.target}^{commit}`, ctx);
+      if (targetCommitSha !== null) expectedBranch = input.target;
+      targetCommitSha ??= await resolveRefSha(repo.root, `${input.target}^{commit}`, ctx);
       if (targetCommitSha === null) {
-        const remoteGuess = await runner.exec(
-          ['for-each-ref', '--format=%(objectname)', `refs/remotes/*/${input.target}`],
-          { cwd: repo.root, allowNonZeroExit: [1, 128] },
-          ctx,
-        );
-        const firstLine = remoteGuess.stdout.trim().split(/\r?\n/)[0]?.trim();
-        if (firstLine) targetCommitSha = firstLine;
+        tracking = await findTrackingBranches(repo.root, input.target, ctx);
+        if (tracking.guess !== null) {
+          expectedBranch = input.target;
+          targetCommitSha = await resolveRefSha(repo.root, `${tracking.guess}^{commit}`, ctx);
+        }
       }
     }
 
@@ -151,6 +219,7 @@ export async function switchBranch(
           mode: create ? 'create' : detach ? 'detach' : 'switch',
           includeTracked: false,
           incomingPaths,
+          incomingTrees: [targetCommitSha],
           runner,
           ctx,
         });
@@ -175,11 +244,35 @@ export async function switchBranch(
 
     const res = await runner.exec(
       args,
-      { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+      {
+        cwd: repo.root,
+        isWrite: true,
+        allowNonZeroExit: [1, 128],
+        blockingHooks: ['post-checkout', 'reference-transaction'],
+      },
       ctx,
     );
 
-    if (res.exitCode !== 0) {
+    const failedHook = failedHookOf(res);
+    if (failedHook !== undefined) {
+      const after = await getRepositoryStatus(repo, ctx);
+      const landed =
+        expectedBranch !== undefined
+          ? after.branch === expectedBranch
+          : after.head === targetCommitSha && (after.branch === null) === detach;
+      // git runs post-checkout last, with the files, the index, and HEAD switched.
+      if (failedHook.name !== 'post-checkout' || !landed) {
+        throw await stoppedSwitchError(repo, input, { before: statusBefore, after }, res, ctx, {
+          failedHook,
+          recovery,
+        });
+      }
+      ctx.enrich.notice(hookFailedAfterNotice('The switch', res, failedHook));
+    } else if (res.exitCode !== 0) {
+      // Git had nothing to check out: no ref has the name, and it does not choose between remotes.
+      if (tracking !== undefined && tracking.guess === null && tracking.candidates.length > 1) {
+        throw ambiguousBranchError(input.target, tracking.candidates);
+      }
       const stderr = redactCredentials(res.stderr.trim());
       const lower = stderr.toLowerCase();
       // `a branch is expected`: a tag, remote-tracking ref, or commit passed without detach.

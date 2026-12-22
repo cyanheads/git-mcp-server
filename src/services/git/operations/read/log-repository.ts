@@ -32,6 +32,7 @@ export interface LogRepositoryOptions {
   firstParent?: boolean;
   follow?: boolean;
   grep?: string;
+  ignoreCase?: boolean;
   limit?: number;
   noMerges?: boolean;
   paths?: readonly string[];
@@ -50,6 +51,7 @@ export interface LogAppliedFilters {
   firstParent?: boolean;
   follow?: boolean;
   grep?: string;
+  ignoreCase?: boolean;
   limit: number;
   noMerges?: boolean;
   paths?: string[];
@@ -259,6 +261,27 @@ async function resolveDateBounds(
   };
 }
 
+const TEXT_FILTERS = ['author', 'grep', 'pickaxe'] as const;
+const ASCII_LETTER_RE = /[A-Za-z]/;
+const NON_ASCII_CASED_RE = /(?!\p{ASCII})\p{Changes_When_Casemapped}/u;
+
+/**
+ * Says when letter case may be why the text filters matched nothing, or
+ * `undefined` when changing it cannot help. git runs under `LC_ALL=C`, so
+ * `ignoreCase` folds ASCII letters only.
+ */
+function caseHint(options: LogRepositoryOptions): string | undefined {
+  if (options.ignoreCase) {
+    return TEXT_FILTERS.some((field) => NON_ASCII_CASED_RE.test(options[field] ?? ''))
+      ? 'ignoreCase folds ASCII letters only, so match any other letter in its exact case'
+      : undefined;
+  }
+  const fields = TEXT_FILTERS.filter((field) => ASCII_LETTER_RE.test(options[field] ?? ''));
+  return fields.length > 0
+    ? `${new Intl.ListFormat('en').format(fields)} matched case-sensitively; set ignoreCase: true for either case`
+    : undefined;
+}
+
 /**
  * Queries commit history with filtering, optional stat/patch detail, signature
  * verification, and pinned opaque cursor pagination. Never applies a
@@ -309,6 +332,7 @@ export async function logRepository(
     ...(options.grep !== undefined ? { grep: options.grep } : {}),
     ...(options.pickaxe !== undefined ? { pickaxe: options.pickaxe } : {}),
     ...(options.pickaxeRegex ? { pickaxeRegex: true } : {}),
+    ...(options.ignoreCase ? { ignoreCase: true } : {}),
     ...(options.since !== undefined ? { since: options.since } : {}),
     ...(sinceResolved !== undefined ? { sinceResolved } : {}),
     ...(options.until !== undefined ? { until: options.until } : {}),
@@ -343,6 +367,7 @@ export async function logRepository(
   if (follow) args.push('--follow');
   // One flag sets the regex flavor for both, matching -G, which is always extended.
   if (options.author !== undefined || options.grep !== undefined) args.push('--extended-regexp');
+  if (options.ignoreCase) args.push('--regexp-ignore-case');
   if (options.author !== undefined) args.push(`--author=${options.author}`);
   if (options.grep !== undefined) args.push(`--grep=${options.grep}`);
   if (options.pickaxe !== undefined) {
@@ -390,13 +415,12 @@ export async function logRepository(
         hints.push('author matches name or email substrings; check spelling');
       }
       if (options.grep !== undefined) activeLabels.push(`grep=${options.grep}`);
-      if (options.pickaxe !== undefined) {
-        activeLabels.push(`pickaxe=${options.pickaxe}`);
-        // git's POSIX regex has no (?i), so either case takes a bracket class.
-        hints.push(
-          'pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes',
-        );
+      if (options.pickaxe !== undefined) activeLabels.push(`pickaxe=${options.pickaxe}`);
+      if (options.ignoreCase && TEXT_FILTERS.some((field) => options[field] !== undefined)) {
+        activeLabels.push('ignoreCase=true');
       }
+      const letterCase = caseHint(options);
+      if (letterCase !== undefined) hints.push(letterCase);
       if (options.since !== undefined) {
         activeLabels.push(
           sinceResolved !== undefined

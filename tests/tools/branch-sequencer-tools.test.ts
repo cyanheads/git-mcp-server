@@ -20,6 +20,7 @@ import { gitCommitTool } from '@/mcp-server/tools/definitions/git-commit.tool.js
 import { gitDiffTool } from '@/mcp-server/tools/definitions/git-diff.tool.js';
 import { gitMergeTool } from '@/mcp-server/tools/definitions/git-merge.tool.js';
 import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js';
+import { gitResetTool } from '@/mcp-server/tools/definitions/git-reset.tool.js';
 import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js';
 import { gitSetWorkingDirTool } from '@/mcp-server/tools/definitions/git-set-working-dir.tool.js';
 import { gitSwitchTool } from '@/mcp-server/tools/definitions/git-switch.tool.js';
@@ -207,7 +208,7 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       expect(getErrorData(tagTarget).code).toBe(JsonRpcErrorCode.NotFound);
       expect(getErrorData(tagTarget).data?.reason).toBe('branch_not_found');
       expect(getErrorData(tagTarget).data?.recovery).toEqual({
-        hint: "List branches with git_list_refs { kind: 'branches', scope: 'all' }; pass create: true for a new branch, or detach: true for a tag or commit.",
+        hint: "List branches with git_list_refs { kind: 'branches', scope: 'all' }. For a remote-tracking name such as origin/topic, call git_switch { target: 'topic', create: true, startPoint: 'origin/topic', track: true }; otherwise pass create: true for a new branch, or detach: true for a tag or commit.",
       });
     });
 
@@ -789,6 +790,54 @@ describe('Branch, tag, and sequencer tools (real git)', () => {
       });
       expect(res.isError).not.toBe(true);
       expect(getStructured(res).result).toBe('up-to-date');
+    });
+
+    it('says when message was not used, on a fast-forward whose steps then record it', async () => {
+      repo.git(['checkout', '-b', 'ff-topic']);
+      await repo.commitFile('README.md', '# Edited\n', 'feat: edit');
+      await repo.commitFile('ff.txt', 'ff\n', 'feat: ff');
+      repo.git(['checkout', 'main']);
+      const notice =
+        'Fast-forwarded, so no merge commit was created and message was not used. To record a merge commit, call git_reset { mode: "keep", target: previousHead }, then merge again with fastForward: "never".';
+
+      const merge = { path: repo.dir, ref: 'ff-topic', message: 'Merge ff-topic: adds ff' };
+      const ff = await runToolContract(gitMergeTool, merge);
+      expect(getStructured(ff)).toMatchObject({ result: 'fast-forward', notice });
+      expect(getText(ff.content)).toContain(notice);
+
+      // The steps in the notice, as given.
+      await runToolContract(gitResetTool, {
+        path: repo.dir,
+        mode: 'keep',
+        target: getStructured(ff).previousHead,
+      });
+      const recorded = await runToolContract(gitMergeTool, { ...merge, fastForward: 'never' });
+      expect(getStructured(recorded).result).toBe('merged');
+      expect(getStructured(recorded)).not.toHaveProperty('notice');
+      expect(repo.git(['log', '-1', '--format=%B']).trim()).toBe(merge.message);
+    });
+
+    it('says when message was not used because nothing was merged, squash included, and only when one was given', async () => {
+      repo.git(['branch', 'same']);
+      const notice = 'Already up to date, so nothing was merged and message was not used.';
+      for (const extra of [{}, { squash: true }, { fastForward: 'never' as const }]) {
+        const args = { path: repo.dir, ref: 'same', ...extra };
+        const res = await runToolContract(gitMergeTool, { ...args, message: 'Merge same' });
+        expect(getStructured(res)).toMatchObject({ result: 'up-to-date', notice });
+        expect(getText(res.content)).toContain(notice);
+        const silent = await runToolContract(gitMergeTool, args);
+        expect(getStructured(silent)).not.toHaveProperty('notice');
+      }
+    });
+
+    it('names no reset when message was not used on a branch that had no commits', async () => {
+      const tip = repo.git(['rev-parse', 'main']).trim();
+      repo.git(['switch', '--orphan', 'fresh']);
+      const res = await runToolContract(gitMergeTool, { path: repo.dir, ref: tip, message: 'm' });
+      expect(getStructured(res)).toMatchObject({
+        result: 'fast-forward',
+        notice: 'Fast-forwarded, so no merge commit was created and message was not used.',
+      });
     });
 
     it('suggests committing or resetting a conflicted squash, which leaves no merge to continue', async () => {

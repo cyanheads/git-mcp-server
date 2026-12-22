@@ -1,27 +1,29 @@
 /**
  * @fileoverview `diffRepository` backing `git_diff`: diffing across the
  * comparison matrix with generated lock-file exclusion, file-boundary byte
- * budgeting, and untracked-file support via `git diff --no-index`.
+ * budgeting, and untracked files as additions.
  * @module services/git/operations/read/diff-repository
  */
 
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { JsonRpcErrorCode, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { classifyGitStderr, getGitRunner } from '../../git-runner.js';
 import {
-  isGeneratedLockFile,
-  type NumstatEntry,
-  parseNumstatZ,
-  splitAndBudgetPatch,
-} from '../../parsers/diff.js';
+  JsonRpcErrorCode,
+  McpError,
+  notFound,
+  validationError,
+} from '@cyanheads/mcp-ts-core/errors';
+import { classifyGitStderr, getGitRunner } from '../../git-runner.js';
+import { measureFilePatches, splitAndBudgetPatch } from '../../parsers/diff.js';
 import { assertWorkingTree } from '../../repository-layout.js';
-import type { DiffFileStat, DiffResult, ResolvedRepo } from '../../types.js';
+import type { DiffResult, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
 import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import { DEFAULT_DIFF_MAX_BYTES } from './omitted-patches.js';
+import { diffUntrackedFiles } from './untracked-files-diff.js';
 
 /** Options for `diffRepository`. */
 export interface DiffRepositoryOptions {
@@ -42,27 +44,46 @@ export interface DiffRepositoryOptions {
 export interface DiffRepositoryResult {
   comparison: string;
   diff: DiffResult;
-  /** Zero-result guidance, or the untracked file cap when it applied. */
+  /** Zero-result guidance, and what git could not read or the untracked listing leaves out. */
   notice?: string;
+  /** Each tracked file's own patch size by path, present only when `maxBytes` dropped a file's hunks. */
+  patchBytes?: ReadonlyMap<string, number>;
   /** `maxBytes`, present (with `truncatedShown`) only when it dropped a file's hunks. */
   truncatedCap?: number;
   /** Patch bytes returned when `maxBytes` dropped a file's hunks. */
   truncatedShown?: number;
 }
 
-/**
- * The empty side of a `--no-index` diff. git reads this literal name as "no
- * file" on every platform, where `os.devNull` is `\\.\nul` on Windows, a path
- * git cannot open and reports as an empty diff.
- */
-const NULL_DEVICE = '/dev/null';
-
 /** git's line naming the object it needed to be a commit. */
 const NON_COMMIT_OBJECT = /^error: object ([0-9a-f]+) is a (blob|tree), not a commit$/m;
 
-const MAX_UNTRACKED_DIFF_FILES = 200;
-/** Untracked files whose `--numstat` line counts are read in parallel. */
-const UNTRACKED_NUMSTAT_CHUNK = 4;
+/** git's line for a `base...head` range whose sides have no merge base. */
+const NO_MERGE_BASE = /^fatal: .+: no merge base$/m;
+
+/** Pathspec magic that only spells out a plain path from the repository root. */
+const PLAIN_PATH_MAGIC = /^:(?:\/(?![/!^:])|\((?:top|literal)(?:,(?:top|literal))*\))/;
+
+/**
+ * Says whether the single `paths` entry of a blob comparison names something
+ * git could compare the blob with: `missing` when nothing is there, `other` for
+ * a directory, a special file, or a pathspec that is not one plain path, and
+ * `file` for the rest, one whose directory cannot be searched included.
+ */
+async function classifyWorkingTreeSide(
+  root: string,
+  pathspec: string,
+): Promise<'file' | 'missing' | 'other'> {
+  const plainPath = pathspec.replace(PLAIN_PATH_MAGIC, '');
+  if (plainPath.startsWith(':')) return 'other';
+  try {
+    // `join`, not `resolve`: a trailing slash still asks for a directory, as it does for git.
+    const stat = await fs.lstat(path.join(root, plainPath));
+    return stat.isFile() || stat.isSymbolicLink() ? 'file' : 'other';
+  } catch (error) {
+    const { code } = error as NodeJS.ErrnoException;
+    return code === 'ENOENT' || code === 'ENOTDIR' ? 'missing' : 'file';
+  }
+}
 
 /** Builds the `no_merge_base` refusal for a `mergeBase` side that names a blob or tree. */
 function mergeBaseNeedsCommits(
@@ -86,7 +107,7 @@ function mergeBaseNeedsCommits(
 /**
  * Computes repository differences across the 5-row comparison matrix, applies
  * generated lock-file exclusion and file-boundary `maxBytes` budgeting, and
- * optionally includes untracked files via `git diff --no-index` (never `add -N`).
+ * optionally includes untracked files (`diffUntrackedFiles`).
  */
 export async function diffRepository(
   repo: ResolvedRepo,
@@ -103,7 +124,7 @@ export async function diffRepository(
   const contextLines = options.contextLines ?? 3;
   const detail = options.detail ?? 'patch';
   const excludeGenerated = options.excludeGenerated ?? true;
-  const maxBytes = options.maxBytes ?? 100_000;
+  const maxBytes = options.maxBytes ?? DEFAULT_DIFF_MAX_BYTES;
   const paths = options.paths;
 
   if ((head !== undefined || mergeBase) && base === undefined) {
@@ -153,10 +174,10 @@ export async function diffRepository(
         if (nonCommit !== null) throw mergeBaseNeedsCommits(nonCommit, { base });
         const mbLower = mbRes.stderr.toLowerCase();
         if (mbRes.exitCode === 1) {
-          throw validationError(
-            `No merge base exists between "${base}" and HEAD (unrelated histories).`,
-            { reason: 'no_merge_base', base },
-          );
+          throw validationError(`No merge base was found between "${base}" and HEAD.`, {
+            reason: 'no_merge_base',
+            base,
+          });
         }
         if (
           mbLower.includes('not a valid object name') ||
@@ -167,6 +188,9 @@ export async function diffRepository(
           throw validationError(`No merge base exists between "${base}" and HEAD${detailMsg}.`, {
             reason: 'no_merge_base',
             base,
+            recovery: {
+              hint: 'Set mergeBase: false to compare directly without a merge base, or make an initial commit on HEAD first.',
+            },
           });
         }
         throw classifyGitStderr(mbRes.stderr, { command: 'merge-base', exitCode: mbRes.exitCode });
@@ -219,9 +243,9 @@ export async function diffRepository(
     if (head !== undefined && mergeBase) {
       const nonCommit = NON_COMMIT_OBJECT.exec(stderr);
       if (nonCommit !== null) throw mergeBaseNeedsCommits(nonCommit, { base, head }, error);
-      if (stderr.toLowerCase().includes('no merge base')) {
+      if (NO_MERGE_BASE.test(stderr)) {
         throw validationError(
-          `No merge base exists between "${base}" and "${head}" (unrelated histories).`,
+          `No merge base was found between "${base}" and "${head}".`,
           { reason: 'no_merge_base', base, head },
           { cause: error },
         );
@@ -230,6 +254,19 @@ export async function diffRepository(
       // git answers a file it cannot compare with its usage text, which names neither side.
       for (const [ref, sha] of sides) {
         if ((await resolveRefSha(repo.root, `${sha}^{blob}`, ctx)) === null) continue;
+        const [filePath] = paths ?? [];
+        if (filePath !== undefined && paths?.length === 1 && isWorkingTreeComparison) {
+          const side = await classifyWorkingTreeSide(repo.root, filePath);
+          if (side === 'missing') {
+            throw notFound(
+              `File "${filePath}" is not present in the working tree, so "${ref}" has nothing to compare with.`,
+              { reason: 'file_not_found', filePath },
+              { cause: error },
+            );
+          }
+          // One file against one file: git's own error says what stopped it.
+          if (side === 'file') throw error;
+        }
         throw validationError(
           `git cannot compare ${comparison}: "${ref}" names a file, which it compares only with another file or with the one working-tree file that paths names.`,
           { reason: 'incomparable_refs', ref },
@@ -240,9 +277,9 @@ export async function diffRepository(
     throw error;
   }
 
-  const { files } = stats;
+  let { files } = stats;
   let totalInsertions = stats.totals.insertions;
-  const truncatedFiles: string[] = [];
+  let truncatedFiles: string[] = [];
   let patch = '';
   // True once maxBytes drops a file's hunks; the untracked file cap is reported separately.
   let patchCut = false;
@@ -252,121 +289,32 @@ export async function diffRepository(
     patch = budgeted.patch;
     if (budgeted.truncatedFiles.length > 0) {
       patchCut = true;
-      truncatedFiles.push(...budgeted.truncatedFiles);
+      truncatedFiles = budgeted.truncatedFiles;
       const truncatedSet = new Set(budgeted.truncatedFiles);
       for (const file of files) {
         if (truncatedSet.has(file.path)) file.truncated = true;
       }
     }
   }
-  let usedBytes = Buffer.byteLength(patch, 'utf8');
 
   // Untracked files (working-tree comparisons only, never mutating the index).
-  let untrackedProcessed = 0;
-  let untrackedOverCap = 0;
+  const notices: string[] = stats.unreadNotice === undefined ? [] : [stats.unreadNotice];
   if (includeUntracked && isWorkingTreeComparison) {
-    const lsRes = await runner.exec(
-      ['ls-files', '-o', '--exclude-standard', '-z', ...pathArgs],
-      { cwd: repo.root },
+    const usedBytes = Buffer.byteLength(patch, 'utf8');
+    const untracked = await diffUntrackedFiles(
+      repo,
+      { contextLines, detail, excludeGenerated, maxBytes, pathArgs, usedBytes },
       ctx,
     );
-    const untrackedPaths = lsRes.stdout.split('\0').filter((entry) => entry.length > 0);
-    await assertRepoFilePathsInsideBaseDir(repo.root, untrackedPaths, ctx);
-
-    const readNumstat = async (relPath: string): Promise<NumstatEntry | undefined> => {
-      const res = await runner.exec(
-        ['diff', '--no-index', '--numstat', '-z', '--', NULL_DEVICE, relPath],
-        { cwd: repo.root, allowNonZeroExit: [1] },
-        ctx,
-      );
-      // An empty file prints no numstat line.
-      return parseNumstatZ(res.stdout)[0];
-    };
-    let chunkNumstats: (NumstatEntry | undefined)[] = [];
-
-    for (const [index, relPath] of untrackedPaths.entries()) {
-      const excluded = excludeGenerated && isGeneratedLockFile(relPath);
-      const overFileCap = untrackedProcessed >= MAX_UNTRACKED_DIFF_FILES;
-
-      // Past the file cap or an exhausted byte budget, list the file without spawning git.
-      if (overFileCap || (detail === 'patch' && usedBytes >= maxBytes)) {
-        files.push({
-          path: relPath,
-          change: 'added',
-          insertions: 0,
-          deletions: 0,
-          binary: false,
-          ...(excluded ? { excluded: true } : { truncated: true }),
-        });
-        if (!excluded) {
-          truncatedFiles.push(relPath);
-          if (overFileCap) untrackedOverCap += 1;
-          else patchCut = true;
-        }
-        continue;
-      }
-
-      untrackedProcessed += 1;
-      /**
-       * The files diffed here are always a prefix of the list (the cap and an
-       * exhausted budget skip every file after them), so each chunk's first
-       * file reads the whole chunk's line counts in parallel. A chunk the
-       * budget cuts short leaves its remaining reads unused.
-       */
-      if (index % UNTRACKED_NUMSTAT_CHUNK === 0) {
-        chunkNumstats = await Promise.all(
-          untrackedPaths
-            .slice(index, Math.min(index + UNTRACKED_NUMSTAT_CHUNK, MAX_UNTRACKED_DIFF_FILES))
-            .map(readNumstat),
-        );
-      }
-      const numstat = chunkNumstats[index % UNTRACKED_NUMSTAT_CHUNK];
-      const insertions = numstat?.insertions ?? 0;
-      totalInsertions += insertions;
-
-      const fileEntry: DiffFileStat = {
-        path: relPath,
-        change: 'added',
-        insertions,
-        deletions: 0,
-        binary: numstat?.binary ?? false,
-        ...(excluded ? { excluded: true } : {}),
-      };
-      files.push(fileEntry);
-      if (detail !== 'patch' || excluded) continue;
-
-      /**
-       * Skip the spawn when the file alone overruns the budget. lstat, not stat:
-       * `diff --no-index` shows a symlink's target path, not the file it points to.
-       */
-      const { size } = await fs.lstat(path.resolve(repo.root, relPath));
-      const filePatch =
-        usedBytes + size > maxBytes
-          ? undefined
-          : (
-              await runner.exec(
-                ['diff', '--no-index', `-U${contextLines}`, '--', NULL_DEVICE, relPath],
-                { cwd: repo.root, allowNonZeroExit: [1] },
-                ctx,
-              )
-            ).stdout;
-      const filePatchBytes = filePatch === undefined ? 0 : Buffer.byteLength(filePatch, 'utf8');
-      if (filePatch !== undefined && usedBytes + filePatchBytes <= maxBytes) {
-        patch += filePatch;
-        usedBytes += filePatchBytes;
-      } else {
-        fileEntry.truncated = true;
-        truncatedFiles.push(relPath);
-        patchCut = true;
-        usedBytes = maxBytes;
-      }
-    }
+    files = [...files, ...untracked.files];
+    totalInsertions += untracked.insertions;
+    patch += untracked.patch;
+    patchCut ||= untracked.patchCut;
+    truncatedFiles = [...truncatedFiles, ...untracked.truncatedFiles];
+    notices.push(...untracked.notices);
   }
 
-  let notice: string | undefined;
-  if (untrackedOverCap > 0) {
-    notice = `Diffed the first ${MAX_UNTRACKED_DIFF_FILES} untracked files; truncatedFiles lists the remaining ${untrackedOverCap} without line counts or hunks. Call git_diff with paths to diff them.`;
-  } else if (files.length === 0) {
+  if (files.length === 0) {
     const fragments: string[] = [];
     if (base !== undefined && head !== undefined) {
       fragments.push(`No differences between ${base} and ${head}.`);
@@ -382,7 +330,7 @@ export async function diffRepository(
     if (fragments.length === 0) {
       fragments.push(`No differences in ${comparison}.`);
     }
-    notice = fragments.join(' ');
+    notices.unshift(...fragments);
   }
 
   const diff: DiffResult = {
@@ -399,9 +347,13 @@ export async function diffRepository(
   return {
     comparison,
     diff,
-    ...(notice !== undefined ? { notice } : {}),
+    ...(notices.length > 0 ? { notice: notices.join(' ') } : {}),
     ...(patchCut
-      ? { truncatedShown: Buffer.byteLength(patch, 'utf8'), truncatedCap: maxBytes }
+      ? {
+          truncatedShown: Buffer.byteLength(patch, 'utf8'),
+          truncatedCap: maxBytes,
+          patchBytes: measureFilePatches(patchRes?.stdout ?? ''),
+        }
       : {}),
   };
 }

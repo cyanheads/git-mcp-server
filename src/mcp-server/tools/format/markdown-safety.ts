@@ -7,7 +7,7 @@
  */
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { hasAsciiControlChar } from '../schemas/input-schemas.js';
+import { hasAsciiControlChar } from '@/services/git/ascii-control-char.js';
 
 /** Length of the longest run of consecutive backticks in `text`. */
 function longestBacktickRun(text: string): number {

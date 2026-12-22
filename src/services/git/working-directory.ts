@@ -244,14 +244,22 @@ function isPathInsideDir(candidateReal: string, baseReal: string): boolean {
  * names no single local folder. `fileURLToPath` reads a missing path as `/` and
  * drops a raw `?` or `#` with everything after it, so `file://` would name the
  * whole filesystem and `file:///work/#app` the folder that holds `#app`.
+ *
+ * A client that prefixes `file://` to its Windows working directory sends
+ * `file://C:\work\app`, whose only separators are backslashes; it names that folder.
+ *
+ * `windows` picks whose path rules apply; it defaults to the host's.
  */
-function clientRootPath(uri: string): string | undefined {
+export function clientRootPath(
+  uri: string,
+  windows: boolean = process.platform === 'win32',
+): string | undefined {
   const prefix = 'file://';
-  if (!uri.startsWith(prefix) || !uri.includes('/', prefix.length) || /[?#]/.test(uri)) {
-    return undefined;
-  }
+  if (!uri.startsWith(prefix) || /[?#]/.test(uri)) return undefined;
+  const rest = uri.slice(prefix.length);
+  if (!rest.includes('/') && !/^[a-zA-Z]:\\/.test(rest)) return undefined;
   try {
-    return fileURLToPath(uri);
+    return fileURLToPath(uri, { windows });
   } catch {
     return undefined;
   }
@@ -599,8 +607,25 @@ export async function assertLocalUrlInsideBaseDir(
   const baseDirs = await resolveBaseDirs(ctx);
   if (baseDirs === undefined) return;
 
-  const localPath = isFileUrl ? fileUrlLocalPath(url) : url;
+  await assertRepoPathInsideBaseDirs(
+    url,
+    isFileUrl ? fileUrlLocalPath(url) : url,
+    baseDirs,
+    baseCwd,
+  );
+}
 
+/**
+ * The containment check behind {@link assertLocalUrlInsideBaseDir} and
+ * {@link assertCloneSourceAllowed} for `localPath`, the path git reads out of
+ * `url`; a relative one starts at `baseCwd`.
+ */
+async function assertRepoPathInsideBaseDirs(
+  url: string,
+  localPath: string,
+  baseDirs: readonly string[],
+  baseCwd: string,
+): Promise<void> {
   // git reads a leading `[host]` or a `user@[host]` before the path (connect.c `host_end()`).
   if (localPath.startsWith('[') || localPath.includes('@[')) {
     throw invalidLocalUrl(
@@ -707,8 +732,14 @@ function localUrlRepoPaths(url: string, baseCwd: string): string[] | undefined {
  */
 export async function assertLocalUrlNotEmbedded(url: string, baseCwd?: string): Promise<void> {
   const repoPaths = localUrlRepoPaths(url, baseCwd ?? process.cwd());
-  if (repoPaths === undefined) return;
+  if (repoPaths !== undefined) await assertRepoPathsNotEmbedded(url, repoPaths);
+}
 
+/** The refusal behind {@link assertLocalUrlNotEmbedded}, for the absolute paths git may open for `url`. */
+async function assertRepoPathsNotEmbedded(
+  url: string,
+  repoPaths: readonly string[],
+): Promise<void> {
   for (const candidate of new Set(repoPaths.flatMap((p) => [...localRepoCandidates(p)]))) {
     const resolved = await resolvePhysicalPath(candidate);
     let gitDir: string | undefined;
@@ -733,6 +764,71 @@ export async function assertLocalUrlNotEmbedded(url: string, baseCwd?: string): 
         containingRepository,
       );
     }
+  }
+}
+
+/** True when `lstat` finds an entry; a path it cannot walk is one git cannot open either. */
+function isOnDisk(targetPath: string): Promise<boolean> {
+  return fs.lstat(targetPath).then(
+    () => true,
+    () => false,
+  );
+}
+
+/**
+ * True when `git clone` run from `baseCwd` could open `url` on this machine
+ * rather than over the network: a path, a `file://` URL, or text that also
+ * names something on disk (clone.c `get_repo_path()`).
+ */
+export async function isLocalCloneSource(url: string, baseCwd: string): Promise<boolean> {
+  return FILE_URL_RE.test(url) || !isNetworkUrl(url) || (await isCloneArgumentOnDisk(url, baseCwd));
+}
+
+/** True when any path clone may open for `url`, read as a path under `baseCwd`, exists. */
+async function isCloneArgumentOnDisk(url: string, baseCwd: string): Promise<boolean> {
+  for (const candidate of localRepoCandidates(`${baseCwd}${path.sep}${url}`)) {
+    if (await isOnDisk(candidate)) return true;
+  }
+  return false;
+}
+
+/**
+ * Asserts that a clone of `url` run from `baseCwd` opens no repository outside
+ * `GIT_BASE_DIR` and no embedded one, whichever way git reads the text: as the
+ * URL it looks like, and as a path ({@link isLocalCloneSource}). Fetch, pull,
+ * and push read it only as a URL, so {@link assertLocalUrlInsideBaseDir} and
+ * {@link assertLocalUrlNotEmbedded} are enough for them.
+ *
+ * @throws {McpError} As those two do.
+ */
+export async function assertCloneSourceAllowed(
+  url: string,
+  ctx: Context,
+  baseCwd: string = process.cwd(),
+): Promise<void> {
+  await assertLocalUrlInsideBaseDir(url, ctx, baseCwd);
+  await assertLocalUrlNotEmbedded(url, baseCwd);
+  // Neither a URL nor scp-style: the checks above already read it as a path.
+  if (!FILE_URL_RE.test(url) && !isNetworkUrl(url)) return;
+
+  const asPath = `${baseCwd}${path.sep}${url}`;
+  if (await isCloneArgumentOnDisk(url, baseCwd)) {
+    const baseDirs = await resolveBaseDirs(ctx);
+    if (baseDirs !== undefined) await assertRepoPathInsideBaseDirs(url, url, baseDirs, baseCwd);
+    await assertRepoPathsNotEmbedded(url, [asPath]);
+    return;
+  }
+
+  // Refused whether or not the target exists, so the answer never tells a caller what lies outside.
+  const [leading = ''] = url.split('/', 1);
+  if (!(await isOnDisk(`${baseCwd}${path.sep}${leading}`))) return;
+  const baseDirs = await resolveBaseDirs(ctx);
+  if (
+    baseDirs !== undefined &&
+    isInsideBaseDirs(await resolveRealPathNearestAncestor(baseCwd), baseDirs) &&
+    !isInsideBaseDirs(await resolvePhysicalPath(asPath), baseDirs)
+  ) {
+    throw outsideBaseDir(`Local URL "${redactCredentials(url)}"`, baseDirs);
   }
 }
 

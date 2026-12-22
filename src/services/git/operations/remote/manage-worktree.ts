@@ -7,24 +7,34 @@
 
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
-import { conflict, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
+import { conflict, type McpError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import {
   classifyGitStderr,
   getGitRunner,
   redactCredentials,
   withRepoWriteLock,
 } from '../../git-runner.js';
+import {
+  findRepositoriesOverTrackedFiles,
+  nestedRepositoryError,
+} from '../../nested-repositories.js';
 import { pathExists } from '../../path-exists.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
-import type { RecoveryEntry, WorktreeRef } from '../../types.js';
+import type { FailedHook, GitRunResult, RecoveryEntry, WorktreeRef } from '../../types.js';
 import {
   assertPathInsideBaseDir,
   resolveRealPathNearestAncestor,
   resolveRepository,
 } from '../../working-directory.js';
+import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
-import { getHeadSha, readCurrentBranch } from '../ref-resolution.js';
+import { getHeadSha, readCurrentBranch, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import {
+  ambiguousBranchError,
+  findTrackingBranches,
+  quoteCandidates,
+} from '../tracking-branches.js';
 import { listWorktrees } from '../worktree-listing.js';
 
 /** Input parameters for `manageWorktree`. */
@@ -111,6 +121,30 @@ function assertWorktreePathContained(
   });
 }
 
+/**
+ * `hook_rejected` for a worktree that is not there. git creates the branch
+ * first and removes a worktree it could not finish, so the branch can stay.
+ */
+async function stoppedAddError(
+  root: string,
+  worktreePath: string,
+  input: ManageWorktreeInput,
+  res: GitRunResult,
+  failedHook: FailedHook,
+  ctx: Context,
+): Promise<McpError> {
+  const keptBranch =
+    input.branch !== undefined &&
+    (await resolveRefSha(root, `refs/heads/${input.branch}`, ctx)) !== null;
+  return hookRejectedError(res, failedHook, {
+    command: 'worktree add',
+    state: `There is no worktree at "${worktreePath}"${keptBranch ? `, but branch "${input.branch}" was created` : ''}.`,
+    hint: keptBranch
+      ? `Fix what data.hookOutput reports, then call git_worktree again with commitish: ${JSON.stringify(input.branch)} and no branch, since the branch exists now.`
+      : 'Fix what data.hookOutput reports, then call git_worktree again with the same input.',
+  });
+}
+
 /** Adds a linked worktree, mapping git's refusals to typed errors. */
 async function addWorktree(
   root: string,
@@ -143,11 +177,22 @@ async function addWorktree(
   // git exits 255, not 128, when `-b` names a branch that already exists.
   const res = await getGitRunner().exec(
     addArgs,
-    { cwd: root, isWrite: true, allowNonZeroExit: [1, 128, 255] },
+    {
+      cwd: root,
+      isWrite: true,
+      allowNonZeroExit: [1, 128, 255],
+      blockingHooks: ['post-checkout', 'reference-transaction'],
+    },
     ctx,
   );
 
-  if (res.exitCode !== 0) {
+  const failedHook = failedHookOf(res);
+  // git runs post-checkout last, in a worktree that is complete.
+  const isAdded = failedHook?.name === 'post-checkout' && (await pathExists(worktreePath));
+  if (failedHook !== undefined && !isAdded) {
+    throw await stoppedAddError(root, worktreePath, input, res, failedHook, ctx);
+  }
+  if (res.exitCode !== 0 && !isAdded) {
     const lower = res.stderr.toLowerCase();
     if (lower.includes('already used by worktree') || lower.includes('already checked out at')) {
       // With neither branch nor commitish, git checks out the branch named after the worktree directory.
@@ -163,11 +208,26 @@ async function addWorktree(
         ...(input.branch !== undefined ? { branch: input.branch } : {}),
       });
     }
-    if (input.commitish !== undefined && lower.includes('invalid reference')) {
-      throw notFound(
-        `Commit-ish "${input.commitish}" does not name a branch, tag, or commit in this repository.`,
-        { reason: 'ref_not_found', ref: input.commitish },
-      );
+    if (
+      input.commitish !== undefined &&
+      (await resolveRefSha(root, `${input.commitish}^{commit}`, ctx)) === null
+    ) {
+      const { candidates, guess } = await findTrackingBranches(root, input.commitish, ctx);
+      // Git guesses a remote's branch only when the commitish also names the branch to create.
+      const guesses = input.branch === undefined && !input.detach;
+      if (guesses && guess === null && candidates.length > 1) {
+        throw ambiguousBranchError(input.commitish, candidates);
+      }
+      if (!guesses || guess === null) {
+        throw notFound(
+          `Commit-ish "${input.commitish}" does not name a branch, tag, or commit in this repository${candidates.length > 0 ? `; matching remote-tracking branches: ${quoteCandidates(candidates)}` : ''}.`,
+          {
+            reason: 'ref_not_found',
+            ref: input.commitish,
+            ...(candidates.length > 0 ? { candidates } : {}),
+          },
+        );
+      }
     }
     if (lower.includes('already exists')) {
       throw conflict(`Worktree destination "${worktreePath}" already exists.`, {
@@ -183,8 +243,11 @@ async function addWorktree(
     readCurrentBranch(worktreePath, ctx),
   ]);
 
+  const guidance = `Pass path: "${worktreePath}" on subsequent tool calls so this worktree stays isolated from the main working tree's index.`;
   ctx.enrich.notice(
-    `Pass path: "${worktreePath}" on subsequent tool calls so this worktree stays isolated from the main working tree's index.`,
+    failedHook !== undefined
+      ? `${guidance}\n\n${hookFailedAfterNotice('The worktree', res, failedHook)}`
+      : guidance,
   );
 
   return {
@@ -210,7 +273,15 @@ async function removeWorktree(
   );
 
   let capture: RecoveryEntry | null = null;
-  if (input.force && (await pathExists(target.path))) {
+  const targetExists = await pathExists(target.path);
+  // Git deletes these with or without `force`: it sees only the tracked files around them.
+  const nestedRepositories = targetExists
+    ? await findRepositoriesOverTrackedFiles(target.path, runner, ctx)
+    : [];
+  if (nestedRepositories.length > 0 && !input.force) {
+    throw nestedRepositoryError('git_worktree', nestedRepositories);
+  }
+  if (input.force && targetExists) {
     // The worktree's own git dir holds its index; the capture lands in the shared object store.
     const gitDirRes = await runner.exec(
       ['rev-parse', '--git-dir'],
@@ -235,6 +306,13 @@ async function removeWorktree(
     ]);
 
     const untrackedPaths = untrackedRes.stdout.split('\0').filter((p) => p.length > 0);
+    // Git lists an untracked nested repository as one entry ending in a slash.
+    for (const untracked of untrackedPaths) {
+      if (untracked.endsWith('/')) nestedRepositories.push(untracked.slice(0, -1));
+    }
+    if (nestedRepositories.length > 0) {
+      throw nestedRepositoryError('git_worktree', nestedRepositories.sort());
+    }
     const hasTrackedChanges =
       status.staged.length > 0 || status.unstaged.length > 0 || status.conflicts.length > 0;
 
@@ -264,7 +342,13 @@ async function removeWorktree(
 
   const res = await runner.exec(
     removeArgs,
-    { cwd: root, isWrite: true, allowNonZeroExit: [1, 128] },
+    {
+      cwd: root,
+      isWrite: true,
+      allowNonZeroExit: [1, 128],
+      // git runs `git status` here, and refuses a plain remove over the untracked files it lists.
+      configOverrides: { 'status.showUntrackedFiles': 'normal' },
+    },
     ctx,
   );
 

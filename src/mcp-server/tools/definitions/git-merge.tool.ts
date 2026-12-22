@@ -18,6 +18,7 @@ import { renderConflicts } from '../format/repository-state.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import {
   optionalNonBlank,
@@ -87,7 +88,7 @@ export const gitMergeTool = tool('git_merge', {
         'For `mode: "start"`, stage merged changes without creating a merge commit (`--squash`). Incompatible with `fastForward: "never"`.',
       ),
     message: optionalNonBlank(safeTextSchema.max(10_000)).describe(
-      'For `mode: "start"`, custom merge commit message (or pre-filled `git_commit` suggestion message when `squash: true`).',
+      'For `mode: "start"`, custom merge commit message (or pre-filled `git_commit` suggestion message when `squash: true`). Not used when no merge commit results, as on a fast-forward; `notice` says so.',
     ),
     strategy: z
       .enum(['ort', 'recursive', 'octopus', 'ours', 'subtree'])
@@ -149,9 +150,14 @@ export const gitMergeTool = tool('git_merge', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe('Says that `message` was not used because no merge commit was created.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -216,6 +222,14 @@ export const gitMergeTool = tool('git_merge', {
       retryable: true,
       recovery:
         'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Starting or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused abort leaves the merge in progress.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
     },
     {
@@ -297,7 +311,7 @@ export const gitMergeTool = tool('git_merge', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress.',
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a reference-transaction hook (data.hook) refused to move the branch or to abort; the message says what state it left.',
       recovery:
         "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
       thrownBy: 'service',
@@ -329,7 +343,7 @@ export const gitMergeTool = tool('git_merge', {
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
-    return mergeOperation(
+    const { notice, ...result } = await mergeOperation(
       repo,
       {
         mode: input.mode,
@@ -344,6 +358,8 @@ export const gitMergeTool = tool('git_merge', {
       },
       ctx,
     );
+    if (notice !== undefined) ctx.enrich.notice(notice);
+    return result;
   },
   format(result) {
     const lines: string[] = [

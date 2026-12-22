@@ -14,7 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { initServerConfig, resetServerConfig } from '@/config/server-config.js';
 import { gitBlameTool } from '@/mcp-server/tools/definitions/git-blame.tool.js';
 import { gitBranchTool } from '@/mcp-server/tools/definitions/git-branch.tool.js';
@@ -190,6 +190,62 @@ describe('Read tools (real git)', () => {
   // 2. git_status
   // ==========================================================================
   describe('git_status', () => {
+    it.skipIf(process.getuid?.() === 0)(
+      'says when a directory git could not read may hide changes',
+      async () => {
+        await repo.commitFile('sealed/tracked.txt', 'one\n', 'feat: tracked under sealed');
+        await repo.writeFile('sealed/tracked.txt', 'two\n');
+        const sealed = path.join(repo.dir, 'sealed');
+        const unread =
+          'git could not read everything under "sealed/" (Permission denied), so changes there may be missing or shown as deletions.';
+        const status = async (input: { includeUntracked?: boolean } = {}) =>
+          await runToolContract(gitStatusTool, { path: repo.dir, ...input });
+
+        try {
+          await fs.chmod(sealed, 0o000);
+          for (const input of [{}, { includeUntracked: false }]) {
+            const res = await status(input);
+            expect(getStructured(res)).toMatchObject({ isClean: true, notice: unread });
+            expect(getStructured(res)).not.toHaveProperty('unreadNotice');
+            expect(getText(res.content)).toContain('could not read everything under');
+          }
+          const session = await runToolContract(gitSetWorkingDirTool, { path: repo.dir });
+          expect(getStructured(session)).toMatchObject({ snapshotWarnings: [unread] });
+        } finally {
+          await fs.chmod(sealed, 0o755);
+        }
+
+        const readable = getStructured(await status());
+        expect(readable).toMatchObject({ isClean: false });
+        expect(readable).not.toHaveProperty('notice');
+      },
+    );
+
+    it.skipIf(process.getuid?.() === 0)(
+      'does not take a filter or a global attributes file for a directory git could not read',
+      async () => {
+        const home = await createTempDir();
+        onTestFinished(home.cleanup);
+        const attributesFile = path.join(home.dir, '.gitattributes');
+        await fs.writeFile(attributesFile, '*.x text\n', { mode: 0o000 });
+        repo.git(['config', 'core.attributesFile', attributesFile]);
+        repo.git([
+          'config',
+          'filter.noisy.clean',
+          "echo 'data/model.bin: Permission denied' >&2; cat",
+        ]);
+        await repo.writeFile('.gitattributes', '*.flt filter=noisy\n');
+        await repo.commitFile('a.flt', '1\n', 'feat: filtered');
+        await repo.writeFile('a.flt', '2\n');
+
+        for (const definition of [gitStatusTool, gitDiffTool] as const) {
+          const res = await runToolContract(definition, { path: repo.dir });
+          expect(getText(res.content)).toContain('a.flt');
+          expect(getText(res.content)).not.toContain('could not read');
+        }
+      },
+    );
+
     it('reports clean status, staged rename with spaces, and includeUntracked: false', async () => {
       const cleanRes = await runToolContract(gitStatusTool, { path: repo.dir });
       expect(cleanRes.isError).not.toBe(true);
@@ -950,6 +1006,197 @@ describe('Read tools (real git)', () => {
           totals: { files: 1, insertions: 2, deletions: 0 },
         });
       });
+
+      it('reports a paths entry missing from the working tree as file_not_found', async () => {
+        await repo.commitFile('src/old.ts', 'export const a = 1;\n', 'feat: add old');
+        repo.git(['mv', 'src/old.ts', 'src/new.ts']);
+        repo.git(['commit', '-m', 'refactor: rename']);
+        const base = 'HEAD~1:src/old.ts';
+        const cases = [
+          { paths: ['src/old.ts'] },
+          { paths: ['gone-dir/'], detail: 'files' as const },
+          // A parent that is a file: git's stat fails with "Not a directory".
+          { paths: ['src/new.ts/old.ts'] },
+          { paths: [':(top)src/old.ts'] },
+        ];
+
+        for (const input of cases) {
+          const res = await runToolContract(gitDiffTool, { path: repo.dir, base, ...input });
+          const label = JSON.stringify(input);
+          expect(res.isError, label).toBe(true);
+          expect(getErrorData(res), label).toMatchObject({
+            code: JsonRpcErrorCode.NotFound,
+            message: `File "${input.paths[0]}" is not present in the working tree, so "${base}" has nothing to compare with.`,
+            data: {
+              reason: 'file_not_found',
+              filePath: input.paths[0],
+              recovery: {
+                hint: 'Check the path with git_status, or find where it moved with git_log { paths, follow: true }.',
+              },
+            },
+          });
+          expect(getText(res.content), label).toContain('git_log { paths, follow: true }');
+        }
+
+        const moved = await runToolContract(gitDiffTool, {
+          path: repo.dir,
+          base,
+          paths: ['src/new.ts'],
+        });
+        expect(moved.isError).not.toBe(true);
+      });
+
+      it('keeps incomparable_refs for a missing path outside a one-file working-tree comparison', async () => {
+        const { blob } = await commitVersions();
+        await repo.commitFile('dir/x.txt', 'x\n', 'feat: dir');
+        const cases = [
+          { base: blob, paths: ['gone.txt'], staged: true },
+          { base: blob, paths: ['gone.txt'], head: 'HEAD' },
+          { base: blob, paths: ['gone.txt', 'also-gone.txt'] },
+          { base: blob, paths: ['dir'] },
+          { base: blob, paths: [':(top)dir'] },
+          { base: blob, paths: [':!gone.txt'] },
+          { base: blob, paths: [] },
+        ];
+
+        for (const input of cases) {
+          const res = await runToolContract(gitDiffTool, { path: repo.dir, ...input });
+          expect(getErrorData(res).data, JSON.stringify(input)).toMatchObject({
+            reason: 'incomparable_refs',
+            ref: blob,
+          });
+        }
+      });
+
+      it.skipIf(process.getuid?.() === 0)(
+        "passes on git's reason when the one working-tree file cannot be read",
+        async () => {
+          const { blob } = await commitVersions();
+          await fs.chmod(path.join(repo.dir, 'a.txt'), 0o000);
+
+          const res = await runToolContract(gitDiffTool, {
+            path: repo.dir,
+            base: blob,
+            paths: ['a.txt'],
+          });
+
+          expect(res.isError).toBe(true);
+          expect(getErrorData(res).data?.reason).not.toBe('incomparable_refs');
+          expect(getErrorData(res).message).toContain('Permission denied');
+        },
+      );
+    });
+
+    describe('no merge base in a shallow clone', () => {
+      const shallowRecovery =
+        'In a shallow clone the shared commits may be missing: call git_fetch { unshallow: true }, then git_diff again. Otherwise set mergeBase: false to compare the two sides directly, which also shows what changed on base.';
+
+      /** Clones `feat` at depth 1 and fetches `main` at depth 1, leaving out the commit they share. */
+      async function shallowClone(): Promise<string> {
+        repo.git(['checkout', '-b', 'feat']);
+        await repo.commitFile('feature.txt', 'f\n', 'feat: feature');
+        repo.git(['checkout', 'main']);
+        await repo.commitFile('main-only.txt', 'm\n', 'feat: main only');
+        const clone = await createTempDir('git-mcp-shallow-');
+        extraCleanups.push(clone.cleanup);
+        const url = `file://${repo.dir}`;
+        repo.git(['clone', '-q', '--depth', '1', '--branch', 'feat', url, clone.dir]);
+        repo.git([
+          '-C',
+          clone.dir,
+          'fetch',
+          '-q',
+          '--depth',
+          '1',
+          'origin',
+          'main:refs/remotes/origin/main',
+        ]);
+        return clone.dir;
+      }
+
+      it('says none was found and leads the recovery with the missing history, with or without head', async () => {
+        const clone = await shallowClone();
+        const cases = [
+          { input: { head: 'feat' }, other: '"feat"' },
+          { input: {}, other: 'HEAD' },
+          { input: { staged: true }, other: 'HEAD' },
+        ];
+
+        for (const { input, other } of cases) {
+          const res = await runToolContract(gitDiffTool, {
+            path: clone,
+            base: 'origin/main',
+            mergeBase: true,
+            ...input,
+          });
+          expect(getErrorData(res), other).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            message: `No merge base was found between "origin/main" and ${other}.`,
+            data: { reason: 'no_merge_base', recovery: { hint: shallowRecovery } },
+          });
+          expect(getText(res.content), other).toContain('unshallow: true');
+          expect(getText(res.content), other).not.toContain('unrelated');
+        }
+
+        // Following the recovery finds the shared commit.
+        repo.git(['-C', clone, 'fetch', '-q', '--unshallow', 'origin']);
+        const res = await runToolContract(gitDiffTool, {
+          path: clone,
+          base: 'origin/main',
+          head: 'feat',
+          mergeBase: true,
+        });
+        expect((getStructured(res).files as Array<{ path: string }>).map((f) => f.path)).toEqual([
+          'feature.txt',
+        ]);
+      });
+
+      it('names no disabled tool under GIT_READ_ONLY', async () => {
+        const clone = await shallowClone();
+        vi.stubEnv('GIT_READ_ONLY', 'true');
+        vi.resetModules();
+        try {
+          const readOnlyTool = await import('@/mcp-server/tools/definitions/git-diff.tool.js');
+          const runner = await import('@/services/git/git-runner.js');
+          await runner.initGitRunner();
+
+          const res = await runToolContract(readOnlyTool.gitDiffTool, {
+            path: clone,
+            base: 'origin/main',
+            mergeBase: true,
+          });
+
+          expect(getErrorData(res).data).toMatchObject({
+            reason: 'no_merge_base',
+            recovery: {
+              hint: 'In a shallow clone the shared commits may be missing: have the full history fetched outside this server, then call git_diff again. Otherwise set mergeBase: false to compare the two sides directly, which also shows what changed on base.',
+            },
+          });
+          expect(getText(res.content)).not.toContain('git_fetch');
+        } finally {
+          vi.resetModules();
+        }
+      });
+
+      it('keeps the first-commit recovery for an unborn HEAD', async () => {
+        repo.git(['checkout', '--orphan', 'unborn']);
+
+        const res = await runToolContract(gitDiffTool, {
+          path: repo.dir,
+          base: 'main',
+          mergeBase: true,
+        });
+
+        expect(getErrorData(res)).toMatchObject({
+          message: 'No merge base exists between "main" and HEAD (HEAD has no commits yet).',
+          data: {
+            reason: 'no_merge_base',
+            recovery: {
+              hint: 'Set mergeBase: false to compare directly without a merge base, or make an initial commit on HEAD first.',
+            },
+          },
+        });
+      });
     });
 
     it('reads untracked files where the platform null device is not a path git opens', async () => {
@@ -1411,17 +1658,104 @@ describe('Read tools (real git)', () => {
       });
     });
 
-    it('matches author as an extended regex with or without grep, and suggests a pickaxe pattern git compiles', async () => {
+    it.each([
+      { filter: { author: 'TEST' }, label: 'author=TEST' },
+      { filter: { author: '(nobody|TEST) user' }, label: 'author=(nobody|TEST) user' },
+      { filter: { grep: 'CHORE' }, label: 'grep=CHORE' },
+      { filter: { pickaxe: 'test repo' }, label: 'pickaxe=test repo' },
+      { filter: { pickaxe: '^# TEST', pickaxeRegex: true }, label: 'pickaxe=^# TEST' },
+    ])(
+      'matches $label in either case only with ignoreCase, and the empty notice suggests it',
+      async ({ filter, label }) => {
+        const [field = ''] = Object.keys(filter);
+        const nameHint =
+          field === 'author' ? 'author matches name or email substrings; check spelling; ' : '';
+        for (const input of [filter, { ...filter, ignoreCase: false }]) {
+          const miss = await runToolContract(gitLogTool, { path: repo.dir, ...input });
+          expect(subjects(miss)).toEqual([]);
+          const notice = `No commits matched ${label}. Hints: ${nameHint}${field} matched case-sensitively; set ignoreCase: true for either case.`;
+          expect(getStructured(miss).notice).toBe(notice);
+          expect(getStructured(miss).appliedFilters).not.toHaveProperty('ignoreCase');
+        }
+
+        const hit = await runToolContract(gitLogTool, {
+          path: repo.dir,
+          ...filter,
+          ignoreCase: true,
+        });
+        expect(subjects(hit)).toEqual(['chore: initial commit']);
+        expect(getStructured(hit)).toMatchObject({ appliedFilters: { ignoreCase: true } });
+        expect(getText(hit.content)).toContain('ignoreCase: true');
+      },
+    );
+
+    it('names every case-sensitive filter in the hint, and drops the hint where case cannot matter', async () => {
+      const notice = async (input: Record<string, unknown>) =>
+        getStructured(await runToolContract(gitLogTool, { path: repo.dir, ...input } as never))
+          .notice;
+
+      expect(await notice({ author: 'TEST', grep: 'CHORE', pickaxe: 'nope' })).toContain(
+        'author, grep, and pickaxe matched case-sensitively; set ignoreCase: true for either case',
+      );
+      expect(await notice({ author: 'TEST', grep: 'CHORE' })).toContain(
+        'author and grep matched case-sensitively',
+      );
+      expect(await notice({ grep: '#4242' })).toBe('No commits matched grep=#4242.');
+      expect(await notice({ paths: ['gone-a.txt', 'gone-b.txt'], ignoreCase: true })).toBe(
+        'No commits matched paths=[gone-a.txt, gone-b.txt].',
+      );
+      expect(await notice({ grep: 'nope', ignoreCase: true })).toBe(
+        'No commits matched grep=nope, ignoreCase=true.',
+      );
+
+      // git runs under LC_ALL=C, so only ASCII letters fold.
+      await repo.commitFile('cafe.txt', 'x\n', 'docs: CAFÉ hours');
+      expect(await notice({ grep: 'café', ignoreCase: true })).toBe(
+        'No commits matched grep=café, ignoreCase=true. Hints: ignoreCase folds ASCII letters only, so match any other letter in its exact case.',
+      );
+      const exact = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        grep: 'cafÉ',
+        ignoreCase: true,
+      });
+      expect(subjects(exact)).toEqual(['docs: CAFÉ hours']);
+    });
+
+    it('leaves revision and paths case-sensitive under ignoreCase, and takes it again on a later page', async () => {
+      await repo.commitFile('Mixed.txt', 'x\n', 'FEAT: two');
+      await repo.commitFile('Mixed.txt', 'y\n', 'feat: three');
+
+      const paths = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        paths: ['mixed.txt'],
+        ignoreCase: true,
+      });
+      expect(subjects(paths)).toEqual([]);
+
+      const page1 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        grep: '^feat',
+        ignoreCase: true,
+        limit: 1,
+      });
+      expect(subjects(page1)).toEqual(['feat: three']);
+      const page2 = await runToolContract(gitLogTool, {
+        path: repo.dir,
+        grep: '^feat',
+        ignoreCase: true,
+        limit: 1,
+        cursor: getStructured(page1).nextCursor as string,
+      });
+      expect(subjects(page2)).toEqual(['FEAT: two']);
+    });
+
+    it('matches author as an extended regex with or without grep, and pickaxe character classes', async () => {
       const alternation = await runToolContract(gitLogTool, {
         path: repo.dir,
         author: '(Test|Nobody) User',
       });
       expect(subjects(alternation)).toEqual(['chore: initial commit']);
 
-      const caseMiss = await runToolContract(gitLogTool, { path: repo.dir, pickaxe: 'test repo' });
-      expect(getStructured(caseMiss).notice).toBe(
-        'No commits matched pickaxe=test repo. Hints: pickaxe is case-sensitive; for either case set pickaxeRegex and use [Xx]-style classes.',
-      );
       const classes = await runToolContract(gitLogTool, {
         path: repo.dir,
         pickaxe: '[Tt]est [Rr]epo',
@@ -2266,7 +2600,7 @@ describe('Read tools (real git)', () => {
       const badRange = await runToolContract(gitBlameTool, {
         path: repo.dir,
         filePath: 'multi.txt',
-        startLine: 1,
+        startLine: 11,
         endLine: 50,
       });
       expect(badRange.isError).toBe(true);
@@ -2280,6 +2614,136 @@ describe('Read tools (real git)', () => {
       });
       expect(missingFile.isError).toBe(true);
       expect(getErrorData(missingFile).data?.reason).toBe('file_not_found');
+    });
+
+    describe('line windows', () => {
+      const blame = async (args: Record<string, unknown>) => {
+        const res = await runToolContract(gitBlameTool, {
+          path: repo.dir,
+          filePath: 'big',
+          ...args,
+        });
+        const sc = getStructured(res);
+        return {
+          res,
+          sc,
+          range: sc.range,
+          count: (sc.lines as unknown[] | undefined)?.length,
+          notice: sc.notice,
+          text: getText(res.content),
+        };
+      };
+
+      beforeEach(async () => {
+        const content = Array.from({ length: 3000 }, (_, i) => `l${i + 1}\n`).join('');
+        await repo.commitFile('big', content, 'feat: big');
+      });
+
+      it('caps a start-only call at limit and pages to the last line without repeating or skipping one', async () => {
+        const first = await blame({ startLine: 10, limit: 20 });
+        expect(first.sc).toMatchObject({
+          range: { start: 10, end: 29 },
+          truncated: true,
+          shown: 20,
+          cap: 20,
+          notice: 'File has 3000 lines; showing 10–29. Pass startLine: 30 to continue.',
+        });
+        expect(first.count).toBe(20);
+        expect(first.text).toContain('Pass startLine: 30 to continue.');
+
+        expect((await blame({ startLine: 30, limit: 20 })).range).toEqual({ start: 30, end: 49 });
+
+        // The default limit applies too.
+        expect((await blame({ startLine: 2000 })).sc).toMatchObject({
+          range: { start: 2000, end: 2499 },
+          cap: 500,
+          notice: 'File has 3000 lines; showing 2000–2499. Pass startLine: 2500 to continue.',
+        });
+
+        // A window that reaches the last line exactly, or runs past it, is not truncated.
+        for (const args of [
+          { startLine: 2981, limit: 20 },
+          { startLine: 2990, limit: 20 },
+          { startLine: 3000, limit: 1 },
+        ]) {
+          const last = await blame(args);
+          expect(last.range).toEqual({ start: args.startLine, end: 3000 });
+          expect(last.sc.truncated).toBeUndefined();
+          expect(last.notice).toBeUndefined();
+        }
+      });
+
+      it('caps an end-only call at limit and keeps every continuation inside both limit and endLine', async () => {
+        const first = await blame({ endLine: 50, limit: 20 });
+        expect(first.sc).toMatchObject({
+          range: { start: 1, end: 20 },
+          truncated: true,
+          shown: 20,
+          cap: 20,
+          notice:
+            'File has 3000 lines; showing 1–20 of the requested 1–50. Pass startLine: 21 and endLine: 40 to continue.',
+        });
+        expect((await blame({ startLine: 21, endLine: 40, limit: 20 })).count).toBe(20);
+
+        // The last continuation stops at the requested endLine.
+        expect((await blame({ endLine: 30, limit: 20 })).notice).toBe(
+          'File has 3000 lines; showing 1–20 of the requested 1–30. Pass startLine: 21 and endLine: 30 to continue.',
+        );
+
+        const whole = await blame({ endLine: 20, limit: 20 });
+        expect(whole.range).toEqual({ start: 1, end: 20 });
+        expect(whole.sc.truncated).toBeUndefined();
+
+        // endLine past the last line clamps before limit is applied.
+        const clamped = await blame({ endLine: 9999, limit: 2999 });
+        expect(clamped.sc).toMatchObject({ range: { start: 1, end: 2999 }, truncated: true });
+        expect(clamped.notice).toBe(
+          'File has 3000 lines; showing 1–2999 of the requested 1–3000. Pass startLine: 3000 and endLine: 3000 to continue.',
+        );
+        expect((await blame({ endLine: 9999, limit: 3000 })).sc.truncated).toBeUndefined();
+      });
+
+      it('returns a whole explicit range whatever limit is, clamping endLine to the last line', async () => {
+        const whole = await blame({ startLine: 1, endLine: 3000, limit: 5 });
+        expect(whole.range).toEqual({ start: 1, end: 3000 });
+        expect(whole.count).toBe(3000);
+        expect(whole.sc.truncated).toBeUndefined();
+
+        const lastPage = await blame({ startLine: 2990, endLine: 3100 });
+        expect(lastPage.range).toEqual({ start: 2990, end: 3000 });
+        expect(lastPage.count).toBe(11);
+        expect(lastPage.text).toContain('lines 2990–3000');
+
+        const atRevision = await blame({ startLine: 2990, endLine: 3100, revision: 'HEAD' });
+        expect(atRevision.range).toEqual({ start: 2990, end: 3000 });
+      });
+
+      it('rejects a startLine past the last line, an inverted range, and any range on an empty file', async () => {
+        for (const args of [{ startLine: 3001 }, { startLine: 3001, endLine: 3100 }]) {
+          expect(getErrorData((await blame(args)).res)).toMatchObject({
+            message: 'Requested startLine (3001) is past the end of "big" (3000 lines).',
+            data: { reason: 'line_range_invalid', lineCount: 3000 },
+          });
+        }
+        expect(getErrorData((await blame({ startLine: 5, endLine: 4 })).res)).toMatchObject({
+          data: { reason: 'line_range_invalid', lineCount: 3000 },
+        });
+
+        await repo.commitFile('empty', '', 'feat: empty');
+        for (const args of [{ startLine: 1 }, { endLine: 5 }]) {
+          const res = await blame({ filePath: 'empty', ...args });
+          expect(getErrorData(res.res).data).toMatchObject({
+            reason: 'line_range_invalid',
+            lineCount: 0,
+          });
+        }
+      });
+
+      it('pages from line 1 when neither end is given', async () => {
+        expect((await blame({ limit: 4 })).notice).toBe(
+          'File has 3000 lines; showing 1–4. Pass startLine: 5 to continue.',
+        );
+      });
     });
 
     it('reports file_not_found for a directory path at a revision', async () => {
@@ -2319,7 +2783,7 @@ describe('Read tools (real git)', () => {
       vi.stubEnv('GIT_MAX_BUFFER_SIZE_MB', '1');
       resetServerConfig();
       const hint =
-        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine range, or without a range a smaller limit.';
+        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine pair, or a smaller limit when either is omitted.';
 
       const workingTree = await runToolContract(gitBlameTool, {
         path: repo.dir,
@@ -2624,7 +3088,9 @@ describe('Read tools (real git)', () => {
         'b-two',
       ]);
       expect(sc1).toMatchObject({ totalCount: 3, truncated: true, shown: 2, cap: 2 });
-      expect(sc1.notice).toBe('Showing 2 of 3 branches; pass nextCursor to read the next page.');
+      expect(sc1.notice).toBe(
+        'Showing 2 of 3 branches, by name; pass nextCursor to read the next page.',
+      );
 
       const page2 = await runToolContract(gitListRefsTool, {
         path: repo.dir,
@@ -2642,6 +3108,143 @@ describe('Read tools (real git)', () => {
         cursor: 'not-a-cursor',
       });
       expect(getErrorData(bad).data?.reason).toBe('invalid_cursor');
+    });
+
+    describe('sort', () => {
+      type Named = Array<{ name: string }>;
+      const list = async (input: Record<string, unknown> = {}) => {
+        const res = await runToolContract(gitListRefsTool, { path: repo.dir, ...input } as never);
+        return { res, sc: getStructured(res) };
+      };
+      const branchNames = (sc: Record<string, unknown>) =>
+        (sc.branches as Named).map((b) => b.name);
+
+      /** Creates `name` as a branch whose tip is committed on 2030-01-<day>. */
+      const branchOnDay = (name: string, day: string): void => {
+        const date = `2030-01-${day}T00:00:00Z`;
+        const sha = repo
+          .git(['commit-tree', '-m', name, 'HEAD^{tree}'], {
+            GIT_AUTHOR_DATE: date,
+            GIT_COMMITTER_DATE: date,
+          })
+          .trim();
+        repo.git(['update-ref', name.startsWith('refs/') ? name : `refs/heads/${name}`, sha]);
+      };
+
+      beforeEach(() => {
+        // Among these, a is newest, b is oldest, and c and d share a second.
+        branchOnDay('a', '09');
+        branchOnDay('b', '01');
+        branchOnDay('d', '05');
+        branchOnDay('c', '05');
+      });
+
+      it('lists branches by most recent commit across every page, with the order held by the cursor', async () => {
+        // `main` was committed by the fixture at the current time, before 2030.
+        const pages: string[][] = [];
+        let cursor: string | undefined;
+        for (let i = 0; i < 5; i += 1) {
+          const { sc } = await list(
+            cursor === undefined ? { sort: 'date', limit: 2 } : { limit: 2, cursor },
+          );
+          pages.push(branchNames(sc));
+          if (i < 2) {
+            expect(sc.notice).toBe(
+              'Showing 2 of 5 branches, most recent first; pass nextCursor to read the next page.',
+            );
+          }
+          cursor = sc.nextCursor as string | undefined;
+          if (cursor === undefined) break;
+        }
+        expect(pages).toEqual([['a', 'c'], ['d', 'b'], ['main']]);
+      });
+
+      it('orders by name when sort is omitted or "name", and keeps a cursor issued without an order', async () => {
+        for (const input of [{}, { sort: 'name' }]) {
+          expect(branchNames((await list(input)).sc)).toEqual(['a', 'b', 'c', 'd', 'main']);
+        }
+        const { sc } = await list({ limit: 2 });
+        expect(sc.nextCursor).toBe(encodeOffsetCursor(2));
+        expect(branchNames((await list({ cursor: encodeOffsetCursor(3) })).sc)).toEqual([
+          'd',
+          'main',
+        ]);
+      });
+
+      it('keeps the order of the cursor over a different sort, and says so on both surfaces', async () => {
+        const first = await list({ sort: 'date', limit: 3 });
+        const cursor = first.sc.nextCursor as string;
+        const same = await list({ sort: 'date', cursor });
+        expect(same.sc.notice).toBeUndefined();
+
+        const switched = await list({ sort: 'name', cursor });
+        expect(branchNames(switched.sc)).toEqual(['b', 'main']);
+        const notice =
+          'Order stays most recent first, as the cursor began; omit cursor to change sort.';
+        expect(switched.sc.notice).toBe(notice);
+        expect(getText(switched.res.content)).toContain(notice);
+
+        const paged = await list({ sort: 'date', cursor: encodeOffsetCursor(0), limit: 1 });
+        expect(branchNames(paged.sc)).toEqual(['a']);
+        expect(paged.sc.notice).toBe(
+          'Showing 1 of 5 branches, by name; pass nextCursor to read the next page. Order stays by name, as the cursor began; omit cursor to change sort.',
+        );
+      });
+
+      it('mixes local and remote-tracking branches by date, and applies after filters', async () => {
+        branchOnDay('refs/remotes/origin/r', '07');
+        const all = await list({ sort: 'date', scope: 'all' });
+        expect(branchNames(all.sc)).toEqual(['a', 'origin/r', 'c', 'd', 'b', 'main']);
+        const globbed = await list({ sort: 'date', pattern: '?', notMerged: 'b', limit: 2 });
+        expect(branchNames(globbed.sc)).toEqual(['a', 'c']);
+        expect(globbed.sc.totalCount).toBe(3);
+      });
+
+      it('rejects sort on every other kind, and an unknown order in a cursor', async () => {
+        for (const kind of ['tags', 'remotes', 'stashes', 'recovery', 'worktrees']) {
+          const { res } = await list({ kind, sort: 'date' });
+          expect(getErrorData(res).data).toMatchObject({
+            reason: 'invalid_combination',
+            fields: ['sort'],
+          });
+        }
+        const forged = Buffer.from('{"offset":0,"sort":"size"}').toString('base64url');
+        const { res } = await list({ cursor: forged });
+        expect(getErrorData(res).data?.reason).toBe('invalid_cursor');
+      });
+
+      it('orders tags created in the same second by version, and other tags by date, in every tag read', async () => {
+        const at = (date: string) => ({ GIT_COMMITTER_DATE: date });
+        for (const tag of ['v0.10.0', 'v0.9.0', 'v1.0.0-rc.1', 'v1.0.0', 'v1.0.0-rc.10']) {
+          repo.git(['tag', '-a', tag, '-m', tag], at('2031-01-02T00:00:00Z'));
+        }
+        repo.git(['tag', '-a', 'v0.0.1', '-m', 'later'], at('2031-01-03T00:00:00Z'));
+        repo.git(['tag', '-a', 'v9.0.0', '-m', 'earlier'], at('2031-01-01T00:00:00Z'));
+        const expected = [
+          'v0.0.1',
+          'v1.0.0',
+          'v1.0.0-rc.10',
+          'v1.0.0-rc.1',
+          'v0.10.0',
+          'v0.9.0',
+          'v9.0.0',
+        ];
+        const names = (tags: unknown) => (tags as Named).map((t) => t.name);
+
+        expect(names((await list({ kind: 'tags' })).sc.tags)).toEqual(expected);
+
+        const changelog = await runToolContract(gitChangelogAnalyzeTool, {
+          path: repo.dir,
+          reviewTypes: ['gaps'],
+          maxTags: 4,
+        });
+        expect(names(getStructured(changelog).tags)).toEqual(expected.slice(0, 4));
+
+        const snapshot = await runToolContract(gitSetWorkingDirTool, { path: repo.dir });
+        expect(getStructured(snapshot)).toMatchObject({
+          snapshot: { recentTags: expected.slice(0, 3).map((name) => ({ name })) },
+        });
+      });
     });
 
     it('explains empty listings per kind and rejects unresolvable filter refs', async () => {
@@ -2733,6 +3336,59 @@ describe('Read tools (real git)', () => {
   // 10. git_changelog_analyze
   // ==========================================================================
   describe('git_changelog_analyze', () => {
+    it('returns commit bodies and flags breaking changes on both output surfaces', async () => {
+      await repo.commitFile(
+        'a.txt',
+        'a\n',
+        'refactor: drop node 18\n\nThe `old` runtime is gone.\n\nBREAKING CHANGE: Node 20 is now required.',
+      );
+      await repo.commitFile('b.txt', 'b\n', 'feat(api)!: rename the flag');
+      await repo.commitFile('c.txt', 'c\n', 'fix: typo\n\nThis is not a BREAKING CHANGE: at all.');
+      await repo.commitFile('d.txt', 'd\n', 'fix: plain');
+
+      const res = await runToolContract(gitChangelogAnalyzeTool, {
+        path: repo.dir,
+        reviewTypes: ['breaking_changes'],
+        maxCommits: 4,
+      });
+      expect(res.isError).not.toBe(true);
+      const commits = getStructured(res).commits as Array<Record<string, unknown>>;
+      expect(commits.map(({ subject, body, breaking }) => ({ subject, body, breaking }))).toEqual([
+        { subject: 'fix: plain', body: undefined, breaking: undefined },
+        {
+          subject: 'fix: typo',
+          body: 'This is not a BREAKING CHANGE: at all.',
+          breaking: undefined,
+        },
+        { subject: 'feat(api)!: rename the flag', body: undefined, breaking: true },
+        {
+          subject: 'refactor: drop node 18',
+          body: 'The `old` runtime is gone.\n\nBREAKING CHANGE: Node 20 is now required.',
+          breaking: true,
+        },
+      ]);
+      // Absent, not undefined-valued or false, on a commit with neither.
+      expect(Object.keys(commits[0] ?? {})).not.toEqual(
+        expect.arrayContaining([expect.stringMatching(/^(body|breaking)$/)]),
+      );
+
+      // content[] quotes each body inside its commit's list item.
+      const list = getText(res.content).split('**Commits (4):**\n')[1]?.split('\n\n')[0];
+      const [, typo, rename, drop] = commits.map(
+        ({ shortHash, hash, subject, date }) =>
+          `- \`${shortHash}\` (\`${hash}\`) ${subject} — Test User (${date})`,
+      );
+      expect(list?.split('\n').slice(1)).toEqual([
+        typo,
+        '  > This is not a BREAKING CHANGE: at all.',
+        `${rename} — **Breaking:** true`,
+        `${drop} — **Breaking:** true`,
+        '  > The \\`old\\` runtime is gone.',
+        '  >',
+        '  > BREAKING CHANGE: Node 20 is now required.',
+      ]);
+    });
+
     it('supports all 6 review types, sinceTag filtering, and emits nextToolSuggestions for gaps and breaking_changes', async () => {
       repo.git(['tag', '-a', 'v0.1.0', '-m', 'Initial tag']);
       await repo.commitFile('feat.ts', 'export const x = 1;\n', 'feat!: breaking api change');

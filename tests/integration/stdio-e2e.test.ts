@@ -1,7 +1,7 @@
 /**
  * @fileoverview Built-server stdio JSON-RPC 2.0 end-to-end integration tests
  * exercising all 30 tools, resources, prompts, skills, `GIT_READ_ONLY=true`,
- * and `GIT_ELICIT_CONFIRMATION=true` (2026-07-28 multi-round-trip envelope and
+ * `GIT_CLAMP_LIMITS`, and `GIT_ELICIT_CONFIRMATION=true` (2026-07-28 multi-round-trip envelope and
  * single-use replay rejection) against real temporary git repositories.
  * @module tests/integration/stdio-e2e.test
  */
@@ -100,6 +100,7 @@ class StdioMcpClient {
       'GIT_ELICIT_CONFIRMATION',
       'GIT_WRAPUP_INSTRUCTIONS_PATH',
       'GIT_PROTECTED_BRANCHES',
+      'GIT_CLAMP_LIMITS',
       'MCP_SESSION_MODE',
     ]) {
       if (options.env === undefined || !(key in options.env)) {
@@ -740,6 +741,42 @@ describe('git-mcp-server built stdio end-to-end tests', () => {
       expect(disabledCall.error?.code).toBe(-32602);
     } finally {
       await client.close();
+    }
+  });
+
+  it.each([
+    [undefined, undefined, 'limit 1000 reduced to the maximum of 500.'],
+    ['false', 500, 'limit: Too big: expected number to be <=500'],
+  ])('handles a limit over the maximum with GIT_CLAMP_LIMITS=%s', async (flag, maximum, text) => {
+    const repo = await createTempGitRepo({ prefix: 'git-mcp-clamp-' });
+    const client = new StdioMcpClient({
+      cwd: scratchCwd.dir,
+      env: flag === undefined ? {} : { GIT_CLAMP_LIMITS: flag },
+    });
+
+    try {
+      await client.initialize();
+
+      const { tools } = (await client.request('tools/list', {})).result as {
+        tools: Array<{
+          inputSchema: { properties: Record<string, { maximum?: number; type?: string }> };
+          name: string;
+        }>;
+      };
+      const limit = tools.find((t) => t.name === 'git_log')?.inputSchema.properties.limit;
+      expect(limit?.type).toBe('integer');
+      expect(limit?.maximum).toBe(maximum);
+
+      const { result } = await client.request('tools/call', {
+        name: 'git_log',
+        arguments: { path: repo.dir, limit: 1000 },
+      });
+      const { content, isError } = result as ToolCallWireResult;
+      expect(isError ?? false).toBe(flag === 'false');
+      expect(content?.map((block) => block.text).join('\n')).toContain(text);
+    } finally {
+      await client.close();
+      await repo.cleanup();
     }
   });
 

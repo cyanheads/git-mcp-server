@@ -8,6 +8,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
+import { MAX_BYTES_CEILING } from '@/services/git/operations/read/omitted-patches.js';
 import { showObject } from '@/services/git/operations/read/show-object.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
 import { renderCommitIdentityLines, renderRefsSuffix, renderSignature } from '../format/commits.js';
@@ -19,6 +20,7 @@ import {
   safeCodeSpan,
 } from '../format/markdown-safety.js';
 import { renderListSection, spaced } from '../format/sections.js';
+import { cappedIntSchema, clampInputs } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
@@ -79,7 +81,32 @@ const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
   : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
 
-const MAX_BYTES = 1_048_576;
+/**
+ * Says where `maxBytes` cut a blob and how to read on: inside `cutLine`, or at
+ * a line boundary. `nextStartLine` is absent when no requested line follows.
+ */
+function describeBlobCut(cut: {
+  atCeiling: boolean;
+  cutLine: number | undefined;
+  nextStartLine: number | undefined;
+}): string {
+  const { atCeiling, cutLine, nextStartLine } = cut;
+  const limit = atCeiling ? `the ${MAX_BYTES_CEILING}-byte maxBytes ceiling` : 'maxBytes';
+  const next = `startLine: ${nextStartLine} (with optional endLine)`;
+  if (cutLine === undefined) {
+    return `File content exceeded ${limit} and was truncated at a line boundary; pass ${next} ${atCeiling ? 'to read the next slice' : `to continue, or a larger maxBytes up to ${MAX_BYTES_CEILING} to read more at once`}.`;
+  }
+  const fact = `Line ${cutLine} exceeded ${limit} and was truncated at a UTF-8 boundary`;
+  if (atCeiling) {
+    return nextStartLine === undefined
+      ? `${fact}; git_show cannot return the rest of it.`
+      : `${fact}; pass ${next} to read subsequent lines.`;
+  }
+  const readMore = `pass a larger maxBytes up to ${MAX_BYTES_CEILING} to read more of this line`;
+  return nextStartLine === undefined
+    ? `${fact}; ${readMore}.`
+    : `${fact}; ${readMore}, or ${next} to continue at the next line.`;
+}
 
 export const gitShowTool = tool('git_show', {
   title: 'Git Show',
@@ -121,13 +148,11 @@ export const gitShowTool = tool('git_show', {
       .boolean()
       .default(false)
       .describe('Verify the GPG/SSH signature of the commit or annotated tag.'),
-    maxBytes: z
-      .number()
-      .int()
-      .min(1024)
-      .max(MAX_BYTES)
+    maxBytes: cappedIntSchema(1024, MAX_BYTES_CEILING)
       .default(100_000)
-      .describe('Maximum UTF-8 byte budget for commit patches or blob content (1024–1048576).'),
+      .describe(
+        `Maximum UTF-8 byte budget for commit patches or blob content (1024–${MAX_BYTES_CEILING}).`,
+      ),
   }),
   output: z.object({
     type: z.enum(['commit', 'tag', 'tree', 'blob']).describe('Resolved git object type.'),
@@ -173,7 +198,12 @@ export const gitShowTool = tool('git_show', {
       .describe('True when patch or blob content was cut by maxBytes.'),
     shown: z.number().optional().describe('Bytes included in the response when truncated.'),
     cap: z.number().optional().describe('The maxBytes budget applied when truncated.'),
-    notice: z.string().optional().describe('Truncation or binary-blob guidance notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Truncation or binary-blob guidance notice, and a maxBytes reduced to its maximum.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -271,43 +301,50 @@ export const gitShowTool = tool('git_show', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const { truncatedShown, truncatedCap, nextStartLine, truncatedMidFirstLine, ...result } =
-      await showObject(
-        repo,
-        {
-          ...(input.ref !== undefined ? { ref: input.ref } : {}),
-          ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
-          ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
-          ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
-          detail: input.detail,
-          verifySignature: input.verifySignature,
-          maxBytes: input.maxBytes,
-        },
-        ctx,
-      );
+    const { values, joinNotice } = clampInputs(ctx, 'git_show', input, {
+      maxBytes: MAX_BYTES_CEILING,
+    });
+    const {
+      truncatedShown,
+      truncatedCap,
+      nextStartLine,
+      omittedPatchGuidance,
+      truncatedMidFirstLine,
+      ...result
+    } = await showObject(
+      repo,
+      {
+        ...(input.ref !== undefined ? { ref: input.ref } : {}),
+        ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
+        ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+        ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+        detail: input.detail,
+        verifySignature: input.verifySignature,
+        maxBytes: values.maxBytes,
+      },
+      ctx,
+    );
 
     if (truncatedShown !== undefined && truncatedCap !== undefined) {
-      let guidance: string;
-      if (result.type === 'commit') {
-        guidance =
-          'Commit patch exceeded maxBytes; call git_diff with paths on the commit parent range to read omitted files.';
-      } else {
-        const nextLine = nextStartLine ?? 1;
-        if (input.maxBytes < MAX_BYTES) {
-          guidance = truncatedMidFirstLine
-            ? `Line ${input.startLine ?? 1} exceeded maxBytes and was truncated at a UTF-8 boundary; pass a larger maxBytes up to 1048576 to read more of this line, or startLine: ${nextLine} (with optional endLine) to continue at the next line.`
-            : `File content exceeded maxBytes and was truncated at a line boundary; pass startLine: ${nextLine} (with optional endLine) to continue, or a larger maxBytes up to 1048576 to read more at once.`;
-        } else {
-          guidance = truncatedMidFirstLine
-            ? `Line ${input.startLine ?? 1} exceeded the 1048576-byte maxBytes ceiling and was truncated at a UTF-8 boundary; pass startLine: ${nextLine} (with optional endLine) to read subsequent lines.`
-            : `File content exceeded the 1048576-byte maxBytes ceiling and was truncated at a line boundary; pass startLine: ${nextLine} (with optional endLine) to read the next slice.`;
-        }
-      }
-      ctx.enrich.truncated({ shown: truncatedShown, cap: truncatedCap, guidance });
-    } else if (result.binary) {
-      ctx.enrich.notice(
-        'Binary blob content is omitted from text output; size reports byte length.',
+      const guidance =
+        omittedPatchGuidance ??
+        describeBlobCut({
+          atCeiling: truncatedCap >= MAX_BYTES_CEILING,
+          cutLine: truncatedMidFirstLine ? (input.startLine ?? 1) : undefined,
+          nextStartLine,
+        });
+      ctx.enrich.truncated({
+        shown: truncatedShown,
+        cap: truncatedCap,
+        guidance: joinNotice(guidance),
+      });
+    } else {
+      const notice = joinNotice(
+        result.binary
+          ? 'Binary blob content is omitted from text output; size reports byte length.'
+          : undefined,
       );
+      if (notice !== undefined) ctx.enrich.notice(notice);
     }
 
     return result;

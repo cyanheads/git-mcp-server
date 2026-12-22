@@ -40,16 +40,18 @@ export interface BlameFileOptions {
 /** Result of `blameFile`, including truncation metadata. */
 export interface BlameFileResult {
   blame: BlameResult;
-  cap?: number;
   lineCount: number;
-  truncated: boolean;
+  /** Set when `limit` cut the window short of `requestedEnd`, the last line the call asked for. */
+  truncation?: { cap: number; requestedEnd: number };
 }
 
 /**
- * Attributes lines of a file to commits using `git blame --porcelain`.
- * Pre-counts lines at the target revision so `line_range_invalid` always
- * reports `data.lineCount`. Never combines `--end-of-options` and `--` on
- * `git blame`.
+ * Attributes lines of a file to commits using `git blame --porcelain`. A
+ * `startLine`/`endLine` pair returns the whole range; with either end missing,
+ * at most `limit` lines are returned from `startLine` (or line 1). `endLine`
+ * clamps to the last line. Pre-counts lines at the target revision so
+ * `line_range_invalid` always reports `data.lineCount`. Never combines
+ * `--end-of-options` and `--` on `git blame`.
  */
 export async function blameFile(
   repo: ResolvedRepo,
@@ -149,7 +151,6 @@ export async function blameFile(
     return {
       blame: { commits: [], lines: [], range: { start: 0, end: 0 } },
       lineCount: 0,
-      truncated: false,
     };
   }
 
@@ -166,30 +167,27 @@ export async function blameFile(
     );
   }
 
-  let effectiveStart: number;
-  let effectiveEnd: number;
-  let truncated = false;
-
-  if (startLine !== undefined || endLine !== undefined) {
-    effectiveStart = startLine ?? 1;
-    effectiveEnd = endLine ?? lineCount;
-    if (effectiveStart > lineCount || effectiveEnd > lineCount) {
-      throw validationError(
-        `Requested line range ${effectiveStart}–${effectiveEnd} is outside "${filePath}" (${lineCount} lines).`,
-        {
-          reason: 'line_range_invalid',
-          lineCount,
-          recovery: {
-            hint: `Use a range within the file's ${lineCount} lines.`,
-          },
+  const effectiveStart = startLine ?? 1;
+  if (effectiveStart > lineCount) {
+    throw validationError(
+      `Requested startLine (${effectiveStart}) is past the end of "${filePath}" (${lineCount} lines).`,
+      {
+        reason: 'line_range_invalid',
+        lineCount,
+        recovery: {
+          hint: `Use a range within the file's ${lineCount} lines.`,
         },
-      );
-    }
-  } else {
-    effectiveStart = 1;
-    effectiveEnd = Math.min(lineCount, limit);
-    truncated = lineCount > limit;
+      },
+    );
   }
+
+  const requestedEnd = Math.min(endLine ?? lineCount, lineCount);
+  // Only an explicit pair names a finite range the caller chose; anything else is held to limit.
+  const effectiveEnd =
+    startLine !== undefined && endLine !== undefined
+      ? requestedEnd
+      : Math.min(requestedEnd, effectiveStart + limit - 1);
+  const truncated = effectiveEnd < requestedEnd;
 
   // NEVER combine `--end-of-options` and `--` on `git blame`: git stops parsing `--`
   // after `--end-of-options`. Schema leading-dash rejection guards `revision`.
@@ -204,7 +202,6 @@ export async function blameFile(
   return {
     blame,
     lineCount,
-    truncated,
-    ...(truncated ? { cap: limit } : {}),
+    ...(truncated ? { truncation: { cap: limit, requestedEnd } } : {}),
   };
 }

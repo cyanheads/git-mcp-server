@@ -36,7 +36,7 @@ const RebasePlanEntrySchema = z
       ),
     commit: safeRefSchema.describe('Commit SHA or ref from the upstream..HEAD replay set.'),
     message: optionalNonBlank(safeTextSchema.max(10_000)).describe(
-      'Required commit message for `reword`; optional override message for `squash`.',
+      'Required commit message for `reword`; optional for `squash`, which otherwise joins the folded messages in order.',
     ),
   })
   .describe('Single declarative step in a rebase todo plan.');
@@ -78,7 +78,7 @@ export const gitRebaseTool = tool('git_rebase', {
       .boolean()
       .optional()
       .describe(
-        'For `mode: "start"`, automatically fold `fixup!` and `squash!` commits (`--autosquash`). Exclusive with `plan`.',
+        'For `mode: "start"`, automatically fold `fixup!` and `squash!` commits (`--autosquash`). A `squash!` fold drops message lines that start with `#`; use `plan` to keep them. Exclusive with `plan`.',
       ),
     rebaseMerges: z
       .boolean()
@@ -199,6 +199,14 @@ export const gitRebaseTool = tool('git_rebase', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Starting, skipping, or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused skip or abort leaves the rebase in progress.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing the pre-rebase tip, or the work an abort or skip discards, failed before mutating.',
@@ -286,6 +294,14 @@ export const gitRebaseTool = tool('git_rebase', {
       when: 'Git config required commit signing and signing failed.',
       recovery:
         'Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A git hook stopped the rebase (data.hook, with its output in data.hookOutput): pre-rebase before anything changed, or another hook part way. Or a reference-transaction hook refused to abort. The message says whether the rebase is still in progress.',
+      recovery:
+        "Fix what data.hookOutput reports. When git_status shows the rebase in progress, call git_rebase { mode: 'abort' } first, then start it again.",
       thrownBy: 'service',
     },
   ],

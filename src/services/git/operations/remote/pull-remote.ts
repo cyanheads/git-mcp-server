@@ -12,20 +12,27 @@ import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-ru
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import {
-  isSigningFailureStderr,
+  isSigningFailure,
   readCommitSigned,
   readCommitsAllSigned,
   runWithSigningFallback,
   signingFailedError,
 } from '../../signing.js';
-import type { ConflictEntry, RecoveryEntry } from '../../types.js';
+import type { ConflictEntry, GitRunResult, RecoveryEntry } from '../../types.js';
 import { resolveRepository } from '../../working-directory.js';
+import { readCleanupOverride } from '../commit-message.js';
 import { listCommitsBetween } from '../commit-range.js';
+import { failedHookOf, hookRejectedError } from '../hook-failure.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
-import { listDiffPaths, listTreePaths } from '../path-listing.js';
+import { listDiffPaths, listRebasedCommits, listTreePaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { readRemoteConfig } from '../remote-config.js';
 import { getRepositoryStatus } from '../repository-status.js';
+import {
+  mergeStoppedByHookError,
+  REBASE_HOOKS,
+  rebaseStoppedByHookError,
+} from '../sequencer/stopped-by-hook.js';
 import { readBranchUpstreamConfig } from './branch-upstream-config.js';
 import { assertRemotesContained } from './remote-url-containment.js';
 
@@ -132,12 +139,30 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       strategy,
     });
 
-    // `+` force-updates the tracking ref like git's default refspec, so a force-pushed upstream fetches.
-    await runner.exec(
-      ['fetch', '--end-of-options', targetRemote, `+refs/heads/${targetBranch}:${trackingRef}`],
-      { cwd: repo.root, isWrite: true },
+    /**
+     * `+` force-updates the tracking ref like git's default refspec, so a force-pushed upstream
+     * fetches. `--no-prune` because `remote.<name>.prune` outranks the runner's `fetch.prune` pin.
+     */
+    const fetchRes = await runner.exec(
+      [
+        'fetch',
+        '--no-prune',
+        '--no-prune-tags',
+        '--end-of-options',
+        targetRemote,
+        `+refs/heads/${targetBranch}:${trackingRef}`,
+      ],
+      { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
       ctx,
     );
+    const fetchHook = failedHookOf(fetchRes);
+    if (fetchHook !== undefined) {
+      throw hookRejectedError(fetchRes, fetchHook, {
+        command: 'fetch',
+        state: `"${targetRemote}/${targetBranch}" was not updated, so nothing was pulled and the current branch is unchanged.`,
+        hint: 'Fix what data.hookOutput reports, then call git_pull again with the same input.',
+      });
+    }
 
     const remoteTipSha = await requireRefSha(
       repo.root,
@@ -210,21 +235,27 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
     // Capture at-risk untracked/ignored paths (and old tip before rebase) before integrating.
     const recovery: RecoveryEntry[] = [];
     const incomingPaths = await listIncomingPaths(repo.root, previousHead, remoteTipSha, ctx);
-    if (incomingPaths.length > 0) {
-      const filesCapture = await captureWorkingTreeAndPaths({
-        root: repo.root,
-        gitDir: repo.gitDir,
-        tool: 'git_pull',
-        mode: strategy,
-        includeTracked: false,
-        incomingPaths,
-        runner,
-        ctx,
-      });
-      if (filesCapture) {
-        recovery.push(filesCapture);
-      }
-    }
+    const rebased =
+      strategy === 'rebase' && previousHead !== null
+        ? await listRebasedCommits(
+            repo.root,
+            { base: remoteTipSha, tip: previousHead },
+            runner,
+            ctx,
+          )
+        : { commits: [], paths: [] };
+    const filesCapture = await captureWorkingTreeAndPaths({
+      root: repo.root,
+      gitDir: repo.gitDir,
+      tool: 'git_pull',
+      mode: strategy,
+      includeTracked: false,
+      incomingPaths: [...incomingPaths, ...rebased.paths],
+      incomingTrees: [remoteTipSha, ...rebased.commits],
+      runner,
+      ctx,
+    });
+    if (filesCapture !== null) recovery.push(filesCapture);
 
     if (strategy === 'rebase' && previousHead !== null && ahead > 0) {
       const tipCapture = await captureRef({
@@ -238,13 +269,25 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       recovery.push(tipCapture);
     }
 
+    /** Throws `hook_rejected` when a hook refused the merge's ref update. */
+    const assertMergeNotStopped = async (res: GitRunResult): Promise<void> => {
+      const failedHook = failedHookOf(res);
+      if (failedHook === undefined) return;
+      const after = await getRepositoryStatus(repo, ctx, { includeUntracked: false });
+      throw mergeStoppedByHookError(
+        { res, failedHook, after, captures: recovery, previousHead },
+        'call git_pull again with the same input',
+      );
+    };
+
     // Fast-forward path (`ff-only`, unborn repo, or `ahead === 0` with no rewrite needed).
     if (strategy === 'ff-only' || previousHead === null || ahead === 0) {
-      await runner.exec(
+      const ffRes = await runner.exec(
         ['merge', '--ff-only', '--end-of-options', trackingRef],
-        { cwd: repo.root, isWrite: true },
+        { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
         ctx,
       );
+      await assertMergeNotStopped(ffRes);
 
       return {
         result: 'fast-forward',
@@ -272,14 +315,19 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
         },
         run: async (signingFlags) => {
           const res = await runner.exec(
-            ['merge', '--no-edit', ...signingFlags, '--end-of-options', trackingRef],
-            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1] },
+            // `--ff` is git's default; stated because `merge.ff=only` would refuse diverged histories.
+            ['merge', '--ff', '--no-edit', ...signingFlags, '--end-of-options', trackingRef],
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1],
+              blockingHooks: ['reference-transaction'],
+            },
             ctx,
           );
+          await assertMergeNotStopped(res);
 
           if (res.exitCode !== 0) {
-            if (isSigningFailureStderr(res.stderr)) throw signingFailedError('merge', res.stderr);
-
             const conflictStatus = await getRepositoryStatus(repo, ctx, {
               includeUntracked: false,
             });
@@ -333,6 +381,7 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
     }
 
     // strategy === 'rebase' (ahead > 0, behind > 0)
+    const configOverrides = await readCleanupOverride(repo.root, ['strip'], runner, ctx);
     const rebaseOutcome = await runWithSigningFallback({
       kind: 'commit',
       phase: 'start',
@@ -347,17 +396,31 @@ export async function pullRemote(input: PullRemoteInput, ctx: Context): Promise<
       run: async (signingFlags) => {
         const res = await runner.exec(
           ['rebase', ...signingFlags, '--end-of-options', trackingRef],
-          { cwd: repo.root, isWrite: true, allowNonZeroExit: [1] },
+          {
+            cwd: repo.root,
+            isWrite: true,
+            allowNonZeroExit: [1],
+            blockingHooks: REBASE_HOOKS,
+            configOverrides,
+          },
           ctx,
         );
 
         if (res.exitCode !== 0) {
           // Checked before the status probe: a signing failure leaves a rebase stopped without conflicts.
-          if (isSigningFailureStderr(res.stderr)) throw signingFailedError('rebase', res.stderr);
+          if (isSigningFailure(res)) throw signingFailedError('rebase', res.stderr);
 
           const conflictStatus = await getRepositoryStatus(repo, ctx, {
             includeUntracked: false,
           });
+          const failedHook = failedHookOf(res);
+          if (failedHook !== undefined && conflictStatus.conflicts.length === 0) {
+            throw await rebaseStoppedByHookError(
+              repo,
+              { res, failedHook, after: conflictStatus, captures: recovery, previousHead },
+              'call git_pull again with the same input',
+            );
+          }
           if (conflictStatus.conflicts.length > 0 || conflictStatus.operation?.kind === 'rebase') {
             return { conflicted: true as const, conflicts: conflictStatus.conflicts };
           }

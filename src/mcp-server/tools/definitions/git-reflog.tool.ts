@@ -11,17 +11,13 @@ import { isReadOnlyMode } from '@/config/server-config.js';
 import { reflogEntries } from '@/services/git/operations/read/reflog-entries.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
 import { inlineSafe, safeCodeSpan } from '../format/markdown-safety.js';
+import { cappedIntSchema, clampInputs, MAX_PAGE_SIZE } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
   safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import {
-  optionalNonBlank,
-  positiveIntSchema,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/input-schemas.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
 
 const ReflogEntrySchema = z
   .object({
@@ -62,7 +58,9 @@ export function createGitReflogTool(readOnly = isReadOnlyMode()) {
       ref: optionalNonBlank(safeRefSchema).describe(
         'Local ref whose reflog to inspect (for example HEAD or main). Defaults to HEAD.',
       ),
-      limit: positiveIntSchema(500).default(25).describe('Maximum entries per page (1–500).'),
+      limit: cappedIntSchema(1, MAX_PAGE_SIZE)
+        .default(25)
+        .describe(`Maximum entries per page (1–${MAX_PAGE_SIZE}).`),
       cursor: optionalNonBlank(z.string().trim().min(1).max(512)).describe(
         'Opaque pagination cursor from a previous nextCursor response.',
       ),
@@ -81,7 +79,9 @@ export function createGitReflogTool(readOnly = isReadOnlyMode()) {
       notice: z
         .string()
         .optional()
-        .describe('Empty-reflog or end-of-pagination diagnostic notice.'),
+        .describe(
+          'Empty-reflog or end-of-pagination diagnostic notice, and a limit reduced to its maximum.',
+        ),
     },
     enrichmentTrailer: {
       resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -162,18 +162,25 @@ export function createGitReflogTool(readOnly = isReadOnlyMode()) {
       const repo = await resolveRepository(ctx, input.path);
       ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
+      const { values, joinNotice } = clampInputs(ctx, 'git_reflog', input, {
+        limit: MAX_PAGE_SIZE,
+      });
       const res = await reflogEntries(
         repo,
         {
           ...(input.ref !== undefined ? { ref: input.ref } : {}),
-          limit: input.limit,
+          limit: values.limit,
           ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
         },
         ctx,
       );
 
-      if (res.notice !== undefined) {
-        ctx.enrich.notice(res.notice);
+      const notice = joinNotice(
+        res.notice,
+        res.nextCursor !== undefined ? 'continue with nextCursor' : undefined,
+      );
+      if (notice !== undefined) {
+        ctx.enrich.notice(notice);
       }
 
       return {

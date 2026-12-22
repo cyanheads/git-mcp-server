@@ -20,6 +20,7 @@ import {
 import { parsePushPorcelain } from '../../parsers/push.js';
 import type { PushUpdate } from '../../types.js';
 import { resolveRepository } from '../../working-directory.js';
+import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
 import { posixShellQuote } from '../posix-shell-quote.js';
 import { readCurrentBranch, resolveRefSha } from '../ref-resolution.js';
 import { readRemoteConfig } from '../remote-config.js';
@@ -54,6 +55,29 @@ export interface PushRemoteResult {
   remoteMessages?: string[];
   updates: PushUpdate[];
   upstreamSet: boolean;
+}
+
+const CONFIG_FALSE_RE = /^(?:false|no|off|0+|)$/i;
+
+/**
+ * The `--recurse-submodules` value git's own config asks for: the later of
+ * `push.recurseSubmodules` and `submodule.recurse`, or `no`. A true `submodule.recurse`
+ * is passed over, since it would push repositories the call did not name.
+ */
+async function readSubmodulePushMode(root: string, ctx: Context): Promise<string> {
+  const res = await getGitRunner().exec(
+    ['config', '-z', '--get-regexp', '^(push\\.recursesubmodules|submodule\\.recurse)$'],
+    { cwd: root, allowNonZeroExit: [1] },
+    ctx,
+  );
+  let mode = 'no';
+  for (const entry of res.stdout.split('\0').filter((record) => record.length > 0)) {
+    // `<key>\n<value>`; a key written without `=` has no newline and reads as true.
+    const [key, value = 'true'] = entry.split('\n', 2);
+    if (key !== 'submodule.recurse') mode = value;
+    else if (CONFIG_FALSE_RE.test(value)) mode = 'no';
+  }
+  return mode;
 }
 
 /**
@@ -114,9 +138,10 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
 
   return withRepoWriteLock(repo.root, async () => {
     const runner = getGitRunner();
-    const [currentBranch, remoteConfig] = await Promise.all([
+    const [currentBranch, remoteConfig, recurseSubmodules] = await Promise.all([
       readCurrentBranch(repo.root, ctx),
       readRemoteConfig(repo.root, ctx),
+      readSubmodulePushMode(repo.root, ctx),
     ]);
 
     const upstreamLookupBranch = input.branch ?? currentBranch ?? undefined;
@@ -244,7 +269,8 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
       }
     }
 
-    const pushArgs: string[] = ['push', '--porcelain'];
+    // A flag and not `-c`, which a submodule's own push would inherit over its config.
+    const pushArgs: string[] = ['push', '--porcelain', `--recurse-submodules=${recurseSubmodules}`];
     if (isDelete) {
       pushArgs.push('--delete');
     } else {
@@ -274,13 +300,35 @@ export async function pushRemote(input: PushRemoteInput, ctx: Context): Promise<
 
     const res = await runner.exec(
       pushArgs,
-      { cwd: repo.root, isWrite: true, allowNonZeroExit: [1] },
+      {
+        cwd: repo.root,
+        isWrite: true,
+        allowNonZeroExit: [1],
+        blockingHooks: ['pre-push', 'reference-transaction'],
+      },
       ctx,
     );
 
-    const parsed = parsePushPorcelain(res.stdout, res.stderr, redactCredentials);
+    const failedHook = failedHookOf(res);
+    // Before the porcelain output is read: pre-push writes to the same stdout, and git adds no status line after it fails.
+    if (failedHook !== undefined && (failedHook.name === 'pre-push' || failedHook.nested)) {
+      throw hookRejectedError(res, failedHook, {
+        command: 'push',
+        state: failedHook.nested
+          ? `The hook ran in the push of a submodule. Nothing from this repository was pushed to "${targetRemote}"; submodules pushed before that one stay pushed.`
+          : `Nothing was pushed to "${targetRemote}".`,
+        hint: 'Fix what data.hookOutput reports, then call git_push again with the same input.',
+      });
+    }
 
-    if (res.exitCode !== 0) {
+    const parsed = parsePushPorcelain(res.stdout, res.stderr, redactCredentials);
+    // git updates the remote-tracking refs last, once the remote has accepted the push.
+    const isPushed = failedHook !== undefined && parsed.updates.length > 0;
+    if (isPushed && parsed.rejectionReason === undefined) {
+      ctx.enrich.notice(
+        `The remote-tracking branches of "${targetRemote}" were not updated; git_fetch updates them once the hook allows it. ${hookFailedAfterNotice('The push', res, failedHook)}`,
+      );
+    } else if (res.exitCode !== 0) {
       if (parsed.rejectionReason !== undefined) {
         const rejectedUpdate = parsed.updates.find((u) => u.result === 'rejected');
         const detail = rejectedUpdate?.reason ?? 'push rejected by remote';

@@ -74,6 +74,8 @@ export interface GitStatusResult {
   operation?: InProgressOperation;
   staged: StatusEntry[];
   stashCount: number;
+  /** Names the directories git could not read, whose changes this status may leave out. */
+  unreadNotice?: string;
   unstaged: StatusEntry[];
   untracked: string[];
   upstream?: string;
@@ -319,13 +321,52 @@ export interface RepoSnapshot {
   upstream?: string;
 }
 
+/** Hooks whose failure can make a git command the server runs exit non-zero. */
+export type GitHookName =
+  | 'applypatch-msg'
+  | 'commit-msg'
+  | 'post-checkout'
+  | 'pre-applypatch'
+  | 'pre-commit'
+  | 'pre-push'
+  | 'pre-rebase'
+  | 'prepare-commit-msg'
+  | 'reference-transaction';
+
+/** A hook that exited non-zero. */
+export interface FailedHook {
+  /** The argv of the git process that ran the hook: the command itself, or one it started. */
+  command: readonly string[];
+  /** Above 128 when a signal ended the hook, -1 when it could not be started. */
+  exitCode: number;
+  name: GitHookName;
+  /** Whether a git process the command started ran the hook, such as the push of a submodule. */
+  nested: boolean;
+}
+
+/** What git's own trace says about the hooks of a failed command. */
+export interface HookTrace {
+  /** The last hook failure of each git process that had one. */
+  failed: FailedHook[];
+  /** Whether the same command, run again by git per remote, also failed somewhere without a hook. */
+  otherFailures: boolean;
+}
+
 /** Execution options for `GitRunner.exec`. */
 export interface GitRunOptions {
   allowNonZeroExit?: readonly number[];
   /**
+   * Hooks that can fail this command. When one does, the call resolves with
+   * `hookTrace` set, whatever the exit code, and is not retried for a lock its
+   * output mentions: the command may have finished before the hook ran.
+   */
+  blockingHooks?: readonly GitHookName[];
+  /**
    * Config set for this invocation only, passed as `git -c key=value` ahead of
    * the subcommand (and inherited by any git process it starts). Server-supplied
-   * values only: no tool input may reach a key or value.
+   * keys and values only: no tool input may reach either, except a ref name as
+   * the `refs/heads/<name>` value of a `branch.<probe>.merge` lookup, which git
+   * only matches against fetch refspecs.
    */
   configOverrides?: Readonly<Record<string, string>>;
   cwd?: string;
@@ -351,6 +392,8 @@ export interface GitRunOptions {
 /** Captured process output from a `git` invocation. */
 export interface GitRunResult {
   exitCode: number;
+  /** Present when the command failed and one of `blockingHooks` did too. */
+  hookTrace?: HookTrace;
   stderr: string;
   stdout: string;
   /** Present when `stdoutLimitBytes` or `onStdoutChunk` cut the output short. */

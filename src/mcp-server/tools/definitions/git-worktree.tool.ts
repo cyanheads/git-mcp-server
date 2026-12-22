@@ -120,7 +120,9 @@ export const gitWorktreeTool = tool('git_worktree', {
     notice: z
       .string()
       .optional()
-      .describe('Guidance emitted after adding a worktree to pass its path on later calls.'),
+      .describe(
+        'Guidance emitted after adding a worktree to pass its path on later calls, and a post-checkout hook that failed after the worktree was added, with its output.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -170,7 +172,15 @@ export const gitWorktreeTool = tool('git_worktree', {
       code: JsonRpcErrorCode.NotFound,
       when: 'Mode add named a commitish that is not a branch, tag, or commit in the repository.',
       recovery:
-        'Check the name with git_list_refs { kind: "branches", scope: "all" } or { kind: "tags" }, or omit commitish to start from HEAD.',
+        'Pass one of data.candidates as commitish when present. Otherwise check the name with git_list_refs { kind: "branches", scope: "all" } or { kind: "tags" }, or omit commitish to start from HEAD.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'ambiguous_branch',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Mode add named a commitish that is no local branch and matches a branch on several remotes (data.candidates), with no checkout.defaultRemote to choose one.',
+      recovery:
+        'Call git_worktree again with branch set to data.target and commitish set to one of data.candidates; that creates the local branch from the one you pick.',
       thrownBy: 'service',
     },
     {
@@ -208,6 +218,14 @@ export const gitWorktreeTool = tool('git_worktree', {
       code: JsonRpcErrorCode.Conflict,
       when: 'The target worktreePath for add or newPath for move already exists on disk.',
       recovery: 'Choose a destination path that does not already exist on disk.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'The worktree to remove holds a nested repository that is not ignored (data.paths, relative to the worktree), which a recovery capture cannot hold; the worktree was not removed.',
+      recovery:
+        'Move the nested repositories in data.paths outside the worktree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
     },
     {
@@ -280,6 +298,14 @@ export const gitWorktreeTool = tool('git_worktree', {
       retryable: true,
       recovery:
         'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'mode "add" was stopped by a git hook (data.hook, with its output in data.hookOutput). No worktree was added; the message says whether branch was created.',
+      recovery:
+        'Fix what data.hookOutput reports, then add the worktree again, passing a branch that was already created as commitish.',
       thrownBy: 'service',
     },
   ],

@@ -1,8 +1,9 @@
 /**
  * @fileoverview Safe `git` child-process execution engine: startup version
  * probe (git >= 2.24), per-subcommand flag allow-list, credential redaction,
- * environment overlay and server-supplied `-c` config (`safe.bareRepository=explicit`
- * on every call, `--bare` for a standalone bare root), stdout byte cap and
+ * environment overlay and server-supplied `-c` config (git defaults the user's config
+ * must not change, `safe.bareRepository=explicit` on every call, `--bare` for a
+ * standalone bare root), stdout byte cap and
  * opt-in prefix reads, process-group SIGTERM/SIGKILL cancellation and timeout
  * handling, per-root in-process write serialization, cross-process lock
  * contention retry, and `LC_ALL=C` stderr classification.
@@ -25,8 +26,9 @@ import {
 } from '@cyanheads/mcp-ts-core/errors';
 import { spawn } from 'cross-spawn';
 import { getServerConfig } from '@/config/server-config.js';
+import { createHookTraceFile, parseHookTrace } from './hook-trace.js';
 import { isStandaloneGitDirectory } from './repository-layout.js';
-import type { GitRunOptions, GitRunResult, GitVersionInfo } from './types.js';
+import type { GitHookName, GitRunOptions, GitRunResult, GitVersionInfo } from './types.js';
 
 const MIN_GIT_MAJOR = 2;
 const MIN_GIT_MINOR = 24;
@@ -51,6 +53,63 @@ const DIFF_SAFE_FLAGS = [
 ] as const;
 
 const DIFF_SAFE_SUBCOMMANDS: ReadonlySet<string> = new Set(['diff', 'log', 'show']);
+
+/**
+ * git's own defaults, restated on every call so a result follows the tool's inputs
+ * and not the user's config. Passed as `-c`, which the git processes a command starts
+ * inherit, and so do its hooks: a pin that a command does not need for itself belongs
+ * in `READ_CONFIG` or `COMMAND_CONFIG`, where no unrelated hook sees it. Each value
+ * behaves as the unset key does, and an explicit flag still wins over it.
+ */
+const PINNED_CONFIG = {
+  // `always` would put escape codes in the remote messages and git hints a result carries.
+  'color.remote': 'false',
+  'color.advice': 'false',
+  // The runner decodes output as UTF-8 and passes messages in as UTF-8.
+  'i18n.logOutputEncoding': 'utf-8',
+  'i18n.commitEncoding': 'utf-8',
+} as const;
+
+/** Pins for what a read reports, on calls that write nothing and so run no hook. */
+const READ_CONFIG = {
+  'status.showUntrackedFiles': 'normal',
+  'log.showRoot': 'true',
+  'log.follow': 'false',
+  'log.decorate': 'no',
+  // What `-m` shows of a merge.
+  'log.diffMerges': 'separate',
+  'diff.submodule': 'short',
+} as const;
+
+/**
+ * Pins for what one command changes. A `remote.<name>.prune` or `.pruneTags` outranks the
+ * `fetch.*` keys, so the fetches also pass `--no-prune` and `--no-prune-tags`.
+ */
+const COMMAND_CONFIG: Readonly<Record<string, Readonly<Record<string, string>>>> = {
+  apply: { 'apply.whitespace': 'nowarn' },
+  fetch: { 'fetch.prune': 'false', 'fetch.pruneTags': 'false' },
+  push: { 'push.followTags': 'false' },
+  // The apply backend and `stash apply --index` both run `git apply`.
+  rebase: { 'rebase.updateRefs': 'false', 'apply.whitespace': 'nowarn' },
+  stash: { 'apply.whitespace': 'nowarn' },
+};
+
+/**
+ * Commands left out of the `submodule.recurse=false` pin, which keeps every other command
+ * out of submodule working trees. To `git fetch` and `git push` the key also means their
+ * own recursion setting: `false` would turn off git's default on-demand submodule fetch
+ * and a user's `push.recurseSubmodules`. `git_push` passes `--recurse-submodules` itself,
+ * after `git config` reads the user's own value of the key.
+ */
+const SUBMODULE_RECURSE_UNPINNED: ReadonlySet<string> = new Set(['config', 'fetch', 'push']);
+
+/** `GitRunOptions.env` for a call whose paths are file names, never globs or pathspec magic. */
+export const LITERAL_PATHSPECS = { GIT_LITERAL_PATHSPECS: '1' } as const;
+
+/** Formats config entries as `-c key=value` arguments. */
+function toConfigArgs(config: Readonly<Record<string, string>>): string[] {
+  return Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${value}`]);
+}
 
 /** Flag rules allowed for a single git subcommand. */
 interface SubcommandFlagPolicy {
@@ -84,7 +143,7 @@ function policy(
  */
 export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPolicy>> = {
   add: policy(['-u', '--update', '-f', '--force', '-A', '--all', '--']),
-  apply: policy(['--cached', '--check', '--recount', '--unidiff-zero', '--']),
+  apply: policy(['--cached', '--check', '--numstat', '--recount', '--unidiff-zero', '--']),
   blame: policy(['--porcelain', '-w', '-L', '--']),
   branch: policy(
     [
@@ -149,13 +208,14 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--signoff',
       '-s',
       '--no-verify',
+      '--cleanup=whitespace',
       '-S',
       '--gpg-sign',
       '--no-gpg-sign',
       '--only',
       '--',
     ],
-    ['--file=', '--message=', '--fixup=', '--squash=', '--author='],
+    ['--file=', '--message=', '--fixup=', '--squash=', '--author=', '--gpg-sign='],
     ['-F'],
   ),
   'commit-tree': policy(['-p', '-m', '-F', '--'], undefined, ['-m', '-F']),
@@ -168,6 +228,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     '--local',
     '--list',
     '--null',
+    '--file=.gitmodules',
     '--',
   ]),
   diff: policy(
@@ -190,7 +251,18 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     ['-U', '--unified='],
   ),
   fetch: policy(
-    ['--all', '--prune', '--tags', '--no-tags', '--unshallow', '--quiet', '--end-of-options', '--'],
+    [
+      '--all',
+      '--prune',
+      '--no-prune',
+      '--no-prune-tags',
+      '--tags',
+      '--no-tags',
+      '--unshallow',
+      '--quiet',
+      '--end-of-options',
+      '--',
+    ],
     ['--depth='],
   ),
   'for-each-ref': policy(
@@ -205,6 +277,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--count=',
     ],
   ),
+  'hash-object': policy(['--stdin']),
   init: policy(['-b', '--bare', '--quiet', '--'], ['--initial-branch=']),
   log: policy(
     [
@@ -217,6 +290,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--follow',
       '--extended-regexp',
       '-E',
+      '--regexp-ignore-case',
       '--no-merges',
       '--first-parent',
       '--show-signature',
@@ -239,10 +313,12 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
   'ls-files': policy([
     '-o',
     '--others',
+    '-k',
     '-z',
     '--ignored',
     '--exclude-standard',
     '--unmerged',
+    '--stage',
     '--cached',
     '--error-unmatch',
     '--',
@@ -284,19 +360,22 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     '--end-of-options',
     '--',
   ]),
-  push: policy([
-    '--porcelain',
-    '--force-with-lease',
-    '--force',
-    '--set-upstream',
-    '-u',
-    '--follow-tags',
-    '--tags',
-    '--dry-run',
-    '--delete',
-    '--end-of-options',
-    '--',
-  ]),
+  push: policy(
+    [
+      '--porcelain',
+      '--force-with-lease',
+      '--force',
+      '--set-upstream',
+      '-u',
+      '--follow-tags',
+      '--tags',
+      '--dry-run',
+      '--delete',
+      '--end-of-options',
+      '--',
+    ],
+    ['--recurse-submodules='],
+  ),
   rebase: policy([
     '-i',
     '--interactive',
@@ -359,6 +438,8 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--quiet',
       '-q',
       '--abbrev-ref',
+      '--abbrev-ref=strict',
+      '--is-shallow-repository',
       '--symbolic-full-name',
       '--short',
       '--end-of-options',
@@ -402,6 +483,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--patch',
       '--no-patch',
       '-s',
+      '--date=raw',
       '--show-signature',
       '--end-of-options',
       '--',
@@ -426,6 +508,8 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
     '-uall',
     '--ignored',
   ]),
+  // No `--recursive`, `--remote`, or `--init`: each level is checked before git fetches it.
+  submodule: policy(['--quiet', '--checkout', '-f', '--'], ['--depth=']),
   switch: policy([
     '--create',
     '--detach',
@@ -450,6 +534,7 @@ export const SUBCOMMAND_ALLOWED_FLAGS: Readonly<Record<string, SubcommandFlagPol
       '--delete',
       '-F',
       '-m',
+      '--cleanup=whitespace',
       '-v',
       '--verify',
       '--end-of-options',
@@ -807,6 +892,20 @@ export function classifyGitStderr(
     );
   }
 
+  /**
+   * A failed hook prints only its own output; the one line git adds is this one,
+   * when a pre-merge-commit or commit-msg hook stops `git merge` (merge state is
+   * kept for a commit or abort). A remote hook's refusal arrives through
+   * `push --porcelain`, not here. Ahead of the signing check, since the hook can
+   * print a signing error of its own.
+   */
+  if (lower.includes('not committing merge')) {
+    return validationError(`${cmd} rejected by hook: ${stderr}`, {
+      reason: 'hook_rejected',
+      hookOutput: stderr,
+    });
+  }
+
   // Signing failures
   if (
     lower.includes('gpg failed to sign') ||
@@ -1009,19 +1108,6 @@ export function classifyGitStderr(
     });
   }
 
-  /**
-   * A failed hook prints only its own output; the one line git adds is this one,
-   * when a pre-merge-commit or commit-msg hook stops `git merge` (merge state is
-   * kept for a commit or abort). A remote hook's refusal arrives through
-   * `push --porcelain`, not here.
-   */
-  if (lower.includes('not committing merge')) {
-    return validationError(`${cmd} rejected by hook: ${stderr}`, {
-      reason: 'hook_rejected',
-      hookOutput: stderr,
-    });
-  }
-
   return internalError(
     `${cmd} exited with code ${context.exitCode ?? 'unknown'}: ${stderr || 'no stderr output'}`,
     {
@@ -1133,8 +1219,11 @@ export class GitRunner {
       options.cwd !== undefined && (await isStandaloneGitDirectory(options.cwd)) ? ['--bare'] : [];
 
     for (let attempt = 0; ; attempt += 1) {
-      const result = await this.spawnOnce(safeArgs, options, ctx, globalArgs);
-      if (result.exitCode === 0) return result;
+      const result =
+        options.blockingHooks !== undefined
+          ? await this.spawnTraced(safeArgs, options, options.blockingHooks, ctx, globalArgs)
+          : await this.spawnOnce(safeArgs, options, ctx, globalArgs);
+      if (result.exitCode === 0 || result.hookTrace !== undefined) return result;
 
       const heldLock = options.isWrite ? heldLockFile(result.stderr) : undefined;
       if (heldLock === undefined) {
@@ -1171,6 +1260,27 @@ export class GitRunner {
         delayMs,
       });
       await abortableSleep(delayMs, ctx?.signal);
+    }
+  }
+
+  /** `spawnOnce` with git's trace on, adding `hookTrace` when one of `hooks` failed the command. */
+  private async spawnTraced(
+    args: readonly string[],
+    options: GitRunOptions,
+    hooks: readonly GitHookName[],
+    ctx: Context | undefined,
+    globalArgs: readonly string[],
+  ): Promise<GitRunResult> {
+    const traceFile = await createHookTraceFile();
+    if (traceFile === undefined) return await this.spawnOnce(args, options, ctx, globalArgs);
+    try {
+      const env = { ...options.env, ...traceFile.env };
+      const result = await this.spawnOnce(args, { ...options, env }, ctx, globalArgs);
+      if (result.exitCode === 0) return result;
+      const hookTrace = parseHookTrace(await traceFile.read(), hooks);
+      return hookTrace.failed.length > 0 ? { ...result, hookTrace } : result;
+    } finally {
+      await traceFile.remove();
     }
   }
 
@@ -1231,10 +1341,14 @@ export class GitRunner {
     const { stdoutLimitBytes } = options;
     const subcommand = args[0] ?? 'git';
     const isPosix = process.platform !== 'win32';
-    const configArgs = Object.entries(options.configOverrides ?? {}).flatMap(([key, value]) => [
-      '-c',
-      `${key}=${value}`,
-    ]);
+    // git keeps the last value of a key, so a call's own overrides follow the pins.
+    const configArgs = toConfigArgs({
+      ...PINNED_CONFIG,
+      ...(options.isWrite ? {} : READ_CONFIG),
+      ...COMMAND_CONFIG[subcommand],
+      ...(SUBMODULE_RECURSE_UNPINNED.has(subcommand) ? {} : { 'submodule.recurse': 'false' }),
+      ...options.configOverrides,
+    });
     /**
      * `log.showSignature` writes verification text into stdout ahead of each record, which
      * the log, show, and reflog parsers would read as commit data. An explicit

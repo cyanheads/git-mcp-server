@@ -940,6 +940,42 @@ describe('GitRunner and real-git parsers', () => {
       expect(res.stdout).toBe('from-override\n');
     });
 
+    // The pins `git config` itself runs with; user-git-config.test.ts covers those one command carries.
+    it('pins git defaults over repository and environment config, and lets a call override a pin', async () => {
+      const repo = await makeRepo();
+      const effective = async (key: string, configOverrides?: Record<string, string>) =>
+        (
+          await getGitRunner().exec(['config', '--get', key], {
+            cwd: repo.dir,
+            ...(configOverrides !== undefined ? { configOverrides } : {}),
+          })
+        ).stdout.trim();
+
+      for (const [key, userValue, pinned] of [
+        ['status.showUntrackedFiles', 'no', 'normal'],
+        ['log.showRoot', 'false', 'true'],
+        ['log.follow', 'true', 'false'],
+        ['log.decorate', 'full', 'no'],
+        ['log.diffMerges', 'off', 'separate'],
+        ['diff.submodule', 'log', 'short'],
+        ['color.remote', 'always', 'false'],
+        ['color.advice', 'always', 'false'],
+        ['i18n.logOutputEncoding', 'UTF-16', 'utf-8'],
+        ['i18n.commitEncoding', 'ISO-8859-1', 'utf-8'],
+      ] as const) {
+        repo.git(['config', key, userValue]);
+        expect(await effective(key), key).toBe(pinned);
+      }
+
+      vi.stubEnv('GIT_CONFIG_COUNT', '1');
+      vi.stubEnv('GIT_CONFIG_KEY_0', 'log.showRoot');
+      vi.stubEnv('GIT_CONFIG_VALUE_0', 'false');
+      expect(await effective('log.showRoot')).toBe('true');
+      vi.unstubAllEnvs();
+
+      expect(await effective('log.showRoot', { 'log.showRoot': 'false' })).toBe('false');
+    });
+
     it('accepts -m --first-parent on show, giving a merge its first-parent diff', async () => {
       const repo = await makeRepo();
       repo.git(['switch', '-c', 'side']);

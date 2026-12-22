@@ -3,8 +3,8 @@
  * via `@cyanheads/mcp-ts-core/config`'s `parseEnvConfig`. Handles `GIT_BASE_DIR`
  * and `GIT_BASE_DIR_FROM_ROOTS` normalization, author/committer alias
  * precedence, startup wrap-up instruction file loading, protected-branch glob
- * matching, and lightweight import-time feature flags for read-only and
- * elicitation modes.
+ * matching, and lightweight import-time feature flags for read-only,
+ * elicitation, and limit-clamping modes.
  * @module config/server-config
  */
 
@@ -40,6 +40,7 @@ const RawServerConfigSchema = z.object({
   readOnly: z.stringbool().default(false),
   protectedBranches: z.string().default(DEFAULT_PROTECTED_BRANCHES),
   elicitConfirmation: z.stringbool().default(false),
+  clampLimits: z.stringbool().default(true),
 });
 
 const RAW_ENV_MAP = {
@@ -60,10 +61,12 @@ const RAW_ENV_MAP = {
   readOnly: 'GIT_READ_ONLY',
   protectedBranches: 'GIT_PROTECTED_BRANCHES',
   elicitConfirmation: 'GIT_ELICIT_CONFIRMATION',
+  clampLimits: 'GIT_CLAMP_LIMITS',
 } satisfies Record<keyof z.infer<typeof RawServerConfigSchema>, string>;
 
 const ReadOnlyFlagSchema = RawServerConfigSchema.pick({ readOnly: true });
 const ElicitConfirmationFlagSchema = RawServerConfigSchema.pick({ elicitConfirmation: true });
+const ClampLimitsFlagSchema = RawServerConfigSchema.pick({ clampLimits: true });
 
 /**
  * Where `GIT_BASE_DIR` containment comes from: one real path fixed at startup,
@@ -78,6 +81,7 @@ export interface ServerConfig {
   authorEmail?: string;
   authorName?: string;
   baseDir?: BaseDirConfig;
+  clampLimits: boolean;
   committerEmail?: string;
   committerName?: string;
   elicitConfirmation: boolean;
@@ -196,6 +200,7 @@ export function initServerConfig(env?: Record<string, string | undefined>): Serv
     ...(authorEmail !== undefined ? { authorEmail } : {}),
     ...(authorName !== undefined ? { authorName } : {}),
     ...(baseDir !== undefined ? { baseDir } : {}),
+    clampLimits: raw.clampLimits,
     ...(committerEmail !== undefined ? { committerEmail } : {}),
     ...(committerName !== undefined ? { committerName } : {}),
     elicitConfirmation: raw.elicitConfirmation,
@@ -251,6 +256,18 @@ export function isElicitConfirmationMode(env?: Record<string, string | undefined
     { elicitConfirmation: RAW_ENV_MAP.elicitConfirmation },
     env,
   ).elicitConfirmation;
+}
+
+/**
+ * Lightweight import-time reader for `GIT_CLAMP_LIMITS` using `parseEnvConfig`
+ * (which loads `./.env` once per process on Node and Bun alike).
+ */
+export function isClampLimitsMode(env?: Record<string, string | undefined>): boolean {
+  if (env === undefined && cachedConfig !== undefined) {
+    return cachedConfig.clampLimits;
+  }
+  return parseEnvConfig(ClampLimitsFlagSchema, { clampLimits: RAW_ENV_MAP.clampLimits }, env)
+    .clampLimits;
 }
 
 /**

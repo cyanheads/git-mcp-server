@@ -61,15 +61,16 @@ export function getHeadSha(root: string, ctx: Context): Promise<string | null> {
 }
 
 /**
- * Returns the short name of the branch `HEAD` points at (an unborn branch
- * included), or `null` when `HEAD` is detached.
+ * Returns the name of the branch `HEAD` points at (an unborn branch included),
+ * or `null` when `HEAD` is detached. Read from the full ref: `--short` turns a
+ * name a tag also uses into `heads/<name>`, which names no branch.
  */
 export async function readCurrentBranch(root: string, ctx: Context): Promise<string | null> {
   const runner = getGitRunner();
   const res = await runner.exec(
-    ['symbolic-ref', '--short', 'HEAD'],
+    ['symbolic-ref', 'HEAD'],
     { cwd: root, allowNonZeroExit: [1, 128] },
     ctx,
   );
-  return res.exitCode === 0 ? res.stdout.trim() || null : null;
+  return res.exitCode === 0 ? res.stdout.trim().replace(/^refs\/heads\//, '') || null : null;
 }

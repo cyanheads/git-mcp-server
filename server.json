@@ -118,6 +118,14 @@
           "isRequired": false,
           "isSecret": false,
           "default": "false"
+        },
+        {
+          "name": "GIT_CLAMP_LIMITS",
+          "description": "When 'true', reduce a limit, maxBytes, maxCommits, maxTags, or contextLines above its maximum to that maximum and say so in the result. When 'false', reject the call.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "true"
         }
       ],
       "transport": {
@@ -266,6 +274,14 @@
           "isRequired": false,
           "isSecret": false,
           "default": "false"
+        },
+        {
+          "name": "GIT_CLAMP_LIMITS",
+          "description": "When 'true', reduce a limit, maxBytes, maxCommits, maxTags, or contextLines above its maximum to that maximum and say so in the result. When 'false', reject the call.",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": false,
+          "default": "true"
         }
       ],
       "transport": {

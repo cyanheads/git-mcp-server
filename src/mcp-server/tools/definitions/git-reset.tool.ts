@@ -16,6 +16,7 @@ import { renderListSection } from '../format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import {
   optionalNonBlank,
@@ -70,9 +71,16 @@ export const gitResetTool = tool('git_reset', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Says that a reference-transaction hook failed on a reset that left HEAD where it already was, with its output.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -140,6 +148,14 @@ export const gitResetTool = tool('git_reset', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'A hard, merge, or keep reset would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing working-tree state or old tip failed before running reset.',
@@ -176,6 +192,13 @@ export const gitResetTool = tool('git_reset', {
       when: 'Reading repository status or the changed paths exceeded the server output buffer limit, before or after resetting.',
       recovery:
         'Check where HEAD points with git_status { includeUntracked: false } before resetting again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A reference-transaction hook refused to move HEAD (its output is in data.hookOutput) after git had reset the index, and the files where the mode writes them. data.captures lists what was captured first.',
+      recovery: 'Fix what data.hookOutput reports, then call git_reset again with the same input.',
       thrownBy: 'service',
     },
   ],

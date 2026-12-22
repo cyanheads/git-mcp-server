@@ -8,7 +8,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { renderCommitLine } from '@/mcp-server/tools/format/commits.js';
-import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
+import { blockquoteLines, safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
 import {
   renderBranchHead,
   renderRemoteSummary,
@@ -28,10 +28,27 @@ import {
 } from '@/mcp-server/tools/schemas/input-schemas.js';
 import { cloneRepository } from '@/services/git/operations/remote/clone-repository.js';
 
+/** One submodule as a bullet; a failure's message, which can span lines, follows as a nested quote. */
+function renderSubmodule({
+  path,
+  commit,
+  error,
+}: {
+  commit?: string | undefined;
+  error?: { message: string; reason: string } | undefined;
+  path: string;
+}): string {
+  const at = commit !== undefined ? ` at ${safeCodeSpan(commit)}` : '';
+  const item = `- ${safeCodeSpan(path)}${at}`;
+  if (error === undefined) return item;
+  const message = blockquoteLines(error.message).trimEnd().split('\n');
+  return [`${item} not checked out (${safeCodeSpan(error.reason)}):`, ...message].join('\n  ');
+}
+
 export const gitCloneTool = tool('git_clone', {
   title: 'Git Clone',
   description:
-    'Clone a git repository into a new or empty destination directory and by default set it as the active session repository (ignored for bare clones and sessionless HTTP connections). Large repositories can outlast a client request timeout, so pass depth to create a bounded shallow clone when full history is not needed. Both the destination path and any local file source obey GIT_BASE_DIR containment when configured.',
+    'Clone a git repository into a new or empty destination directory and by default set it as the active session repository (ignored for bare clones and sessionless HTTP connections). Large repositories can outlast a client request timeout, so pass depth to create a bounded shallow clone when full history is not needed. Submodules stay empty, named in a notice, unless recurseSubmodules is true. The destination path, any local file source, and any local submodule source obey GIT_BASE_DIR containment when configured.',
   annotations: {
     readOnlyHint: false,
     destructiveHint: false,
@@ -62,6 +79,12 @@ export const gitCloneTool = tool('git_clone', {
       .boolean()
       .default(false)
       .describe('Set up a full mirror of the source repository (implies bare).'),
+    recurseSubmodules: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Also check out every submodule, nested ones included, at the commit the repository records, with depth applied to each. A repository cloned over the network may not point a submodule at a local path. A submodule that fails is reported in submodules and the clone is kept. Cannot be combined with bare or mirror.',
+      ),
     setWorkingDir: z
       .boolean()
       .default(true)
@@ -83,10 +106,14 @@ export const gitCloneTool = tool('git_clone', {
       .describe('Full commit SHA of HEAD, or null if the cloned repository is empty.'),
     remote: z
       .object({
-        name: z.string().describe('Configured origin remote name.'),
+        name: z
+          .string()
+          .describe(
+            'Name git gave the remote: origin unless clone.defaultRemoteName is configured.',
+          ),
         fetchUrl: z.string().describe('Redacted fetch URL of the cloned remote.'),
       })
-      .describe('Configured origin remote metadata.'),
+      .describe('Remote the repository was cloned from.'),
     workingDirSet: z
       .boolean()
       .describe('True when the cloned repository was set as the active session repository.'),
@@ -103,6 +130,37 @@ export const gitCloneTool = tool('git_clone', {
           .describe('Recent commit entry in the cloned repository.'),
       )
       .describe('Up to 3 most recent commits in the cloned repository.'),
+    submodules: z
+      .array(
+        z
+          .object({
+            path: z
+              .string()
+              .describe(
+                'Submodule path relative to root, through its parent submodule when nested.',
+              ),
+            commit: z
+              .string()
+              .optional()
+              .describe(
+                'Full SHA of the commit the parent repository records, checked out unless error is present. Absent when the parent records no submodule at this path.',
+              ),
+            error: z
+              .object({
+                reason: z
+                  .string()
+                  .describe(
+                    'Why it was not checked out: no_url, update_none, not_recorded, invalid_submodule, invalid_url, local_url_refused, outside_base_dir, embedded_repository, auth_failed, remote_unreachable, repository_not_found, commit_unavailable, checkout_failed, output_limit_exceeded, or clone_failed for anything else git reported.',
+                  ),
+                message: z.string().describe('What was refused or what git reported.'),
+              })
+              .optional()
+              .describe('Present when the submodule was not checked out; its directory is empty.'),
+          })
+          .describe('One submodule of the clone.'),
+      )
+      .optional()
+      .describe('Submodules, parents before children. Present when recurseSubmodules found any.'),
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
@@ -110,7 +168,7 @@ export const gitCloneTool = tool('git_clone', {
       .string()
       .optional()
       .describe(
-        'Notice emitted when setting the session working directory was skipped (bare clone or sessionless HTTP).',
+        'Submodules left out of the clone or that failed to check out, by path, why setting the session working directory was skipped (bare clone or sessionless HTTP), and a post-checkout hook that failed after the clone, with its output.',
       ),
   },
   enrichmentTrailer: {
@@ -118,6 +176,14 @@ export const gitCloneTool = tool('git_clone', {
     notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
+    {
+      reason: 'invalid_combination',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'recurseSubmodules: true was combined with bare or mirror (data.fields).',
+      recovery:
+        'Drop bare and mirror to clone with submodules, or drop recurseSubmodules for a bare or mirror clone.',
+      thrownBy: 'service',
+    },
     {
       reason: 'destination_exists',
       code: JsonRpcErrorCode.Conflict,
@@ -188,6 +254,13 @@ export const gitCloneTool = tool('git_clone', {
         'Omit branch to check out the remote default branch, or pass a branch or tag that exists in the source.',
       thrownBy: 'service',
     },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "A hook from the user's own git config or template refused a ref the clone creates (data.hook, with its output in data.hookOutput). git removed the unfinished clone.",
+      recovery: 'Fix what data.hookOutput reports, then call git_clone again with the same input.',
+      thrownBy: 'service',
+    },
   ],
 
   handler(input, ctx) {
@@ -201,6 +274,7 @@ export const gitCloneTool = tool('git_clone', {
       `**Remote:** ${renderRemoteSummary(result.remote)}`,
       `**Working dir set:** ${result.workingDirSet}`,
       ...renderListSection('Recent commits', result.recentCommits.map(renderCommitLine), 'none'),
+      ...renderListSection('Submodules', (result.submodules ?? []).map(renderSubmodule)),
     ];
 
     return [{ type: 'text', text: lines.join('\n') }];

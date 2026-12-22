@@ -11,20 +11,17 @@ import { isReadOnlyMode } from '@/config/server-config.js';
 import { analyzeChangelog } from '@/services/git/operations/read/analyze-changelog.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
 import { renderCommitLine, renderTagLine } from '../format/commits.js';
+import { blockquoteLines } from '../format/markdown-safety.js';
 import { renderNextToolSuggestions } from '../format/next-tool-suggestions.js';
 import { renderBranchName } from '../format/repository-state.js';
 import { renderListSection, spaced } from '../format/sections.js';
+import { cappedIntSchema, clampInputs } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
   safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import {
-  optionalNonBlank,
-  positiveIntSchema,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/input-schemas.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
 
 const ReviewTypeSchema = z
   .enum(['security', 'features', 'storyline', 'gaps', 'breaking_changes', 'quality'])
@@ -41,8 +38,22 @@ const ChangelogCommitSchema = z
       .array(z.string().describe('Ref name decorating this commit.'))
       .optional()
       .describe('Tags or branches pointing at this commit.'),
+    breaking: z
+      .boolean()
+      .optional()
+      .describe(
+        'True when the commit declares a breaking change: "!" before the subject\'s colon, or a BREAKING CHANGE or BREAKING-CHANGE footer.',
+      ),
+    body: z.string().optional().describe('Remaining commit message body lines, if any.'),
   })
   .describe('Commit entry for changelog cross-referencing.');
+
+/** Renders a commit as its summary line with its body quoted beneath, inside the same list item. */
+function renderChangelogCommit(commit: z.infer<typeof ChangelogCommitSchema>): string {
+  const summary = `${renderCommitLine(commit)}${commit.breaking === undefined ? '' : ` — **Breaking:** ${commit.breaking}`}`;
+  if (commit.body === undefined) return summary;
+  return [summary, ...blockquoteLines(commit.body).trimEnd().split('\n')].join('\n  ');
+}
 
 const ChangelogTagSchema = z
   .object({
@@ -52,6 +63,17 @@ const ChangelogTagSchema = z
     subject: z.string().optional().describe('Tag annotation or target commit subject.'),
   })
   .describe('Tag entry providing release milestone context.');
+
+/** Largest maxCommits and maxTags. */
+const MAX_COUNT = 1000;
+
+/** Says how to reach the commits `maxCommits` cut, without offering a value above the maximum. */
+function describeCommitCap(maxCommits: number, hasSinceTag: boolean): string {
+  if (maxCommits < MAX_COUNT) {
+    return `Commits capped at maxCommits=${maxCommits}; ${hasSinceTag ? 'raise maxCommits, or pass a later tag or commit as sinceTag' : 'raise maxCommits or pass sinceTag to inspect more'}.`;
+  }
+  return `Commits capped at maxCommits=${maxCommits}, the maximum; ${hasSinceTag ? 'pass a later tag or commit as sinceTag' : 'pass an older tag or commit as branch to inspect earlier commits'}.`;
+}
 
 const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
@@ -83,12 +105,14 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
     branch: optionalNonBlank(safeRefSchema).describe(
       'Branch or ref to analyze; defaults to the current branch (HEAD).',
     ),
-    maxCommits: positiveIntSchema(1000)
+    maxCommits: cappedIntSchema(1, MAX_COUNT)
       .default(50)
-      .describe('Maximum recent commits to fetch for cross-referencing (1–1000, default 50).'),
-    maxTags: positiveIntSchema(1000)
+      .describe(
+        `Maximum recent commits to fetch for cross-referencing (1–${MAX_COUNT}, default 50).`,
+      ),
+    maxTags: cappedIntSchema(1, MAX_COUNT)
       .default(25)
-      .describe('Maximum recent tags to fetch for release context (1–1000, default 25).'),
+      .describe(`Maximum recent tags to fetch for release context (1–${MAX_COUNT}, default 25).`),
   }),
   output: z.object({
     guidance: z
@@ -112,7 +136,10 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       .optional()
       .describe('True when more commits existed beyond maxCommits.'),
     tagsTruncated: z.boolean().optional().describe('True when more tags existed beyond maxTags.'),
-    notice: z.string().optional().describe('Per-list truncation notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Per-list truncation notice, and maxCommits or maxTags reduced to its maximum.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -186,14 +213,21 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
+    const {
+      values: { maxCommits, maxTags },
+      joinNotice,
+    } = clampInputs(ctx, 'git_changelog_analyze', input, {
+      maxCommits: MAX_COUNT,
+      maxTags: MAX_COUNT,
+    });
     const res = await analyzeChangelog(
       repo,
       {
         reviewTypes: input.reviewTypes,
         ...(input.sinceTag !== undefined ? { sinceTag: input.sinceTag } : {}),
         ...(input.branch !== undefined ? { branch: input.branch } : {}),
-        maxCommits: input.maxCommits,
-        maxTags: input.maxTags,
+        maxCommits,
+        maxTags,
         ...(input.path !== undefined ? { pathArg: input.path } : {}),
       },
       ctx,
@@ -202,12 +236,14 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
     if (res.commitsTruncated || res.tagsTruncated) {
       const notes: string[] = [];
       if (res.commitsTruncated) {
-        notes.push(
-          `Commits capped at maxCommits=${input.maxCommits}; raise maxCommits or pass sinceTag to inspect more.`,
-        );
+        notes.push(describeCommitCap(maxCommits, input.sinceTag !== undefined));
       }
       if (res.tagsTruncated) {
-        notes.push(`Tags capped at maxTags=${input.maxTags}; raise maxTags to inspect older tags.`);
+        notes.push(
+          maxTags < MAX_COUNT
+            ? `Tags capped at maxTags=${maxTags}; raise maxTags to inspect older tags.`
+            : `Tags capped at maxTags=${maxTags}, the maximum; call git_list_refs with kind: "tags" to page through every tag.`,
+        );
       }
       ctx.enrich({
         ...(res.commitsTruncated ? { commitsTruncated: true } : {}),
@@ -215,9 +251,12 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       });
       ctx.enrich.truncated({
         shown: res.commitsTruncated ? res.commits.length : res.tags.length,
-        cap: res.commitsTruncated ? input.maxCommits : input.maxTags,
-        guidance: notes.join(' '),
+        cap: res.commitsTruncated ? maxCommits : maxTags,
+        guidance: joinNotice(notes.join(' ')),
       });
+    } else {
+      const notice = joinNotice(undefined);
+      if (notice !== undefined) ctx.enrich.notice(notice);
     }
 
     return {
@@ -235,7 +274,7 @@ export const gitChangelogAnalyzeTool = tool('git_changelog_analyze', {
       '',
       '---',
       `**Branch:** ${renderBranchName(result.branch)}`,
-      ...spaced(renderListSection('Commits', result.commits.map(renderCommitLine), 'none')),
+      ...spaced(renderListSection('Commits', result.commits.map(renderChangelogCommit), 'none')),
       ...spaced(renderListSection('Tags', result.tags.map(renderTagLine), 'none')),
       ...spaced(renderNextToolSuggestions(result.nextToolSuggestions)),
     ];

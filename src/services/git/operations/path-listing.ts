@@ -2,13 +2,17 @@
  * @fileoverview Repository path listing helpers shared by the local-write,
  * sequencer, and remote operations to find the paths an operation will touch
  * before recovery capture: paths that differ between two commits or between
- * the index or working tree and a tree-ish, and every path in a tree-ish.
+ * the index or working tree and a tree-ish, paths a list of commits changes,
+ * and every path in a tree-ish.
  * @module services/git/operations/path-listing
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import type { GitRunner } from '../git-runner.js';
-import { parseNameStatusZ } from '../parsers/diff.js';
+import { parseNameStatusZ, stripLeadingNewlines } from '../parsers/diff.js';
+
+/** Commit SHAs per `git show` call, keeping argv well under Windows' 32 KiB limit. */
+export const SHOW_BATCH_SIZE = 200;
 
 /**
  * Lists repository-relative paths that differ between two sides: two commits or
@@ -41,6 +45,59 @@ export async function listDiffPaths(
   return parseNameStatusZ(res.stdout).flatMap((entry) =>
     entry.from !== undefined ? [entry.from, entry.path] : [entry.path],
   );
+}
+
+/**
+ * Lists every path `commits` change, each against its first parent and a merge
+ * by its combined diff, with both sides of a rename. Throws the classified git
+ * error when a commit fails to resolve.
+ */
+export async function listCommitPaths(
+  root: string,
+  commits: readonly string[],
+  runner: GitRunner,
+  ctx: Context,
+): Promise<string[]> {
+  const paths = new Set<string>();
+  for (let i = 0; i < commits.length; i += SHOW_BATCH_SIZE) {
+    const res = await runner.exec(
+      [
+        'show',
+        '--name-status',
+        '-z',
+        '--format=',
+        '--end-of-options',
+        ...commits.slice(i, i + SHOW_BATCH_SIZE),
+      ],
+      { cwd: root },
+      ctx,
+    );
+    for (const entry of parseNameStatusZ(stripLeadingNewlines(res.stdout))) {
+      paths.add(entry.path);
+      if (entry.from !== undefined) paths.add(entry.from);
+    }
+  }
+  return [...paths];
+}
+
+/**
+ * Lists the commits a rebase of `tip` onto `base` replays and the paths they
+ * change: one of them can write a file that neither end of the rebase holds.
+ * Throws the classified git error when either end fails to resolve.
+ */
+export async function listRebasedCommits(
+  root: string,
+  range: { base: string; tip: string },
+  runner: GitRunner,
+  ctx: Context,
+): Promise<{ commits: string[]; paths: string[] }> {
+  const res = await runner.exec(
+    ['rev-list', '--end-of-options', `${range.base}..${range.tip}`],
+    { cwd: root },
+    ctx,
+  );
+  const commits = res.stdout.split('\n').filter(Boolean);
+  return { commits, paths: await listCommitPaths(root, commits, runner, ctx) };
 }
 
 /**

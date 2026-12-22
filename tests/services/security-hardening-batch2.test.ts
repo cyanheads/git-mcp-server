@@ -31,13 +31,13 @@ import { gitRevertTool } from '@/mcp-server/tools/definitions/git-revert.tool.js
 import { gitStatusTool } from '@/mcp-server/tools/definitions/git-status.tool.js';
 import { safeCodeSpan } from '@/mcp-server/tools/format/markdown-safety.js';
 import { resolvedRepoEnrichmentTrailer } from '@/mcp-server/tools/schemas/enrichment.js';
-import { isValidGitUrl } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
   getGitRunner,
   initGitRunner,
   resetGitRunner,
   validateGitArgs,
 } from '@/services/git/git-runner.js';
+import { isValidGitUrl } from '@/services/git/git-url.js';
 import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
 import { blameFile } from '@/services/git/operations/read/blame-file.js';
 import { diffRepository } from '@/services/git/operations/read/diff-repository.js';

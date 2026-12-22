@@ -9,7 +9,11 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { internalError, notFound, validationError } from '@cyanheads/mcp-ts-core/errors';
 import { getGitRunner } from '../../git-runner.js';
 import { formatUnixTimestampWithTz } from '../../parsers/blame.js';
-import { splitAndBudgetPatch, stripLeadingNewlines } from '../../parsers/diff.js';
+import {
+  measureFilePatches,
+  splitAndBudgetPatch,
+  stripLeadingNewlines,
+} from '../../parsers/diff.js';
 import { applySshTrustConfigError, buildLogFormat, parseLogOutput } from '../../parsers/log.js';
 import type {
   DiffFileStat,
@@ -21,6 +25,7 @@ import type {
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
 import { requireRefSha } from '../ref-resolution.js';
+import { describeOmittedCommitPatches } from './omitted-patches.js';
 
 const BINARY_SNIFF_BYTES = 8000;
 
@@ -204,7 +209,10 @@ export interface ShowObjectResult {
   entries?: ShowTreeEntry[];
   files?: DiffFileStat[];
   hash: string;
+  /** First line after the cut; absent when no requested line follows. */
   nextStartLine?: number;
+  /** How to read the files a commit patch left out, present only when `maxBytes` cut it. */
+  omittedPatchGuidance?: string;
   patch?: string;
   range?: { end: number; start: number };
   signature?: SignatureInfo;
@@ -508,6 +516,7 @@ export async function showObject(
     let patch: string | undefined;
     let truncatedShown: number | undefined;
     let truncatedCap: number | undefined;
+    let omittedPatchGuidance: string | undefined;
 
     if (detail === 'patch') {
       const rawPatch = stripLeadingNewlines(patchRes?.stdout ?? '');
@@ -520,6 +529,12 @@ export async function showObject(
         }
         truncatedShown = Buffer.byteLength(budgeted.patch, 'utf8');
         truncatedCap = maxBytes;
+        omittedPatchGuidance = describeOmittedCommitPatches({
+          files,
+          hash,
+          parents: commit.parents,
+          patchBytes: measureFilePatches(rawPatch),
+        });
       }
     }
 
@@ -533,6 +548,7 @@ export async function showObject(
       ...(truncatedShown !== undefined && truncatedCap !== undefined
         ? { truncatedShown, truncatedCap }
         : {}),
+      ...(omittedPatchGuidance !== undefined ? { omittedPatchGuidance } : {}),
     };
   }
 
@@ -646,11 +662,20 @@ export async function showObject(
         ? effectiveStart + newlinesInShown - 1
         : effectiveStart + newlinesInShown;
   const truncatedMidFirstLine = isTruncated && !endsWithNewline && newlinesInShown === 0;
-  const nextStartLine = isTruncated
-    ? truncatedMidFirstLine
-      ? effectiveStart + 1
-      : effectiveStart + newlinesInShown
-    : undefined;
+  let nextStartLine: number | undefined;
+  if (isTruncated && !truncatedMidFirstLine) {
+    nextStartLine = effectiveStart + newlinesInShown;
+  } else if (truncatedMidFirstLine && (endLine === undefined || endLine > effectiveStart)) {
+    // The cut line may be the last one, so read on until the next line shows a first byte.
+    const following = effectiveStart + 1;
+    const next = await streamBlobSlice(
+      repo.root,
+      hash,
+      { startLine: following, endLine: following, maxBytes: 1 },
+      ctx,
+    );
+    if (next.captured.byteLength > 0) nextStartLine = following;
+  }
 
   return {
     type: 'blob',

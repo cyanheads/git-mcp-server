@@ -225,7 +225,7 @@ export const gitCommitTool = tool('git_commit', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A pre-commit, prepare-commit-msg, or commit-msg hook exited non-zero (its output is in data.hookOutput).',
+      when: 'A pre-commit, prepare-commit-msg, or commit-msg hook exited non-zero, or a reference-transaction hook refused to move the branch (its output is in data.hookOutput).',
       recovery:
         'Fix what the hook reports and retry, or pass noVerify: true to skip the pre-commit and commit-msg hooks.',
       thrownBy: 'service',

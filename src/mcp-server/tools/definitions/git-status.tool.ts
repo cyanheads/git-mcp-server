@@ -104,7 +104,9 @@ export const gitStatusTool = tool('git_status', {
     notice: z
       .string()
       .optional()
-      .describe('Contextual status note, including in-progress operation notes in read-only mode.'),
+      .describe(
+        'Contextual status note: directories git could not read, and in-progress operation notes in read-only mode.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -171,11 +173,12 @@ export const gitStatusTool = tool('git_status', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const status = await getRepositoryStatus(repo, ctx, {
+    const { unreadNotice, ...status } = await getRepositoryStatus(repo, ctx, {
       includeUntracked: input.includeUntracked,
     });
 
     const { operation, conflicts } = status;
+    const notices = unreadNotice === undefined ? [] : [unreadNotice];
     // Read-only mode registers no continue/abort tools to suggest, so it reports the operation in a notice instead.
     const readOnly = getServerConfig().readOnly;
     if (operation !== undefined && readOnly) {
@@ -185,10 +188,11 @@ export const gitStatusTool = tool('git_status', {
           : '';
       const conflictNote =
         conflicts.length > 0 ? ` with ${conflicts.length} conflicted file(s)` : '';
-      ctx.enrich.notice(
+      notices.push(
         `A ${operation.kind} is currently in progress${stepInfo}${conflictNote}. Write operations are disabled in read-only mode.`,
       );
     }
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
     const nextToolSuggestions =
       operation !== undefined && !readOnly
         ? buildSequencerSuggestions(operation.kind, conflicts, input.path)

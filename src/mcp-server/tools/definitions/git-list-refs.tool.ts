@@ -15,6 +15,7 @@ import { blockquoteLines, inlineSafe, safeCodeSpan } from '../format/markdown-sa
 import { renderRecoveryCaptureLine } from '../format/recovery-captures.js';
 import { renderRemoteSummary, renderStashEntry } from '../format/repository-state.js';
 import { renderListSection, spaced } from '../format/sections.js';
+import { cappedIntSchema, clampInputs, MAX_PAGE_SIZE } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
@@ -22,7 +23,6 @@ import {
 } from '../schemas/enrichment.js';
 import {
   optionalNonBlank,
-  positiveIntSchema,
   safePathSchema,
   safePositionalString,
   safeRefSchema,
@@ -126,12 +126,18 @@ export const gitListRefsTool = tool('git_list_refs', {
       .enum(['branches', 'tags', 'remotes', 'stashes', 'recovery', 'worktrees'])
       .default('branches')
       .describe(
-        'Ref kind to list. Optional arm fields: branches (scope, merged, notMerged, contains, pattern); tags (pattern, contains, pointsAt); recovery (tool); remotes, stashes, worktrees (none). No arm requires extra fields.',
+        'Ref kind to list. Optional arm fields: branches (scope, sort, merged, notMerged, contains, pattern); tags (pattern, contains, pointsAt); recovery (tool); remotes, stashes, worktrees (none). No arm requires extra fields.',
       ),
     scope: z
       .enum(['local', 'remote', 'all'])
       .optional()
       .describe('Branches only: whether to list local (default), remote, or all branches.'),
+    sort: z
+      .enum(['name', 'date'])
+      .optional()
+      .describe(
+        'Branches only: list by name (default) or by date, the most recent tip commit first. A cursor keeps the order it began with.',
+      ),
     merged: optionalNonBlank(safeRefSchema).describe(
       'Branches only: include only branches whose tips are reachable from this ref (use "HEAD" for merged into current HEAD).',
     ),
@@ -150,7 +156,9 @@ export const gitListRefsTool = tool('git_list_refs', {
     tool: optionalNonBlank(safePositionalString).describe(
       'Recovery only: filter captures to those created by a specific tool name (for example "git_reset").',
     ),
-    limit: positiveIntSchema(500).default(25).describe('Maximum entries per page (1–500).'),
+    limit: cappedIntSchema(1, MAX_PAGE_SIZE)
+      .default(25)
+      .describe(`Maximum entries per page (1–${MAX_PAGE_SIZE}).`),
     cursor: optionalNonBlank(z.string().trim().min(1).max(512)).describe(
       'Opaque pagination cursor from a previous nextCursor response.',
     ),
@@ -166,7 +174,9 @@ export const gitListRefsTool = tool('git_list_refs', {
     tags: z
       .array(TagRefSchema)
       .optional()
-      .describe('Tag entries (newest first) when kind is "tags".'),
+      .describe(
+        'Tag entries when kind is "tags", newest first; tags created in the same second list from the highest version.',
+      ),
     remotes: z
       .array(RemoteRefSchema)
       .optional()
@@ -191,7 +201,12 @@ export const gitListRefsTool = tool('git_list_refs', {
     truncated: z.boolean().optional().describe('True when more entries remain beyond this page.'),
     shown: z.number().optional().describe('Number of entries returned on this page.'),
     cap: z.number().optional().describe('Page limit applied.'),
-    notice: z.string().optional().describe('Empty-result or pagination notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Empty-result or pagination notice, the revision form of any listed name another ref also uses, and a limit reduced to its maximum.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -279,18 +294,22 @@ export const gitListRefsTool = tool('git_list_refs', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
-    const { totalCount, shown, cap, truncated, notice, ...listing } = await listRefs(
+    const { values, joinNotice } = clampInputs(ctx, 'git_list_refs', input, {
+      limit: MAX_PAGE_SIZE,
+    });
+    const { totalCount, shown, cap, truncated, notice, order, ...listing } = await listRefs(
       repo,
       {
         kind: input.kind,
         ...(input.scope !== undefined ? { scope: input.scope } : {}),
+        ...(input.sort !== undefined ? { sort: input.sort } : {}),
         ...(input.merged !== undefined ? { merged: input.merged } : {}),
         ...(input.notMerged !== undefined ? { notMerged: input.notMerged } : {}),
         ...(input.contains !== undefined ? { contains: input.contains } : {}),
         ...(input.pattern !== undefined ? { pattern: input.pattern } : {}),
         ...(input.pointsAt !== undefined ? { pointsAt: input.pointsAt } : {}),
         ...(input.tool !== undefined ? { tool: input.tool } : {}),
-        limit: input.limit,
+        limit: values.limit,
         ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       },
       ctx,
@@ -298,13 +317,16 @@ export const gitListRefsTool = tool('git_list_refs', {
 
     ctx.enrich.total(totalCount);
     if (truncated) {
+      const inOrder = order !== undefined ? `, ${order}` : '';
+      const pageNotice = `Showing ${shown} of ${totalCount} ${listing.kind}${inOrder}; pass nextCursor to read the next page.`;
       ctx.enrich.truncated({
         shown,
         cap,
-        guidance: `Showing ${shown} of ${totalCount} ${listing.kind}; pass nextCursor to read the next page.`,
+        guidance: joinNotice(notice !== undefined ? `${pageNotice} ${notice}` : pageNotice),
       });
-    } else if (notice !== undefined) {
-      ctx.enrich.notice(notice);
+    } else {
+      const wholeNotice = joinNotice(notice);
+      if (wholeNotice !== undefined) ctx.enrich.notice(wholeNotice);
     }
 
     return listing;

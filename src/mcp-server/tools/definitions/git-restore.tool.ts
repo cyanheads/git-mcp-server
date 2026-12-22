@@ -16,6 +16,7 @@ import { renderListSection } from '../format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
 import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
 import { RecoveryEntrySchema, StatusCountsSchema } from '../schemas/output-schemas.js';
@@ -61,9 +62,14 @@ export const gitRestoreTool = tool('git_restore', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe('Says that the post-checkout hook failed after the restore, with its output.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -139,6 +145,14 @@ export const gitRestoreTool = tool('git_restore', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Restoring the working tree would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing working-tree changes failed before restoring files.',
@@ -166,6 +180,14 @@ export const gitRestoreTool = tool('git_restore', {
       when: 'Reading repository status exceeded the server output buffer limit, before or after restoring.',
       recovery:
         'Check whether the restore ran with git_status { includeUntracked: false } before restoring again.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'The post-checkout hook failed (its output is in data.hookOutput) and some requested paths (data.paths) do not match the restore source afterwards. data.captures lists what was captured first.',
+      recovery:
+        'Fix what data.hookOutput reports, then call git_restore again with the paths in data.paths.',
       thrownBy: 'service',
     },
   ],

@@ -18,6 +18,7 @@ import { renderListSection } from '@/mcp-server/tools/format/sections.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
+  safeNoticeEnrichmentTrailer,
 } from '@/mcp-server/tools/schemas/enrichment.js';
 import {
   optionalNonBlank,
@@ -128,9 +129,16 @@ export const gitPushTool = tool('git_push', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Says that the push succeeded but a reference-transaction hook kept the remote-tracking branches from being updated, with its output.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
+    notice: safeNoticeEnrichmentTrailer,
   },
   errors: [
     {
@@ -195,6 +203,13 @@ export const gitPushTool = tool('git_push', {
       when: 'A server-side hook or branch protection rule rejected the push.',
       recovery:
         'Read data.remoteMessages from the remote; branch protection usually requires opening a pull request instead.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: "This repository's own pre-push hook, or a submodule's, stopped the push before anything reached the remote (data.hook, with its output in data.hookOutput).",
+      recovery: 'Fix what data.hookOutput reports, then call git_push again with the same input.',
       thrownBy: 'service',
     },
     {

@@ -53,7 +53,7 @@ export const gitAddTool = tool('git_add', {
         'Repository-relative pathspecs to stage; pass `["."]` to stage all changes. Mutually exclusive with `patch`.',
       ),
     patch: optionalNonBlank(z.string().max(10_485_760)).describe(
-      'Unified diff patch (as produced by `git_diff`) whose hunks will be staged into the index. Mutually exclusive with `paths`.',
+      'Unified diff patch (as produced by `git_diff`) whose hunks will be staged into the index. To stage part of a file, keep its header lines and drop the other hunks; a missing final newline is added, and the `@@` line counts are recomputed when git cannot read the patch with the ones sent. Mutually exclusive with `paths`.',
     ),
     trackedOnly: z
       .boolean()
@@ -171,9 +171,17 @@ export const gitAddTool = tool('git_add', {
     {
       reason: 'patch_does_not_apply',
       code: JsonRpcErrorCode.Conflict,
-      when: 'The supplied patch failed git apply --cached --check.',
+      when: 'git read the patch, but it does not match the index: a hunk differs from the staged content, or its file is missing there.',
       recovery:
-        'Regenerate the patch from a fresh git_diff and retry; hunks must match the current working tree.',
+        'Regenerate the patch from a fresh git_diff and retry; hunks must match the content already in the index.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'patch_malformed',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'git cannot read the patch as a unified diff, even with a final newline added and the hunk line counts recomputed.',
+      recovery:
+        'Pass the text git_diff returns: the diff --git, --- and +++ header lines, then whole hunks where every line starts with a space, +, -, or \\.',
       thrownBy: 'service',
     },
     {

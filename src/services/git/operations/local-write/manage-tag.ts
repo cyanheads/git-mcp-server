@@ -16,13 +16,14 @@ import {
 import { captureRef } from '../../recovery.js';
 import {
   checkTagNeedsMessageForSigning,
-  isSigningFailureStderr,
+  isSigningFailure,
   readTagSigned,
   runWithSigningFallback,
   signingFailedError,
 } from '../../signing.js';
-import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
+import type { GitRunResult, RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { normalizeCommitMessage, withPrivateTempMessageFile } from '../commit-message.js';
+import { failedHookOf, hookRejectedError } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
 
@@ -63,6 +64,23 @@ async function readTagShape(
     readTagSigned(root, ref, runner, ctx),
   ]);
   return { annotated: typeRes.stdout.trim() === 'tag', signed };
+}
+
+/** Throws `hook_rejected`, saying where the tag points now, when a hook refused the tag's update. */
+async function assertTagNotRefused(
+  root: string,
+  res: GitRunResult,
+  name: string,
+  ctx: Context,
+): Promise<void> {
+  const failedHook = failedHookOf(res);
+  if (failedHook === undefined) return;
+  const sha = await resolveRefSha(root, `refs/tags/${name}`, ctx);
+  throw hookRejectedError(res, failedHook, {
+    command: 'tag',
+    state: sha === null ? `Tag "${name}" does not exist.` : `Tag "${name}" is at ${sha}.`,
+    hint: 'Fix what data.hookOutput reports, then call git_tag again with the same input.',
+  });
 }
 
 /** Creates or deletes tags with signing policy, fallback, signature read-back, and recovery pins (`git_tag`). */
@@ -109,11 +127,12 @@ export async function manageTag(
         ctx,
       });
 
-      await runner.exec(
+      const res = await runner.exec(
         ['tag', '-d', '--end-of-options', input.name],
-        { cwd: repo.root, isWrite: true },
+        { cwd: repo.root, isWrite: true, blockingHooks: ['reference-transaction'] },
         ctx,
       );
+      await assertTagNotRefused(repo.root, res, input.name, ctx);
 
       return {
         mode: 'delete',
@@ -184,9 +203,10 @@ export async function manageTag(
             if (isExplicitNoSign) {
               args.push('-a');
             }
-            args.push(...signingFlags, '-F', msgFilePath);
+            // git's default cleanup for a tag drops lines that start with the comment character.
+            args.push(...signingFlags, '--cleanup=whitespace', '-F', msgFilePath);
           } else if (isSigningAttempt) {
-            args.push(...signingFlags, `--message=${input.name}`);
+            args.push(...signingFlags, '--cleanup=whitespace', `--message=${input.name}`);
           } else {
             args.push(...signingFlags);
           }
@@ -195,11 +215,17 @@ export async function manageTag(
 
           const res = await runner.exec(
             args,
-            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1, 128],
+              blockingHooks: ['reference-transaction'],
+            },
             ctx,
           );
+          await assertTagNotRefused(repo.root, res, input.name, ctx);
           if (res.exitCode !== 0) {
-            if (isSigningFailureStderr(res.stderr)) throw signingFailedError('tag', res.stderr);
+            if (isSigningFailure(res)) throw signingFailedError('tag', res.stderr);
             throw classifyGitStderr(res.stderr, {
               command: 'tag',
               exitCode: res.exitCode,

@@ -1,7 +1,8 @@
 /**
  * @fileoverview `restorePaths` backing `git_restore`: restores staged index
  * entries and/or working-tree files, capturing at-risk working-tree state
- * before overwriting it.
+ * before overwriting it. A `post-checkout` hook that fails after the restore is
+ * reported in a notice.
  * @module services/git/operations/local-write/restore-paths
  */
 
@@ -11,6 +12,7 @@ import { captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import type { RecoveryEntry, ResolvedRepo } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
+import { failedHookOf, hookFailedAfterNotice, hookRejectedError } from '../hook-failure.js';
 import { listDiffPaths } from '../path-listing.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus, type StatusCounts, toStatusCounts } from '../repository-status.js';
@@ -73,32 +75,22 @@ export async function restorePaths(
       input.source !== undefined ? resolveSource(repo.root, input.source, ctx) : undefined,
     ]);
 
-    // The paths whose index or working-tree entry differs from what the restore writes there.
-    const comparisons: Promise<string[]>[] = [];
-    if (target !== 'worktree') {
-      comparisons.push(
-        listDiffPaths(
-          repo.root,
-          { cached: true, treeish: sourceSha, paths: input.paths },
-          runner,
-          ctx,
-        ),
+    /** Lists the paths whose index or working-tree entry differs from what the restore writes there. */
+    const listUnrestored = async (): Promise<string[]> => {
+      const comparisons = [
+        ...(target !== 'worktree' ? [{ cached: true }] : []),
+        ...(target !== 'staged' ? [{ cached: false }] : []),
+      ].map((side) =>
+        listDiffPaths(repo.root, { ...side, treeish: sourceSha, paths: input.paths }, runner, ctx),
       );
-    }
-    if (target !== 'staged') {
-      comparisons.push(
-        listDiffPaths(
-          repo.root,
-          { cached: false, treeish: sourceSha, paths: input.paths },
-          runner,
-          ctx,
-        ),
-      );
-    }
-    const restored = [...new Set((await Promise.all(comparisons)).flat())].sort();
+      return [...new Set((await Promise.all(comparisons)).flat())].sort();
+    };
+    const restored = await listUnrestored();
 
     let recovery: RecoveryEntry[] | undefined;
     if (target !== 'staged') {
+      // Without a source, `both` restores from HEAD and `worktree` from the index.
+      const incomingTree = sourceSha ?? (target === 'both' ? headSha : null);
       const cap = await captureWorkingTreeAndPaths({
         root: repo.root,
         gitDir: repo.gitDir,
@@ -108,8 +100,8 @@ export async function restorePaths(
           statusBefore.unstaged.length > 0 ||
           statusBefore.conflicts.length > 0 ||
           (target === 'both' && statusBefore.staged.length > 0),
-        // Restoring the working tree from the index rewrites only paths the index tracks.
-        incomingPaths: target === 'worktree' && sourceSha === undefined ? [] : restored,
+        incomingPaths: restored,
+        ...(incomingTree !== null ? { incomingTrees: [incomingTree] } : {}),
         runner,
         ctx,
       });
@@ -137,7 +129,27 @@ export async function restorePaths(
       if (sourceSha !== undefined) args.push(`--source=${sourceSha}`);
       // NEVER pass `--end-of-options` before `--` on `git restore`.
       args.push('--', ...input.paths);
-      await runner.exec(args, { cwd: repo.root, isWrite: true }, ctx);
+      const res = await runner.exec(
+        args,
+        { cwd: repo.root, isWrite: true, blockingHooks: ['post-checkout'] },
+        ctx,
+      );
+
+      // git runs post-checkout after restoring, and its exit code replaces or joins git's own.
+      const failedHook = failedHookOf(res);
+      if (failedHook !== undefined) {
+        const unrestored = await listUnrestored();
+        if (unrestored.length > 0) {
+          throw hookRejectedError(res, failedHook, {
+            captures: recovery,
+            command: 'restore',
+            data: { paths: unrestored },
+            state: `${unrestored.length} of the requested paths ${unrestored.length === 1 ? 'does' : 'do'} not match the restore source afterwards: ${unrestored.map((p) => `"${p}"`).join(', ')}.`,
+            hint: 'Fix what data.hookOutput reports, then call git_restore again with the paths in data.paths.',
+          });
+        }
+        ctx.enrich.notice(hookFailedAfterNotice('The restore', res, failedHook));
+      }
     }
 
     const statusAfter = await getRepositoryStatus(repo, ctx);

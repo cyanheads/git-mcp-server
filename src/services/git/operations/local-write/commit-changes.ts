@@ -7,7 +7,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { conflict, internalError, McpError, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { getGitRunner, redactCredentials, withRepoWriteLock } from '../../git-runner.js';
+import { getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { buildLogFormat, parseLogOutput } from '../../parsers/log.js';
 import { captureRef } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
@@ -20,8 +20,13 @@ import type {
   ResolvedRepo,
 } from '../../types.js';
 import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
-import { normalizeCommitMessage, withPrivateTempMessageFile } from '../commit-message.js';
+import {
+  normalizeCommitMessage,
+  readCleanupOverride,
+  withPrivateTempMessageFile,
+} from '../commit-message.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
+import { failedHookOf, hookRejectedError, unnamedCommitHookError } from '../hook-failure.js';
 import { getHeadSha, requireRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus, type StatusCounts, toStatusCounts } from '../repository-status.js';
 
@@ -135,6 +140,12 @@ export async function commitChanges(
       };
     }
 
+    const configOverrides = await readCleanupOverride(
+      repo.root,
+      ['strip', 'scissors'],
+      runner,
+      ctx,
+    );
     const runCommit = (messageArgs: readonly string[]) =>
       runWithSigningFallback({
         kind: 'commit',
@@ -154,10 +165,28 @@ export async function commitChanges(
           args.push(...signingFlags);
 
           const res = await runner
-            .exec(args, { cwd: repo.root, isWrite: true, allowNonZeroExit: [1] }, ctx)
+            .exec(
+              args,
+              {
+                cwd: repo.root,
+                isWrite: true,
+                allowNonZeroExit: [1],
+                blockingHooks: ['reference-transaction'],
+                configOverrides,
+              },
+              ctx,
+            )
             .catch((error: unknown) => {
               throw classifyCommitRefusal(error);
             });
+          const failedHook = failedHookOf(res);
+          if (failedHook !== undefined) {
+            throw hookRejectedError(res, failedHook, {
+              command: 'commit',
+              state: 'No commit was recorded, and whatever was staged still is.',
+              hint: 'Fix what data.hookOutput reports, then call git_commit again with the same input.',
+            });
+          }
           if (res.exitCode !== 0) {
             throw classifyCommitExitOne(res);
           }
@@ -223,17 +252,13 @@ function classifyCommitExitOne(res: GitRunResult): McpError {
     return validationError('Nothing staged to commit.', { reason: 'nothing_to_commit' });
   }
 
-  const stderr = redactCredentials(res.stderr.trim());
-  if (stderr.includes('Aborting commit due to empty commit message')) {
+  if (res.stderr.includes('Aborting commit due to empty commit message')) {
     return validationError('The commit message is empty after git cleanup.', {
       reason: 'message_required',
     });
   }
 
-  return validationError(
-    `git commit was rejected by a hook: ${stderr || '(the hook printed nothing)'}`,
-    { reason: 'hook_rejected', hookOutput: stderr },
-  );
+  return unnamedCommitHookError(res);
 }
 
 /**

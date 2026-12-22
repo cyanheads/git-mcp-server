@@ -15,7 +15,7 @@ import { assertRepoFilePathsInsideBaseDir } from '../../working-directory.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
-import { requireRefSha, resolveRefSha } from '../ref-resolution.js';
+import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus, type StatusCounts, toStatusCounts } from '../repository-status.js';
 import { listStashes } from '../stash-listing.js';
 
@@ -89,6 +89,34 @@ export async function stashOperation(
       if (input.paths && input.paths.length > 0) {
         await assertRepoFilePathsInsideBaseDir(repo.root, input.paths, ctx);
       }
+
+      /**
+       * After saving the changes, git writes every changed path back, deleting
+       * what replaced a tracked file on disk: untracked files under a directory
+       * now at its path, which no stash entry holds without `includeUntracked`.
+       */
+      const headSha = await getHeadSha(repo.root, ctx);
+      let capture: RecoveryEntry | null = null;
+      if (headSha !== null) {
+        const scope = input.paths !== undefined ? { paths: input.paths } : {};
+        const [unstaged, staged] = await Promise.all([
+          listDiffPaths(repo.root, { cached: false, ...scope }, runner, ctx),
+          listDiffPaths(repo.root, { cached: true, ...scope }, runner, ctx),
+        ]);
+        capture = await captureWorkingTreeAndPaths({
+          root: repo.root,
+          gitDir: repo.gitDir,
+          tool: 'git_stash',
+          mode: 'push',
+          includeTracked: false,
+          incomingPaths: [...unstaged, ...staged],
+          // `keepIndex` writes the index's files back too.
+          ...(input.keepIndex ? {} : { incomingTrees: [headSha] }),
+          runner,
+          ctx,
+        });
+      }
+
       const args: string[] = ['stash', 'push'];
       if (input.includeUntracked) args.push('--include-untracked');
       if (input.keepIndex) args.push('--keep-index');
@@ -119,6 +147,7 @@ export async function stashOperation(
               },
             }
           : {}),
+        ...(capture !== null ? { recovery: [capture] } : {}),
         nextToolSuggestions: [],
         status: toStatusCounts(status),
       };
@@ -183,6 +212,7 @@ export async function stashOperation(
           mode: input.mode,
           includeTracked: false,
           incomingPaths,
+          incomingTrees: untrackedParent !== null ? [stashHash, untrackedParent] : [stashHash],
           runner,
           ctx,
         });

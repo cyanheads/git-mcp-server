@@ -15,6 +15,7 @@ import {
   stripLeadingNewlines,
 } from '../parsers/diff.js';
 import type { DiffFileStat, DiffTotals } from '../types.js';
+import { describeUnreadDirectories } from './unread-directories.js';
 
 /** What a per-file diff-stats read compares. */
 export type DiffStatsComparison =
@@ -41,14 +42,15 @@ export interface ReadDiffFileStatsOptions {
 /**
  * Reads per-file insertions, deletions, change kind, and rename sources for a
  * comparison, running the `--numstat` and `--name-status` reads in parallel.
- * The runner adds the diff safety flags to both.
+ * The runner adds the diff safety flags to both. `unreadNotice` names the
+ * directories git could not read, whose changes the files may leave out.
  */
 export async function readDiffFileStats(
   root: string,
   comparison: DiffStatsComparison,
   ctx: Context,
   options: ReadDiffFileStatsOptions = {},
-): Promise<{ files: DiffFileStat[]; totals: DiffTotals }> {
+): Promise<{ files: DiffFileStat[]; totals: DiffTotals; unreadNotice?: string }> {
   const runner = getGitRunner();
   const statArgs = (statFlag: '--numstat' | '--name-status'): string[] => {
     switch (comparison.kind) {
@@ -86,7 +88,9 @@ export async function readDiffFileStats(
     nameStatusRes.exitCode === 0
       ? parseNameStatusZ(stripLeadingNewlines(nameStatusRes.stdout))
       : [];
-  return mergeDiffStats(numstat, nameStatus, {
-    excludeGenerated: options.excludeGenerated ?? false,
-  });
+  const unreadNotice = await describeUnreadDirectories(root, numstatRes.stderr);
+  return {
+    ...mergeDiffStats(numstat, nameStatus, { excludeGenerated: options.excludeGenerated ?? false }),
+    ...(unreadNotice !== undefined ? { unreadNotice } : {}),
+  };
 }

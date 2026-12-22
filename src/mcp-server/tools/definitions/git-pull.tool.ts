@@ -208,7 +208,7 @@ export const gitPullTool = tool('git_pull', {
     {
       reason: 'hook_rejected',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress.',
+      when: 'A git hook rejected the merge commit (its output is in data.hookOutput); the merge stays in progress. Or a hook (data.hook) stopped the fetch, fast-forward, or rebase; the message says what state it left.',
       recovery:
         "Fix what data.hookOutput reports, then conclude the merge with git_commit (with a message the hook accepts, if it checks messages), or back out with git_merge { mode: 'abort' }.",
       thrownBy: 'service',
@@ -219,6 +219,14 @@ export const gitPullTool = tool('git_pull', {
       when: 'Commit signing failed during merge or rebase commit creation.',
       recovery:
         'Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Integrating the fetched commits would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
       thrownBy: 'service',
     },
     {

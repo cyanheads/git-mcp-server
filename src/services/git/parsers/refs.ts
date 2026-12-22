@@ -45,6 +45,33 @@ function splitNulRecords(stdout: string, fieldCount: number): string[][] {
   return records;
 }
 
+/**
+ * A listed branch or tag whose `name` another ref also uses carries `revision`,
+ * git's own unambiguous form (`heads/dup`, `tags/dup`): a branch or tag name
+ * input takes `name`, while git may read the bare name as the other ref where it
+ * expects a revision.
+ */
+interface SharedRefName {
+  revision?: string;
+}
+
+/** Branch parsed from `for-each-ref`. */
+export type ListedBranch = BranchRef & SharedRefName;
+
+/** Tag parsed from `for-each-ref`. */
+export type ListedTag = TagRef & SharedRefName;
+
+/**
+ * Names a ref from its full name and `%(refname:short)`. `:short` lengthens a
+ * name other refs share (`heads/dup`), so branches and tags take the name past
+ * their namespace. A remote-tracking name is only ever read as a revision and
+ * keeps the lengthened form.
+ */
+function refNaming(fullRef: string, shortName: string): { name: string } & SharedRefName {
+  const name = /^refs\/(?:heads|tags)\/(.+)$/.exec(fullRef)?.[1] ?? shortName;
+  return { name, ...(name !== shortName ? { revision: shortName } : {}) };
+}
+
 const BRANCH_FIELDS = [
   '%(refname)',
   '%(refname:short)',
@@ -60,6 +87,7 @@ const BRANCH_FIELDS = [
 export const BRANCH_FOR_EACH_REF_FORMAT = nulFieldFormat(BRANCH_FIELDS, '%00');
 
 const TAG_FIELDS = [
+  '%(refname)',
   '%(refname:short)',
   '%(objecttype)',
   '%(objectname)',
@@ -118,9 +146,63 @@ function parseUpstreamTrack(track: string): {
   };
 }
 
-/** Parses `for-each-ref` output formatted with `BRANCH_FOR_EACH_REF_FORMAT`. */
-export function parseBranchesForEachRef(stdout: string): BranchRef[] {
-  const branches: BranchRef[] = [];
+const REMOTE_TRACKING_PREFIX = 'refs/remotes/';
+
+/** A configured remote and where one of its fetch refspecs writes, with at most one `*`. */
+interface FetchDestination {
+  pattern: string;
+  remote: string;
+}
+
+/** Reads every fetch destination out of `config -z --get-regexp` entries. */
+function parseFetchDestinationsZ(rawConfig: string): FetchDestination[] {
+  return rawConfig.split('\0').flatMap((entry) => {
+    // A negative refspec (`^refs/heads/x`) has no destination.
+    const [, remote, pattern] = /^remote\.([^\n]+)\.fetch\n[^^:][^:]*:(.+)$/.exec(entry) ?? [];
+    return remote !== undefined && pattern !== undefined ? [{ remote, pattern }] : [];
+  });
+}
+
+/** Whether a fetch refspec with this destination writes `fullRef`. */
+function writesRef(pattern: string, fullRef: string): boolean {
+  const star = pattern.indexOf('*');
+  if (star === -1) return pattern === fullRef;
+  const suffix = pattern.slice(star + 1);
+  return (
+    fullRef.length > pattern.length - 1 &&
+    fullRef.startsWith(pattern.slice(0, star)) &&
+    fullRef.endsWith(suffix)
+  );
+}
+
+/**
+ * The remote a remote-tracking ref belongs to. A remote's name can hold a slash
+ * and its refspec can write anywhere, so the remotes that fetch the ref decide,
+ * the one the ref is named after first. A ref no remote fetches any more takes
+ * the remote it is named after, or else the first part of its name.
+ */
+function remoteOfTrackingRef(
+  fullRef: string,
+  destinations: readonly FetchDestination[],
+): string | undefined {
+  const rest = fullRef.slice(REMOTE_TRACKING_PREFIX.length);
+  const fetching = destinations.filter(({ pattern }) => writesRef(pattern, fullRef));
+  const namesake = (fetching.length > 0 ? fetching : destinations)
+    .map(({ remote }) => remote)
+    .filter((remote) => rest.startsWith(`${remote}/`))
+    .sort((a, b) => b.length - a.length)[0];
+  const slashIdx = rest.indexOf('/');
+  return namesake ?? fetching[0]?.remote ?? (slashIdx > 0 ? rest.slice(0, slashIdx) : undefined);
+}
+
+/**
+ * Parses `for-each-ref` output formatted with `BRANCH_FOR_EACH_REF_FORMAT`.
+ * `rawRemoteConfig`, the NUL-delimited `remote.*` entries, names the remote of
+ * each remote-tracking branch; a listing of local branches needs none.
+ */
+export function parseBranchesForEachRef(stdout: string, rawRemoteConfig = ''): ListedBranch[] {
+  const branches: ListedBranch[] = [];
+  const destinations = parseFetchDestinationsZ(rawRemoteConfig);
 
   for (const fields of splitNulRecords(stdout, BRANCH_FIELDS.length)) {
     const [
@@ -136,21 +218,15 @@ export function parseBranchesForEachRef(stdout: string): BranchRef[] {
 
     if (shortName.length === 0 || head.length === 0) continue;
     // Skip symbolic remote HEAD pointers like `refs/remotes/origin/HEAD`.
-    if (fullRef.startsWith('refs/remotes/') && fullRef.endsWith('/HEAD')) continue;
+    const tracking = fullRef.startsWith(REMOTE_TRACKING_PREFIX);
+    if (tracking && fullRef.endsWith('/HEAD')) continue;
 
-    let remote: string | undefined;
-    if (fullRef.startsWith('refs/remotes/')) {
-      const rest = fullRef.slice('refs/remotes/'.length);
-      const slashIdx = rest.indexOf('/');
-      if (slashIdx > 0) {
-        remote = rest.slice(0, slashIdx);
-      }
-    }
+    const remote = tracking ? remoteOfTrackingRef(fullRef, destinations) : undefined;
 
     const track = parseUpstreamTrack(trackRaw);
 
     branches.push({
-      name: shortName,
+      ...refNaming(fullRef, shortName),
       current: headMarker === '*',
       ...(remote !== undefined ? { remote } : {}),
       head,
@@ -167,12 +243,13 @@ export function parseBranchesForEachRef(stdout: string): BranchRef[] {
 }
 
 /** Parses `for-each-ref` output formatted with `TAG_FOR_EACH_REF_FORMAT`. */
-export function parseTagsForEachRef(stdout: string): TagRef[] {
-  const tags: TagRef[] = [];
+export function parseTagsForEachRef(stdout: string): ListedTag[] {
+  const tags: ListedTag[] = [];
 
   for (const fields of splitNulRecords(stdout, TAG_FIELDS.length)) {
     const [
-      name = '',
+      fullRef = '',
+      shortName = '',
       objectType = '',
       objectName = '',
       peeledName = '',
@@ -185,14 +262,14 @@ export function parseTagsForEachRef(stdout: string): TagRef[] {
     const subject = rawSubject.trim();
     const body = rawBody.trim();
 
-    if (name.length === 0 || objectName.length === 0) continue;
+    if (fullRef.length === 0 || objectName.length === 0) continue;
 
     const annotated = objectType === 'tag';
     const target = annotated && peeledName.length > 0 ? peeledName : objectName;
     const targetType = annotated && peeledType.length > 0 ? peeledType : objectType;
 
     tags.push({
-      name,
+      ...refNaming(fullRef, shortName),
       target,
       targetType,
       annotated,

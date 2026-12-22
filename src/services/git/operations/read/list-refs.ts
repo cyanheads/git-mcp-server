@@ -8,14 +8,14 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { matchGlobPattern } from '@/config/server-config.js';
 import { getGitRunner } from '../../git-runner.js';
-import { decodeOffsetCursor, encodeOffsetCursor } from '../../parsers/log.js';
+import { decodeListRefsCursor, encodeListRefsCursor } from '../../parsers/log.js';
 import {
   BRANCH_FOR_EACH_REF_FORMAT,
+  type ListedBranch,
+  type ListedTag,
   parseBranchesForEachRef,
   parseRecoveryRefs,
-  parseTagsForEachRef,
   RECOVERY_FOR_EACH_REF_FORMAT,
-  TAG_FOR_EACH_REF_FORMAT,
 } from '../../parsers/refs.js';
 import type {
   BranchRef,
@@ -28,12 +28,16 @@ import type {
 } from '../../types.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { requireRefSha } from '../ref-resolution.js';
-import { listConfiguredRemotes } from '../remote-config.js';
+import { listConfiguredRemotes, readRemoteConfig } from '../remote-config.js';
 import { listStashes } from '../stash-listing.js';
+import { listTags } from '../tag-listing.js';
 import { listWorktrees } from '../worktree-listing.js';
 
 /** Supported ref listing kinds for `git_list_refs`. */
 export type RefKind = 'branches' | 'tags' | 'remotes' | 'stashes' | 'recovery' | 'worktrees';
+
+/** Order of a branch listing: by ref name, or most recent tip commit first. */
+export type BranchSort = 'name' | 'date';
 
 /** Options for `listRefs`. */
 export interface ListRefsOptions {
@@ -46,6 +50,7 @@ export interface ListRefsOptions {
   pattern?: string;
   pointsAt?: string;
   scope?: 'local' | 'remote' | 'all';
+  sort?: BranchSort;
   tool?: string;
 }
 
@@ -53,8 +58,10 @@ export interface ListRefsOptions {
 interface RefPage {
   cap: number;
   nextCursor?: string;
-  /** Empty-result guidance; set only when the whole listing is empty. */
+  /** Empty-listing guidance, or notes on the listed names and order. */
   notice?: string;
+  /** The order of a branch listing, for the page notice. */
+  order?: string;
   shown: number;
   totalCount: number;
   truncated: boolean;
@@ -74,7 +81,15 @@ export type ListRefsResult = RefPage &
 const SHARED_LIST_REF_FIELDS = ['path', 'kind', 'limit', 'cursor'] as const;
 
 const LIST_REFS_ALLOWED_FIELDS: Record<RefKind, readonly string[]> = {
-  branches: [...SHARED_LIST_REF_FIELDS, 'scope', 'merged', 'notMerged', 'contains', 'pattern'],
+  branches: [
+    ...SHARED_LIST_REF_FIELDS,
+    'scope',
+    'sort',
+    'merged',
+    'notMerged',
+    'contains',
+    'pattern',
+  ],
   tags: [...SHARED_LIST_REF_FIELDS, 'pattern', 'contains', 'pointsAt'],
   remotes: [...SHARED_LIST_REF_FIELDS],
   stashes: [...SHARED_LIST_REF_FIELDS],
@@ -88,15 +103,44 @@ const BRANCH_NAMESPACES = {
   all: ['refs/heads', 'refs/remotes'],
 } as const;
 
+const BRANCH_ORDER_LABELS: Record<BranchSort, string> = {
+  name: 'by name',
+  date: 'most recent first',
+};
+
+/**
+ * Names the listed branches or tags whose name another ref also uses, each with
+ * the form that reads it as a revision, or `undefined` when there are none.
+ */
+function sharedNameNote(
+  noun: 'branch' | 'tag',
+  items: ReadonlyArray<ListedBranch | ListedTag>,
+): string | undefined {
+  const shared = items.filter((item) => item.revision !== undefined);
+  if (shared.length === 0) return undefined;
+  const pairs = shared.map((item) => `${item.name} (${item.revision})`).join(', ');
+  return `Names another ref also uses: ${pairs}. Inputs that take a ${noun} name accept the listed name; in a revision input, pass the form in parentheses to read the ${noun}.`;
+}
+
+/** Drops the parsed revision form, which reaches the caller through `sharedNameNote`. */
+function withoutRevision<T extends ListedBranch | ListedTag>({
+  revision: _revision,
+  ...ref
+}: T): Omit<T, 'revision'> {
+  return ref;
+}
+
 /**
  * Slices one page out of a full listing. `nextCursor` is set while entries
- * remain; `emptyNotice` applies only when the whole listing is empty.
+ * remain and carries `sort` when that is not the default name order;
+ * `emptyNotice` applies only when the whole listing is empty.
  */
 function paginate<T>(
   all: readonly T[],
   offset: number,
   limit: number,
   emptyNotice?: string,
+  sort: BranchSort = 'name',
 ): RefPage & { items: T[] } {
   const items = all.slice(offset, offset + limit);
   const truncated = offset + items.length < all.length;
@@ -106,7 +150,14 @@ function paginate<T>(
     shown: items.length,
     cap: limit,
     truncated,
-    ...(truncated ? { nextCursor: encodeOffsetCursor(offset + limit) } : {}),
+    ...(truncated
+      ? {
+          nextCursor: encodeListRefsCursor({
+            offset: offset + limit,
+            ...(sort === 'date' ? { sort } : {}),
+          }),
+        }
+      : {}),
     ...(all.length === 0 && emptyNotice !== undefined ? { notice: emptyNotice } : {}),
   };
 }
@@ -123,7 +174,8 @@ export async function listRefs(
   const runner = getGitRunner();
   const kind: RefKind = options.kind ?? 'branches';
   const limit = options.limit ?? 25;
-  const offset = options.cursor !== undefined ? decodeOffsetCursor(options.cursor) : 0;
+  const cursor = options.cursor !== undefined ? decodeListRefsCursor(options.cursor) : undefined;
+  const offset = cursor?.offset ?? 0;
   const { pattern } = options;
 
   assertMultiModeFields(
@@ -148,14 +200,21 @@ export async function listRefs(
   switch (kind) {
     case 'branches': {
       const scope = options.scope ?? 'local';
+      // A cursor holds the order its first page listed in, so a later page can't switch it.
+      const sort = cursor !== undefined ? (cursor.sort ?? 'name') : (options.sort ?? 'name');
       const args = ['for-each-ref', `--format=${BRANCH_FOR_EACH_REF_FORMAT}`];
+      // git reads the last --sort as the primary key.
+      if (sort === 'date') args.push('--sort=refname', '--sort=-committerdate');
       if (options.merged !== undefined) args.push(`--merged=${options.merged}`);
       if (options.notMerged !== undefined) args.push(`--no-merged=${options.notMerged}`);
       if (options.contains !== undefined) args.push(`--contains=${options.contains}`);
       args.push('--end-of-options', ...BRANCH_NAMESPACES[scope]);
 
-      const res = await runner.exec(args, { cwd: repo.root }, ctx);
-      const branches = parseBranchesForEachRef(res.stdout).filter(
+      const [res, remoteConfig] = await Promise.all([
+        runner.exec(args, { cwd: repo.root }, ctx),
+        scope === 'local' ? undefined : readRemoteConfig(repo.root, ctx),
+      ]);
+      const branches = parseBranchesForEachRef(res.stdout, remoteConfig?.raw).filter(
         (b) => pattern === undefined || matchGlobPattern(pattern, b.name),
       );
       let emptyNotice: string | undefined;
@@ -164,18 +223,29 @@ export async function listRefs(
       } else if (scope === 'local') {
         emptyNotice = "Remote branches are listed with scope: 'remote' or 'all'.";
       }
-      const { items, ...page } = paginate(branches, offset, limit, emptyNotice);
-      return { kind, branches: items, ...page };
+      const { items, ...page } = paginate(branches, offset, limit, emptyNotice, sort);
+      const order = BRANCH_ORDER_LABELS[sort];
+      const notice = [
+        page.notice,
+        options.sort !== undefined && options.sort !== sort
+          ? `Order stays ${order}, as the cursor began; omit cursor to change sort.`
+          : undefined,
+        sharedNameNote('branch', items),
+      ]
+        .filter((note) => note !== undefined)
+        .join(' ');
+      return {
+        kind,
+        branches: items.map(withoutRevision),
+        ...page,
+        order,
+        ...(notice.length > 0 ? { notice } : {}),
+      };
     }
 
     case 'tags': {
-      const args = ['for-each-ref', '--sort=-creatordate', `--format=${TAG_FOR_EACH_REF_FORMAT}`];
-      if (options.contains !== undefined) args.push(`--contains=${options.contains}`);
-      if (options.pointsAt !== undefined) args.push(`--points-at=${options.pointsAt}`);
-      args.push('--end-of-options', 'refs/tags');
-
-      const res = await runner.exec(args, { cwd: repo.root }, ctx);
-      const tags = parseTagsForEachRef(res.stdout).filter(
+      const { contains, pointsAt } = options;
+      const tags = (await listTags(repo.root, ctx, { contains, pointsAt })).filter(
         (t) => pattern === undefined || matchGlobPattern(pattern, t.name),
       );
       const { items, ...page } = paginate(
@@ -184,7 +254,13 @@ export async function listRefs(
         limit,
         filtered ? 'No tags matched the filter; drop it to list all.' : undefined,
       );
-      return { kind, tags: items, ...page };
+      const notice = page.notice ?? sharedNameNote('tag', items);
+      return {
+        kind,
+        tags: items.map(withoutRevision),
+        ...page,
+        ...(notice !== undefined ? { notice } : {}),
+      };
     }
 
     case 'remotes': {

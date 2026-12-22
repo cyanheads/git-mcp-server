@@ -200,6 +200,13 @@ export const gitBranchTool = tool('git_branch', {
         'Switch away with git_switch, remove the linked worktree with git_worktree, or move the current branch with git_reset.',
       thrownBy: 'service',
     },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A reference-transaction hook refused the branch update (its output is in data.hookOutput). The message says where the branch points now.',
+      recovery: 'Fix what data.hookOutput reports, then call git_branch again with the same input.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);

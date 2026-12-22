@@ -23,7 +23,7 @@ import { gitRebaseTool } from '@/mcp-server/tools/definitions/git-rebase.tool.js
 import { gitRemoteTool } from '@/mcp-server/tools/definitions/git-remote.tool.js';
 import { gitRestoreTool } from '@/mcp-server/tools/definitions/git-restore.tool.js';
 import { gitStashTool } from '@/mcp-server/tools/definitions/git-stash.tool.js';
-import { gitUrlSchema, isValidGitUrl } from '@/mcp-server/tools/schemas/git-url-schema.js';
+import { gitUrlSchema } from '@/mcp-server/tools/schemas/git-url-schema.js';
 import {
   safeBranchOrTagNameSchema,
   safePathSchema,
@@ -32,6 +32,7 @@ import {
   safeTextSchema,
 } from '@/mcp-server/tools/schemas/input-schemas.js';
 import { initGitRunner, resetGitRunner, validateGitArgs } from '@/services/git/git-runner.js';
+import { isValidGitUrl } from '@/services/git/git-url.js';
 import { cleanRepository } from '@/services/git/operations/local-write/clean-repository.js';
 import { restorePaths } from '@/services/git/operations/local-write/restore-paths.js';
 import { stageChanges } from '@/services/git/operations/local-write/stage-changes.js';

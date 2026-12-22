@@ -8,10 +8,10 @@
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { getGitRunner, redactCredentials } from '../git-runner.js';
 import { buildLogFormat, parseLogOutput } from '../parsers/log.js';
-import { parseTagsForEachRef, TAG_FOR_EACH_REF_FORMAT } from '../parsers/refs.js';
 import type { RepoSnapshot, ResolvedRepo } from '../types.js';
 import { listConfiguredRemotes } from './remote-config.js';
 import { getRepositoryStatus } from './repository-status.js';
+import { listTags } from './tag-listing.js';
 
 /** Fetches up to `limit` recent commits for orientation snapshots. */
 export async function getRecentCommits(
@@ -39,25 +39,13 @@ export async function getRecentCommits(
   }));
 }
 
-/** Fetches up to `limit` newest tags by creator date for orientation snapshots. */
+/** Fetches up to `limit` newest tags for orientation snapshots. */
 async function getRecentTags(
   root: string,
   limit: number,
   ctx: Context,
 ): Promise<RepoSnapshot['recentTags']> {
-  const runner = getGitRunner();
-  const res = await runner.exec(
-    [
-      'for-each-ref',
-      '--sort=-creatordate',
-      `--count=${limit}`,
-      `--format=${TAG_FOR_EACH_REF_FORMAT}`,
-      'refs/tags',
-    ],
-    { cwd: root },
-    ctx,
-  );
-  return parseTagsForEachRef(res.stdout).map((t) => ({
+  return (await listTags(root, ctx, { count: limit })).map((t) => ({
     name: t.name,
     ...(t.date !== undefined ? { date: t.date } : {}),
     ...(t.subject !== undefined ? { subject: t.subject } : {}),
@@ -68,7 +56,8 @@ async function getRecentTags(
  * Gathers an orientation snapshot: working-tree status plus the 5 most recent
  * commits, the 3 newest tags, and configured remotes. A failed part becomes a
  * warning rather than failing the call; a failed status read omits every
- * status-derived field instead of reporting a clean tree.
+ * status-derived field instead of reporting a clean tree, and one that could
+ * not read every directory says so.
  */
 export async function gatherRepoSnapshot(
   repo: ResolvedRepo,
@@ -90,6 +79,7 @@ export async function gatherRepoSnapshot(
     return undefined;
   };
   const status = valueOrWarn(statusSettled, 'Status');
+  if (status?.unreadNotice !== undefined) warnings.push(status.unreadNotice);
 
   const snapshot: RepoSnapshot = {
     ...(status !== undefined

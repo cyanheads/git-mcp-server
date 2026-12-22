@@ -198,6 +198,13 @@ export const gitTagTool = tool('git_tag', {
         'Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing.',
       thrownBy: 'service',
     },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A reference-transaction hook refused the tag update (its output is in data.hookOutput). The message says where the tag points now.',
+      recovery: 'Fix what data.hookOutput reports, then call git_tag again with the same input.',
+      thrownBy: 'service',
+    },
   ],
   async handler(input, ctx) {
     const repo = await resolveRepository(ctx, input.path);

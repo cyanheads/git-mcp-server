@@ -1,23 +1,25 @@
 /**
  * @fileoverview `git_rebase` domain operation: start (standard, autosquash, or
- * declarative interactive `plan` compiled via server-generated temp files and
- * `GIT_SEQUENCE_EDITOR`), continue, skip, or abort. Conflicts are returned as
+ * a declarative interactive `plan` run through `GIT_SEQUENCE_EDITOR`),
+ * continue, skip, or abort. Conflicts are returned as
  * structured results with pre-filled `nextToolSuggestions`, never thrown as
  * errors.
  * @module services/git/operations/sequencer/rebase-operation
  */
 
-import fs from 'node:fs/promises';
-import os from 'node:os';
-import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
+import {
+  classifyGitStderr,
+  type GitRunner,
+  getGitRunner,
+  withRepoWriteLock,
+} from '../../git-runner.js';
 import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
 import { captureRef, captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import {
-  isSigningFailureStderr,
+  isSigningFailure,
   readCommitsAllSigned,
   runWithSigningFallback,
   signingFailedError,
@@ -29,12 +31,11 @@ import type {
   RecoveryEntry,
   ResolvedRepo,
 } from '../../types.js';
-import { normalizeCommitMessage } from '../commit-message.js';
 import { listCommitsBetween } from '../commit-range.js';
+import { failedHookOf } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
-import { listDiffPaths } from '../path-listing.js';
-import { posixShellQuote } from '../posix-shell-quote.js';
+import { listDiffPaths, listRebasedCommits } from '../path-listing.js';
 import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
 import {
@@ -46,49 +47,23 @@ import {
   isEmptyReplayOutput,
   requireOperationInProgress,
 } from './operation-state.js';
-
-const REBASE_TMP_PREFIX = 'git-mcp-server-rebase-';
-const REBASE_TMP_POINTER_FILE = 'git-mcp-server-rebase-tmpdir';
-
-/** A plan entry's message file, named for its commit so a stopped rebase can tell whose amend comes next. */
-const planMessagePath = (runDir: string, sha: string): string =>
-  path.join(runDir, `msg-${sha}.txt`);
-
-/** The todo `exec` that amends the commit just replayed with the message in `msgPath`, before signing flags. */
-const amendExecLine = (msgPath: string): string =>
-  `exec git commit --amend --no-verify -F ${posixShellQuote(msgPath)}`;
-
-/** Rejects any path containing CR/LF before it is embedded in a rebase todo or shell command. */
-function assertNoNewlinesInPath(filePath: string, label: string): void {
-  if (/[\r\n]/.test(filePath)) {
-    throw validationError(
-      `Cannot build rebase plan because ${label} contains newline characters.`,
-      { reason: 'invalid_plan' },
-    );
-  }
-}
-
-/** Cleans up any server-owned rebase temp directory tracked by `gitDir`. */
-async function cleanupRebaseTempDir(gitDir: string): Promise<void> {
-  const pointerPath = path.join(gitDir, REBASE_TMP_POINTER_FILE);
-  try {
-    const tracked = (await fs.readFile(pointerPath, 'utf8')).trim();
-    if (tracked.length > 0 && path.basename(tracked).startsWith(REBASE_TMP_PREFIX)) {
-      const tmpReal = await fs.realpath(os.tmpdir()).catch(() => path.resolve(os.tmpdir()));
-      const trackedReal = await fs.realpath(tracked).catch(() => path.resolve(tracked));
-      const rel = path.relative(tmpReal, trackedReal);
-      if (rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel)) {
-        await fs.rm(trackedReal, { recursive: true, force: true }).catch(() => {});
-      }
-    }
-  } catch {
-    // Pointer absent or already removed.
-  }
-  await fs.rm(pointerPath, { force: true }).catch(() => {});
-}
+import {
+  commitStoppedPick,
+  isStoppedPickCommitted,
+  readPendingRebaseEncoding,
+} from './pending-commit.js';
+import {
+  cleanupRebaseTempDir,
+  dropStoppedCommitAmend,
+  materializeRebasePlan,
+  type RebasePlanAction,
+  readPlanCleanup,
+  readRemainingPicksCleanup,
+  requeueStoppedAmend,
+} from './rebase-plan.js';
+import { type HookStop, REBASE_HOOKS, rebaseStoppedByHookError } from './stopped-by-hook.js';
 
 export type RebaseMode = 'start' | 'continue' | 'skip' | 'abort';
-export type RebasePlanAction = 'pick' | 'reword' | 'squash' | 'fixup' | 'drop';
 
 export interface RebasePlanEntry {
   action: RebasePlanAction;
@@ -159,87 +134,59 @@ function describeStop(
 }
 
 /**
- * Writes the server-generated todo list, message files, and sequence editor
- * script into a private `0700` directory under `os.tmpdir()` (tracked via a
- * pointer file inside `gitDir` for cleanup on `continue`/`skip`/`abort`).
+ * Settles the git step that ran a rebase. Returns the stop on conflicts or an
+ * empty commit, and `undefined` once the rebase finished. Throws
+ * `hook_rejected` when a hook stopped it, and git's classified error for any
+ * other failure. The plan's temporary directory stays while the rebase is in
+ * progress, for the `exec` lines it has left.
  */
-async function materializeRebasePlan(
-  gitDir: string,
-  resolvedPlan: ReadonlyArray<{ action: RebasePlanAction; message?: string; sha: string }>,
-  signingFlags: readonly string[],
-): Promise<{ editorCommand: string; todoPath: string }> {
-  const tmpRoot = os.tmpdir();
-  assertNoNewlinesInPath(tmpRoot, 'temporary directory');
-  assertNoNewlinesInPath(process.execPath, 'runtime executable path');
-
-  await cleanupRebaseTempDir(gitDir);
-
-  // mkdtemp creates the directory `0700` with a suffix of letters and digits, so paths under it carry no newline either.
-  const runDir = await fs.mkdtemp(path.join(tmpRoot, REBASE_TMP_PREFIX));
-  try {
-    const signingTail = signingFlags.length > 0 ? ` ${signingFlags.join(' ')}` : '';
-    const todoLines: string[] = [];
-
-    /**
-     * `reword` picks the commit, then amends it with the message from a file;
-     * a `squash` with a message amends the folded commit the same way. Plan
-     * validation allows a message only on those two actions.
-     */
-    for (const entry of resolvedPlan) {
-      todoLines.push(`${entry.action === 'reword' ? 'pick' : entry.action} ${entry.sha}`);
-      if (entry.message !== undefined) {
-        const msgPath = planMessagePath(runDir, entry.sha);
-        await fs.writeFile(msgPath, normalizeCommitMessage(entry.message), {
-          encoding: 'utf8',
-          mode: 0o600,
-        });
-        todoLines.push(`${amendExecLine(msgPath)}${signingTail}`);
-      }
-    }
-
-    const todoPath = path.join(runDir, 'git-rebase-todo');
-    const editorScriptPath = path.join(runDir, 'seq-editor.mjs');
-
-    await fs.writeFile(todoPath, `${todoLines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-
-    const scriptSource =
-      "import fs from 'node:fs';\nfs.copyFileSync(process.env.GIT_MCP_TODO_SRC, process.argv[2]);\n";
-    await fs.writeFile(editorScriptPath, scriptSource, { encoding: 'utf8', mode: 0o700 });
-
-    await fs.writeFile(path.join(gitDir, REBASE_TMP_POINTER_FILE), runDir, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-
-    const editorCommand = `${posixShellQuote(process.execPath)} ${posixShellQuote(editorScriptPath)}`;
-    return { editorCommand, todoPath };
-  } catch (error) {
-    await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
-    throw error;
+async function settleRebaseStep(
+  repo: ResolvedRepo,
+  step: Omit<HookStop, 'failedHook'>,
+  startAgain: string,
+  repoPath: string | undefined,
+): Promise<RebaseStop | undefined> {
+  const { res, after } = step;
+  const failedHook = failedHookOf(res);
+  if (failedHook !== undefined && after.conflicts.length === 0) {
+    if (after.operation?.kind !== 'rebase') await cleanupRebaseTempDir(repo.gitDir);
+    throw await rebaseStoppedByHookError(repo, { ...step, failedHook }, startAgain);
   }
+
+  const stop = describeStop(after, res, repoPath);
+  if (stop !== undefined) return stop;
+
+  if (res.exitCode !== 0) {
+    if (after.operation?.kind !== 'rebase') await cleanupRebaseTempDir(repo.gitDir);
+    // A start or continue that cannot sign has thrown already; a skip gets here.
+    if (isSigningFailure(res)) throw signingFailedError('rebase', res.stderr);
+    throw classifyGitStderr(res.stderr || res.stdout, {
+      command: 'rebase',
+      exitCode: res.exitCode,
+    });
+  }
+
+  await cleanupRebaseTempDir(repo.gitDir);
+  return undefined;
 }
 
-/**
- * Removes the plan's amend `exec` for the commit the rebase stopped on when it
- * is the next todo line. Skipping that commit, or continuing with nothing to
- * commit, leaves it unreplayed, and its amend would rewrite the previous commit
- * with this commit's message.
- */
-async function dropStoppedCommitAmend(gitDir: string): Promise<void> {
-  const [runDir, done] = await Promise.all([
-    readGitDirMarker(gitDir, REBASE_TMP_POINTER_FILE),
-    readGitDirMarker(gitDir, 'rebase-merge/done'),
-  ]);
-  // The last `done` line is the command the rebase stopped on (`pick <sha>`, `squash <sha>`, …).
-  const stoppedCommand = done?.split('\n').at(-1);
-  const stoppedSha = stoppedCommand?.match(/^\S+ ([0-9a-f]+)/)?.[1];
-  if (runDir === null || stoppedSha === undefined) return;
-
-  const todoPath = path.join(gitDir, 'rebase-merge', 'git-rebase-todo');
-  const [next, ...rest] = (await fs.readFile(todoPath, 'utf8')).split('\n');
-  if (next?.startsWith(amendExecLine(planMessagePath(runDir, stoppedSha)))) {
-    await fs.writeFile(todoPath, rest.join('\n'));
-  }
+/** Counts the commits a rebase put on `base`, and says whether every one of them is signed. */
+async function readReplayed(
+  root: string,
+  base: string | undefined,
+  head: string,
+  runner: GitRunner,
+  ctx: Context,
+): Promise<{ rewritten: number; signed?: boolean }> {
+  const replayed =
+    base !== undefined && head.length > 0
+      ? await listCommitsBetween(root, base, head, runner, ctx)
+      : [];
+  if (replayed.length === 0) return { rewritten: 0 };
+  return {
+    rewritten: replayed.length,
+    signed: await readCommitsAllSigned(root, replayed, runner, ctx),
+  };
 }
 
 /** Performs rebase start (standard, autosquash, or declarative plan), continue, skip, or abort (`git_rebase`). */
@@ -287,10 +234,17 @@ export async function rebaseOperation(
     if (mode === 'continue' || mode === 'skip') {
       const opBefore = await requireOperationInProgress(repo.gitDir, 'rebase', mode);
       let recovery: RecoveryEntry[] | undefined;
+      let hasStagedPick = false;
       if (mode === 'continue') {
         const { staged, unstaged } = await assertConflictsResolved(repo, 'rebase', ctx);
-        // With nothing to commit, `--continue` drops the stopped commit as `--skip` does.
-        if (staged.length === 0 && unstaged.length === 0) {
+        // git refuses to continue over unstaged changes, so nothing is committed ahead of that.
+        hasStagedPick = staged.length > 0 && unstaged.length === 0;
+        // With nothing to commit, `--continue` drops the stopped commit as `--skip` does, unless an interrupted continue committed it.
+        if (
+          staged.length === 0 &&
+          unstaged.length === 0 &&
+          !(await isStoppedPickCommitted(repo, ctx))
+        ) {
           await dropStoppedCommitAmend(repo.gitDir);
         }
       } else {
@@ -303,13 +257,29 @@ export async function rebaseOperation(
         );
         await dropStoppedCommitAmend(repo.gitDir);
       }
+      await requeueStoppedAmend(repo, runner, ctx);
 
-      const runStep = () =>
-        runner.exec(
+      const runStep = async (): Promise<GitRunResult> => {
+        const committed = hasStagedPick
+          ? await commitStoppedPick(repo, previousHead, runner, ctx)
+          : undefined;
+        if (committed !== undefined && committed.exitCode !== 0) return committed;
+        const [cleanup, encoding] = await Promise.all([
+          readRemainingPicksCleanup(repo, hasStagedPick && committed === undefined, runner, ctx),
+          readPendingRebaseEncoding(repo, runner, ctx),
+        ]);
+        return await runner.exec(
           ['rebase', mode === 'continue' ? '--continue' : '--skip'],
-          { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+          {
+            cwd: repo.root,
+            isWrite: true,
+            allowNonZeroExit: [1, 128],
+            blockingHooks: REBASE_HOOKS,
+            configOverrides: { ...cleanup, ...encoding },
+          },
           ctx,
         );
+      };
 
       const stepRes =
         mode === 'continue'
@@ -320,7 +290,7 @@ export async function rebaseOperation(
                 ctx,
                 run: async () => {
                   const res = await runStep();
-                  if (res.exitCode !== 0 && isSigningFailureStderr(res.stderr)) {
+                  if (isSigningFailure(res)) {
                     throw signingFailedError('rebase --continue', res.stderr);
                   }
                   return res;
@@ -332,38 +302,21 @@ export async function rebaseOperation(
       const statusAfter = await getRepositoryStatus(repo, ctx);
       const newHead = statusAfter.head ?? '';
       const recoveryField = recovery !== undefined ? { recovery } : {};
-
-      const stop = describeStop(statusAfter, stepRes, input.path);
+      const stop = await settleRebaseStep(
+        repo,
+        { res: stepRes, after: statusAfter, captures: recovery, previousHead },
+        'start the rebase again with git_rebase',
+        input.path,
+      );
       if (stop !== undefined) {
         return { ...stop, head: newHead, previousHead, rewritten: 0, ...recoveryField };
       }
-
-      if (stepRes.exitCode !== 0) {
-        // A rebase still stopped keeps the plan's temp directory for the `exec` lines it has left.
-        if (statusAfter.operation?.kind !== 'rebase') await cleanupRebaseTempDir(repo.gitDir);
-        throw classifyGitStderr(stepRes.stderr || stepRes.stdout, {
-          command: 'rebase',
-          exitCode: stepRes.exitCode,
-        });
-      }
-
-      await cleanupRebaseTempDir(repo.gitDir);
-
-      const replayed =
-        opBefore.onto !== undefined && newHead.length > 0
-          ? await listCommitsBetween(repo.root, opBefore.onto, newHead, runner, ctx)
-          : [];
-      const signed =
-        replayed.length > 0
-          ? await readCommitsAllSigned(repo.root, replayed, runner, ctx)
-          : undefined;
 
       return {
         result: mode === 'continue' ? 'continued' : 'skipped',
         head: newHead,
         previousHead,
-        rewritten: replayed.length,
-        ...(signed !== undefined ? { signed } : {}),
+        ...(await readReplayed(repo.root, opBefore.onto, newHead, runner, ctx)),
         ...recoveryField,
         nextToolSuggestions: [],
       };
@@ -511,9 +464,24 @@ export async function rebaseOperation(
       }
     }
 
-    // Capture old tip + at-risk untracked/ignored paths before rebasing.
-    const recovery: RecoveryEntry[] = [];
-    const tipPin = await captureRef({
+    // Capture at-risk untracked/ignored paths, which refuses a nested repository, before pinning the old tip.
+    const targetBaseSha = ontoSha ?? upstreamSha;
+    const [basePaths, rebased] = await Promise.all([
+      listDiffPaths(repo.root, { from: previousHead, to: targetBaseSha }, runner, ctx),
+      listRebasedCommits(repo.root, { base: upstreamSha, tip: previousHead }, runner, ctx),
+    ]);
+    const filesCapture = await captureWorkingTreeAndPaths({
+      root: repo.root,
+      gitDir: repo.gitDir,
+      tool: 'git_rebase',
+      mode: 'start',
+      includeTracked: false,
+      incomingPaths: [...basePaths, ...rebased.paths],
+      incomingTrees: [targetBaseSha, ...rebased.commits],
+      runner,
+      ctx,
+    });
+    const tipCapture = await captureRef({
       root: repo.root,
       tool: 'git_rebase',
       kind: 'tip',
@@ -521,30 +489,8 @@ export async function rebaseOperation(
       runner,
       ctx,
     });
-    recovery.push(tipPin);
-
-    const targetBaseSha = ontoSha ?? upstreamSha;
-    const incomingPaths = await listDiffPaths(
-      repo.root,
-      { from: previousHead, to: targetBaseSha },
-      runner,
-      ctx,
-    );
-    if (incomingPaths.length > 0) {
-      const cap = await captureWorkingTreeAndPaths({
-        root: repo.root,
-        gitDir: repo.gitDir,
-        tool: 'git_rebase',
-        mode: 'start',
-        includeTracked: false,
-        incomingPaths,
-        runner,
-        ctx,
-      });
-      if (cap !== null) {
-        recovery.push(cap);
-      }
-    }
+    const recovery: RecoveryEntry[] =
+      filesCapture !== null ? [tipCapture, filesCapture] : [tipCapture];
 
     const abortPartialRebase = async (): Promise<void> => {
       const partialOp = await detectInProgressOperation(repo.gitDir);
@@ -557,6 +503,16 @@ export async function rebaseOperation(
       }
       await cleanupRebaseTempDir(repo.gitDir);
     };
+
+    // An autosquash can open the editor on git's `squash` template, which only its own cleanup removes.
+    const configOverrides = input.autosquash
+      ? {}
+      : await readPlanCleanup(
+          repo.root,
+          resolvedPlan?.some((entry) => entry.action === 'squash') ?? false,
+          runner,
+          ctx,
+        );
 
     let rebaseRes: GitRunResult;
     let signingWarning: string | undefined;
@@ -573,9 +529,11 @@ export async function rebaseOperation(
 
           if (resolvedPlan !== undefined) {
             const { editorCommand, todoPath } = await materializeRebasePlan(
-              repo.gitDir,
+              repo,
               resolvedPlan,
               signingFlags,
+              runner,
+              ctx,
             );
             args.push('-i');
             extraEnv = {
@@ -602,12 +560,14 @@ export async function rebaseOperation(
               cwd: repo.root,
               isWrite: true,
               allowNonZeroExit: [1, 128],
+              blockingHooks: REBASE_HOOKS,
+              configOverrides,
               ...(extraEnv !== undefined ? { env: extraEnv } : {}),
             },
             ctx,
           );
 
-          if (res.exitCode !== 0 && isSigningFailureStderr(res.stderr)) {
+          if (isSigningFailure(res)) {
             throw signingFailedError('rebase', res.stderr);
           }
 
@@ -624,22 +584,15 @@ export async function rebaseOperation(
     }
 
     const newHead = statusAfter.head ?? '';
-
-    const stop = describeStop(statusAfter, rebaseRes, input.path);
+    const stop = await settleRebaseStep(
+      repo,
+      { res: rebaseRes, after: statusAfter, captures: recovery, previousHead },
+      'call git_rebase again with the same input',
+      input.path,
+    );
     if (stop !== undefined) {
       return { ...stop, head: newHead, previousHead, rewritten: 0, recovery };
     }
-
-    if (rebaseRes.exitCode !== 0) {
-      // A rebase still stopped keeps the plan's temp directory for the `exec` lines it has left.
-      if (statusAfter.operation?.kind !== 'rebase') await cleanupRebaseTempDir(repo.gitDir);
-      throw classifyGitStderr(rebaseRes.stderr || rebaseRes.stdout, {
-        command: 'rebase',
-        exitCode: rebaseRes.exitCode,
-      });
-    }
-
-    await cleanupRebaseTempDir(repo.gitDir);
 
     const combinedLower = `${rebaseRes.stdout}\n${rebaseRes.stderr}`.toLowerCase();
     if (newHead === previousHead && combinedLower.includes('is up to date')) {
@@ -653,21 +606,11 @@ export async function rebaseOperation(
       };
     }
 
-    const replayed =
-      newHead.length > 0
-        ? await listCommitsBetween(repo.root, targetBaseSha, newHead, runner, ctx)
-        : [];
-    const signed =
-      replayed.length > 0
-        ? await readCommitsAllSigned(repo.root, replayed, runner, ctx)
-        : undefined;
-
     return {
       result: 'rebased',
       head: newHead,
       previousHead,
-      rewritten: replayed.length,
-      ...(signed !== undefined ? { signed } : {}),
+      ...(await readReplayed(repo.root, targetBaseSha, newHead, runner, ctx)),
       ...(signingWarning !== undefined ? { signingWarning } : {}),
       recovery,
       nextToolSuggestions: [],

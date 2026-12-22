@@ -32,7 +32,8 @@
         "GIT_MAX_BUFFER_SIZE_MB": "${user_config.git_max_buffer_size_mb}",
         "GIT_READ_ONLY": "${user_config.git_read_only}",
         "GIT_PROTECTED_BRANCHES": "${user_config.git_protected_branches}",
-        "GIT_ELICIT_CONFIRMATION": "${user_config.git_elicit_confirmation}"
+        "GIT_ELICIT_CONFIRMATION": "${user_config.git_elicit_confirmation}",
+        "GIT_CLAMP_LIMITS": "${user_config.git_clamp_limits}"
       }
     }
   },
@@ -130,6 +131,13 @@
       "type": "string",
       "title": "Elicit Confirmation",
       "description": "Opt-in (default false). Set 'true' to confirm git_clean (preview: false), force-push or delete on a protected branch or remote tag, and force-push with tags through interactive MCP elicitation instead of confirmed: true.",
+      "required": false,
+      "default": ""
+    },
+    "git_clamp_limits": {
+      "type": "string",
+      "title": "Clamp Oversized Limits",
+      "description": "A limit, maxBytes, maxCommits, maxTags, or contextLines above its maximum is reduced to it, and the result says so (default true). Set 'false' to reject the call instead.",
       "required": false,
       "default": ""
     }

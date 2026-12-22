@@ -18,6 +18,7 @@ import {
   inlineSafe,
   safeCodeSpan,
 } from '../format/markdown-safety.js';
+import { cappedIntSchema, clampInputs, MAX_PAGE_SIZE } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
@@ -25,7 +26,6 @@ import {
 } from '../schemas/enrichment.js';
 import {
   optionalNonBlank,
-  positiveIntSchema,
   safePathSchema,
   safeRefSchema,
   safeTextSchema,
@@ -78,6 +78,10 @@ const AppliedFiltersEnrichmentSchema = z
     grep: z.string().optional().describe('Message regex applied.'),
     pickaxe: z.string().optional().describe('Pickaxe search string or regex applied.'),
     pickaxeRegex: z.boolean().optional().describe('True when pickaxe used regex mode (-G).'),
+    ignoreCase: z
+      .boolean()
+      .optional()
+      .describe('True when author, grep, and pickaxe ignored ASCII letter case.'),
     since: z.string().optional().describe('Lower date bound applied.'),
     sinceResolved: z
       .string()
@@ -126,18 +130,24 @@ export const gitLogTool = tool('git_log', {
         'Track history across file renames (--follow). Requires exactly one entry in paths.',
       ),
     author: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
-      'Filter commits whose author name or email matches this substring or extended regular expression.',
+      'Filter commits whose author name or email matches this substring or extended regular expression. Case-sensitive unless ignoreCase is true.',
     ),
     grep: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
-      'Filter commits whose message matches this extended regular expression.',
+      'Filter commits whose message matches this extended regular expression. Case-sensitive unless ignoreCase is true.',
     ),
     pickaxe: optionalNonBlank(safeTextSchema.min(1)).describe(
-      'Find commits that add or remove occurrences of this string (-S), or regex when pickaxeRegex is true (-G).',
+      'Find commits that add or remove occurrences of this string (-S), or regex when pickaxeRegex is true (-G). Case-sensitive unless ignoreCase is true.',
     ),
     pickaxeRegex: z
       .boolean()
       .default(false)
       .describe('Treat pickaxe as a regular expression matched against diff lines (-G).'),
+    ignoreCase: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Match author, grep, and pickaxe in either letter case (--regexp-ignore-case). Folds ASCII letters only: "café" does not match "CAFÉ". Does not affect revision or paths.',
+      ),
     since: optionalNonBlank(safeTextSchema.trim().min(1)).describe(
       'Include commits more recent than this date (ISO 8601 recommended).',
     ),
@@ -159,9 +169,11 @@ export const gitLogTool = tool('git_log', {
       .boolean()
       .default(false)
       .describe('Verify GPG/SSH signatures on each commit (slower).'),
-    limit: positiveIntSchema(500).default(20).describe('Maximum commits per page (1–500).'),
+    limit: cappedIntSchema(1, MAX_PAGE_SIZE)
+      .default(20)
+      .describe(`Maximum commits per page (1–${MAX_PAGE_SIZE}).`),
     cursor: optionalNonBlank(z.string().trim().min(1).max(512)).describe(
-      'Opaque pagination cursor from a previous nextCursor response. It pins the commits the first page resolved (both ends of a range), so later pages hold still while branches move.',
+      'Opaque pagination cursor from a previous nextCursor response. It pins the commits the first page resolved (both ends of a range), so later pages hold still while branches move. It holds no filters: pass the same ones again.',
     ),
   }),
   output: z.object({
@@ -179,7 +191,9 @@ export const gitLogTool = tool('git_log', {
     notice: z
       .string()
       .optional()
-      .describe('Zero-result, end-of-pagination, or empty-repository diagnostic notice.'),
+      .describe(
+        'Zero-result, end-of-pagination, or empty-repository diagnostic notice, and a limit reduced to its maximum.',
+      ),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -201,6 +215,7 @@ export const gitLogTool = tool('git_log', {
           const mode = filters.pickaxeRegex ? ' (regex)' : '';
           parts.push(`pickaxe: ${safeCodeSpan(filters.pickaxe)}${mode}`);
         }
+        if (filters.ignoreCase) parts.push('ignoreCase: true');
         if (filters.since) {
           const resolved = filters.sinceResolved
             ? ` (resolved: ${safeCodeSpan(filters.sinceResolved)})`
@@ -318,6 +333,7 @@ export const gitLogTool = tool('git_log', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
+    const { values, joinNotice } = clampInputs(ctx, 'git_log', input, { limit: MAX_PAGE_SIZE });
     const res = await logRepository(
       repo,
       {
@@ -328,21 +344,26 @@ export const gitLogTool = tool('git_log', {
         ...(input.grep !== undefined ? { grep: input.grep } : {}),
         ...(input.pickaxe !== undefined ? { pickaxe: input.pickaxe } : {}),
         pickaxeRegex: input.pickaxeRegex,
+        ignoreCase: input.ignoreCase,
         ...(input.since !== undefined ? { since: input.since } : {}),
         ...(input.until !== undefined ? { until: input.until } : {}),
         noMerges: input.noMerges,
         firstParent: input.firstParent,
         detail: input.detail,
         verifySignatures: input.verifySignatures,
-        limit: input.limit,
+        limit: values.limit,
         ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
       },
       ctx,
     );
 
     ctx.enrich({ appliedFilters: res.appliedFilters });
-    if (res.notice !== undefined) {
-      ctx.enrich.notice(res.notice);
+    const notice = joinNotice(
+      res.notice,
+      res.nextCursor !== undefined ? 'continue with nextCursor' : undefined,
+    );
+    if (notice !== undefined) {
+      ctx.enrich.notice(notice);
     }
 
     return {

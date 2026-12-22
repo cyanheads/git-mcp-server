@@ -7,11 +7,12 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { getGitRunner } from '../../git-runner.js';
+import { declaresBreakingChange } from '../../parsers/conventional-commit.js';
 import { buildLogFormat, parseLogOutput } from '../../parsers/log.js';
-import { parseTagsForEachRef, TAG_FOR_EACH_REF_FORMAT } from '../../parsers/refs.js';
 import type { ResolvedRepo } from '../../types.js';
 import type { NextToolSuggestion } from '../next-tool-suggestions.js';
 import { readCurrentBranch, requireRefSha } from '../ref-resolution.js';
+import { listTags } from '../tag-listing.js';
 
 /** Supported review frameworks for `git_changelog_analyze`. */
 export type ChangelogReviewType =
@@ -52,6 +53,7 @@ Cross-reference the changelog with the provided git commit history to find discr
 
   breaking_changes: `## Breaking Changes Review
 Analyze the changelog for breaking change documentation quality:
+- Does every commit marked breaking (a "!" subject or a BREAKING CHANGE footer) have a changelog entry?
 - Are breaking changes clearly marked and easy to find (dedicated section, visual callout)?
 - Do major version bumps (in tags) correlate with documented breaking changes?
 - Are migration paths or upgrade instructions provided for each breaking change?
@@ -82,6 +84,9 @@ export interface AnalyzeChangelogOptions {
 /** Compact commit summary returned by `analyzeChangelog`. */
 export interface ChangelogCommitSummary {
   author: string;
+  body?: string;
+  /** Set when the message declares a breaking change in its subject or a footer. */
+  breaking?: true;
   date: string;
   hash: string;
   refs?: string[];
@@ -145,7 +150,7 @@ export async function analyzeChangelog(
   const revRange = options.sinceTag !== undefined ? `${options.sinceTag}..${targetTip}` : targetTip;
   const allowUnborn = options.sinceTag === undefined && options.branch === undefined;
 
-  const [logRes, tagRes, branch] = await Promise.all([
+  const [logRes, listedTags, branch] = await Promise.all([
     runner.exec(
       [
         'log',
@@ -158,18 +163,7 @@ export async function analyzeChangelog(
       { cwd: repo.root, ...(allowUnborn ? { allowNonZeroExit: [128] } : {}) },
       ctx,
     ),
-    runner.exec(
-      [
-        'for-each-ref',
-        '--sort=-creatordate',
-        `--count=${maxTags + 1}`,
-        `--format=${TAG_FOR_EACH_REF_FORMAT}`,
-        '--end-of-options',
-        'refs/tags',
-      ],
-      { cwd: repo.root },
-      ctx,
-    ),
+    listTags(repo.root, ctx, { count: maxTags + 1 }),
     readCurrentBranch(repo.root, ctx),
   ]);
 
@@ -184,12 +178,13 @@ export async function analyzeChangelog(
     author: c.author.name,
     date: c.author.date,
     ...(c.refs !== undefined && c.refs.length > 0 ? { refs: c.refs } : {}),
+    ...(declaresBreakingChange(c.subject, c.body) ? { breaking: true } : {}),
+    ...(c.body !== undefined ? { body: c.body } : {}),
   }));
 
-  const parsedTags = parseTagsForEachRef(tagRes.stdout);
-  const tagsTruncated = parsedTags.length > maxTags;
+  const tagsTruncated = listedTags.length > maxTags;
   const tags: ChangelogTagSummary[] = (
-    tagsTruncated ? parsedTags.slice(0, maxTags) : parsedTags
+    tagsTruncated ? listedTags.slice(0, maxTags) : listedTags
   ).map((t) => ({
     name: t.name,
     target: t.target,

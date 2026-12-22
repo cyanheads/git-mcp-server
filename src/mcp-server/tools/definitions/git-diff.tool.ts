@@ -9,26 +9,34 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { isReadOnlyMode } from '@/config/server-config.js';
 import { diffRepository } from '@/services/git/operations/read/diff-repository.js';
+import {
+  DEFAULT_DIFF_MAX_BYTES,
+  describeOmittedDiffPatches,
+  MAX_BYTES_CEILING,
+} from '@/services/git/operations/read/omitted-patches.js';
 import { resolveRepository } from '@/services/git/working-directory.js';
 import { renderFileStatList } from '../format/diff-file-stats.js';
 import { fenceCodeBlock, safeCodeSpan } from '../format/markdown-safety.js';
 import { renderListSection, spaced } from '../format/sections.js';
+import { cappedIntSchema, clampInputs } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
   safeNoticeEnrichmentTrailer,
 } from '../schemas/enrichment.js';
-import {
-  nonNegativeIntSchema,
-  optionalNonBlank,
-  safePathSchema,
-  safeRefSchema,
-} from '../schemas/input-schemas.js';
+import { optionalNonBlank, safePathSchema, safeRefSchema } from '../schemas/input-schemas.js';
 import { DiffFileStatSchema } from '../schemas/output-schemas.js';
+
+/** Largest `contextLines`. */
+const MAX_CONTEXT_LINES = 100;
 
 const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
   : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
+
+const NO_MERGE_BASE_RECOVERY = isReadOnlyMode()
+  ? 'In a shallow clone the shared commits may be missing: have the full history fetched outside this server, then call git_diff again. Otherwise set mergeBase: false to compare the two sides directly, which also shows what changed on base.'
+  : 'In a shallow clone the shared commits may be missing: call git_fetch { unshallow: true }, then git_diff again. Otherwise set mergeBase: false to compare the two sides directly, which also shows what changed on base.';
 
 export const gitDiffTool = tool('git_diff', {
   title: 'Git Diff',
@@ -68,12 +76,12 @@ export const gitDiffTool = tool('git_diff', {
       .boolean()
       .default(false)
       .describe(
-        'Include untracked files as additions on working-tree comparisons without modifying the index.',
+        'Include untracked files as additions on working-tree comparisons without modifying the index. A nested repository or an unreadable file is listed without its contents, and the notice says so.',
       ),
     ignoreWhitespace: z.boolean().default(false).describe('Ignore whitespace changes (-w).'),
-    contextLines: nonNegativeIntSchema(100)
+    contextLines: cappedIntSchema(0, MAX_CONTEXT_LINES)
       .default(3)
-      .describe('Unified diff context lines around each hunk (0–100).'),
+      .describe(`Unified diff context lines around each hunk (0–${MAX_CONTEXT_LINES}).`),
     detail: z
       .enum(['files', 'patch'])
       .default('patch')
@@ -84,14 +92,10 @@ export const gitDiffTool = tool('git_diff', {
       .describe(
         'Omit generated lock files from the patch body while still listing them in files with excluded: true.',
       ),
-    maxBytes: z
-      .number()
-      .int()
-      .min(1024)
-      .max(1_048_576)
-      .default(100_000)
+    maxBytes: cappedIntSchema(1024, MAX_BYTES_CEILING)
+      .default(DEFAULT_DIFF_MAX_BYTES)
       .describe(
-        'Maximum UTF-8 byte budget for the patch (1024–1048576). Cuts only at file boundaries.',
+        `Maximum UTF-8 byte budget for the patch (1024–${MAX_BYTES_CEILING}). Cuts only at file boundaries.`,
       ),
   }),
   output: z.object({
@@ -115,7 +119,7 @@ export const gitDiffTool = tool('git_diff', {
       )
       .optional()
       .describe(
-        'Paths whose hunks did not fit within maxBytes, plus untracked files past the first 200 (listed without line counts); re-run with paths to inspect individually.',
+        'Paths whose hunks did not fit within maxBytes, plus untracked files past the first 200 (listed without line counts); notice says how to read them.',
       ),
   }),
   enrichment: {
@@ -126,7 +130,12 @@ export const gitDiffTool = tool('git_diff', {
       .describe(
         'Effective comparison performed (for example "working tree vs index" or "main...feature").',
       ),
-    notice: z.string().optional().describe('Zero-result or truncation guidance notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe(
+        'Zero-result or truncation guidance, untracked entries listed without their contents, and maxBytes or contextLines reduced to its maximum.',
+      ),
     truncated: z.boolean().optional().describe('True when patch output was cut by maxBytes.'),
     shown: z.number().optional().describe('Patch bytes included in the response.'),
     cap: z.number().optional().describe('The maxBytes patch budget applied.'),
@@ -215,9 +224,16 @@ export const gitDiffTool = tool('git_diff', {
     {
       reason: 'no_merge_base',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'mergeBase was true, but base and head (or HEAD when head is omitted) share no common ancestor, one of them names a blob or tree instead of a commit, or HEAD has no commits yet.',
+      when: 'mergeBase was true, but this repository holds no common ancestor of base and head (or HEAD when head is omitted), one of them names a blob or tree instead of a commit, or HEAD has no commits yet.',
+      recovery: NO_MERGE_BASE_RECOVERY,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'file_not_found',
+      code: JsonRpcErrorCode.NotFound,
+      when: 'base names a file to compare with the working tree, and the only paths entry is not present there.',
       recovery:
-        'Set mergeBase: false to compare directly without a merge base, or make an initial commit on HEAD first.',
+        'Check the path with git_status, or find where it moved with git_log { paths, follow: true }.',
       thrownBy: 'service',
     },
     {
@@ -242,6 +258,10 @@ export const gitDiffTool = tool('git_diff', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
+    const { values, joinNotice } = clampInputs(ctx, 'git_diff', input, {
+      maxBytes: MAX_BYTES_CEILING,
+      contextLines: MAX_CONTEXT_LINES,
+    });
     const res = await diffRepository(
       repo,
       {
@@ -252,10 +272,10 @@ export const gitDiffTool = tool('git_diff', {
         ...(input.paths !== undefined ? { paths: input.paths } : {}),
         includeUntracked: input.includeUntracked,
         ignoreWhitespace: input.ignoreWhitespace,
-        contextLines: input.contextLines,
+        contextLines: values.contextLines,
         detail: input.detail,
         excludeGenerated: input.excludeGenerated,
-        maxBytes: input.maxBytes,
+        maxBytes: values.maxBytes,
       },
       ctx,
     );
@@ -263,17 +283,30 @@ export const gitDiffTool = tool('git_diff', {
     ctx.enrich({ comparison: res.comparison });
 
     if (res.truncatedShown !== undefined && res.truncatedCap !== undefined) {
-      const guidance =
-        input.maxBytes < 1_048_576
-          ? 'Patch reached maxBytes and omitted whole files listed in truncatedFiles; call git_diff with paths to isolate one file, or raise maxBytes (up to 1048576).'
-          : 'Patch reached the maximum maxBytes limit and omitted whole files listed in truncatedFiles; call git_diff with paths to isolate one file, or use detail: "files".';
+      const guidance = await describeOmittedDiffPatches(
+        repo,
+        {
+          ...(input.base !== undefined ? { base: input.base } : {}),
+          ...(input.head !== undefined ? { head: input.head } : {}),
+          staged: input.staged,
+          mergeBase: input.mergeBase,
+        },
+        {
+          files: res.diff.files,
+          maxBytes: res.truncatedCap,
+          patchBytes: res.patchBytes ?? new Map(),
+          shown: res.truncatedShown,
+        },
+        ctx,
+      );
       ctx.enrich.truncated({
         shown: res.truncatedShown,
         cap: res.truncatedCap,
-        guidance: res.notice === undefined ? guidance : `${guidance} ${res.notice}`,
+        guidance: joinNotice(res.notice === undefined ? guidance : `${guidance} ${res.notice}`),
       });
-    } else if (res.notice !== undefined) {
-      ctx.enrich.notice(res.notice);
+    } else {
+      const notice = joinNotice(res.notice);
+      if (notice !== undefined) ctx.enrich.notice(notice);
     }
 
     return res.diff;

@@ -40,7 +40,7 @@ export const gitFetchTool = tool('git_fetch', {
       'Repository path (absolute, or relative to the active session repository). Omit to use the active repository.',
     ),
     remote: optionalNonBlank(safeRemoteNameSchema).describe(
-      'Configured remote name to fetch from. Defaults to the current branch upstream remote, else "origin". Mutually exclusive with all: true.',
+      'Configured remote name to fetch from. Defaults to the current branch upstream remote, else the only configured remote, else "origin". Mutually exclusive with all: true.',
     ),
     all: z
       .boolean()
@@ -244,6 +244,13 @@ export const gitFetchTool = tool('git_fetch', {
       retryable: true,
       recovery:
         'Another git process is using this repository; retry shortly. If none is running and the lock is old, a crashed process left data.lockFile behind and a person must delete it.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A reference-transaction hook refused ref updates (its output is in data.hookOutput) from the remotes in data.remotes. data.updated lists any refs that did change.',
+      recovery: 'Fix what data.hookOutput reports, then call git_fetch again with the same input.',
       thrownBy: 'service',
     },
   ],

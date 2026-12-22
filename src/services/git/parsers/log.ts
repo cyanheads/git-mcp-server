@@ -41,7 +41,7 @@ export function buildLogFormat(options: { includeSignature?: boolean } = {}): st
     '%ce', // 8: committer email
     '%cI', // 9: committer ISO 8601 date
     '%P', // 10: parent hashes (space-separated)
-    '%D', // 11: ref names (comma-separated)
+    '%D', // 11: ref names, joined by a comma and a space
   ];
 
   if (options.includeSignature) {
@@ -229,13 +229,8 @@ export function parseLogOutput(
     const refsRaw = (fields[11] ?? '').trim();
 
     const parents = parentsRaw.length > 0 ? parentsRaw.split(' ').filter(Boolean) : [];
-    const refs =
-      refsRaw.length > 0
-        ? refsRaw
-            .split(',')
-            .map((r) => r.trim())
-            .filter(Boolean)
-        : undefined;
+    // A ref name can hold a comma but never a space.
+    const refs = refsRaw.length > 0 ? refsRaw.split(', ') : undefined;
 
     const samePerson =
       committerName === authorName &&
@@ -267,7 +262,7 @@ export function parseLogOutput(
         ? { committer: { name: committerName, email: committerEmail, date: committerDate } }
         : {}),
       parents,
-      ...(refs !== undefined && refs.length > 0 ? { refs } : {}),
+      ...(refs !== undefined ? { refs } : {}),
       ...(stat !== undefined ? { stat } : {}),
       ...(patch !== undefined ? { patch } : {}),
       ...(signature !== undefined ? { signature } : {}),
@@ -331,4 +326,26 @@ export function encodeOffsetCursor(offset: number): string {
  */
 export function decodeOffsetCursor(cursor: string): number {
   return decodeCursor(cursor, OffsetCursorSchema).offset;
+}
+
+const ListRefsCursorSchema = OffsetCursorSchema.extend({
+  /** Order of a branch listing, so a later page can't switch it; absent means by name. */
+  sort: z.literal('date').optional(),
+});
+
+/** Decoded `git_list_refs` pagination cursor payload. */
+export type ListRefsCursor = z.infer<typeof ListRefsCursorSchema>;
+
+/** Encodes a `git_list_refs` cursor as opaque base64url JSON. */
+export function encodeListRefsCursor(cursor: ListRefsCursor): string {
+  return Buffer.from(JSON.stringify(cursor), 'utf8').toString('base64url');
+}
+
+/**
+ * Strictly decodes and validates a `git_list_refs` base64url cursor.
+ *
+ * @throws {McpError} `ValidationError` (`reason: 'invalid_cursor'`) on a malformed payload.
+ */
+export function decodeListRefsCursor(cursor: string): ListRefsCursor {
+  return decodeCursor(cursor, ListRefsCursorSchema);
 }

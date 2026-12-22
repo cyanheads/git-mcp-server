@@ -20,25 +20,22 @@ import {
   redactCredentials,
   withRepoWriteLock,
 } from '../../git-runner.js';
-import { parseNameStatusZ, stripLeadingNewlines } from '../../parsers/diff.js';
-import { readGitDirMarker } from '../../parsers/status.js';
+import { detectInProgressOperation, readGitDirMarker } from '../../parsers/status.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
 import { assertWorkingTree } from '../../repository-layout.js';
 import {
-  isSigningFailureStderr,
+  isSigningFailure,
   readCommitsAllSigned,
   runWithSigningFallback,
   signingFailedError,
 } from '../../signing.js';
 import type { ConflictEntry, GitRunResult, RecoveryEntry, ResolvedRepo } from '../../types.js';
+import { readCleanupOverride } from '../commit-message.js';
 import { listCommitsBetween } from '../commit-range.js';
+import { failedHookOf } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
-import {
-  buildSequencerSuggestions,
-  type NextToolSuggestion,
-  toSuggestedPath,
-} from '../next-tool-suggestions.js';
-import { listDiffPaths } from '../path-listing.js';
+import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
+import { listCommitPaths, listDiffPaths, SHOW_BATCH_SIZE } from '../path-listing.js';
 import { getHeadSha, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 import { getRepositoryStatus } from '../repository-status.js';
 import type { MergeStrategy, MergeStrategyOption } from './merge-operation.js';
@@ -47,16 +44,16 @@ import {
   assertConflictsResolved,
   assertNoOperationInProgress,
   buildEmptyStopSuggestions,
+  buildResolveSuggestions,
   buildStandaloneConflictSuggestions,
   captureBeforeDiscard,
   isEmptyReplayOutput,
   requireOperationInProgress,
 } from './operation-state.js';
+import { commitFromMergeMessage } from './pending-commit.js';
+import { COMMIT_HOOKS, replayStoppedByHookError } from './stopped-by-hook.js';
 
 type ReplayKind = 'cherry-pick' | 'revert';
-
-/** Source SHAs per `git show` call, keeping argv well under Windows' 32 KiB limit. */
-const SHOW_BATCH_SIZE = 200;
 
 export type CommitReplayMode = 'start' | 'continue' | 'skip' | 'abort';
 
@@ -149,43 +146,52 @@ async function listReplayPaths(
   runner: GitRunner,
   ctx: Context,
 ): Promise<string[]> {
+  if (mainline === undefined) return await listCommitPaths(root, sources, runner, ctx);
   const paths = new Set<string>();
-  if (mainline !== undefined) {
-    for (const sha of sources) {
-      const parent = await resolveRefSha(root, `${sha}^${mainline}`, ctx);
-      if (parent === null) {
-        throw validationError(`Commit ${sha} has no parent ${mainline} to use as mainline.`, {
-          reason: 'mainline_required',
-          commit: sha,
-          mainline,
-        });
-      }
-      for (const p of await listDiffPaths(root, { from: parent, to: sha }, runner, ctx)) {
-        paths.add(p);
-      }
+  for (const sha of sources) {
+    const parent = await resolveRefSha(root, `${sha}^${mainline}`, ctx);
+    if (parent === null) {
+      throw validationError(`Commit ${sha} has no parent ${mainline} to use as mainline.`, {
+        reason: 'mainline_required',
+        commit: sha,
+        mainline,
+      });
     }
-    return [...paths];
-  }
-
-  for (let i = 0; i < sources.length; i += SHOW_BATCH_SIZE) {
-    const res = await runner.exec(
-      [
-        'show',
-        '--name-status',
-        '-z',
-        '--format=',
-        '--end-of-options',
-        ...sources.slice(i, i + SHOW_BATCH_SIZE),
-      ],
-      { cwd: root },
-      ctx,
-    );
-    for (const entry of parseNameStatusZ(stripLeadingNewlines(res.stdout))) {
-      paths.add(entry.path);
-      if (entry.from !== undefined) paths.add(entry.from);
+    for (const p of await listDiffPaths(root, { from: parent, to: sha }, runner, ctx)) {
+      paths.add(p);
     }
   }
   return [...paths];
+}
+
+/**
+ * Lists the commits a replay writes files from: each picked commit, or the
+ * parent a reverted one goes back to (a root commit's files are deleted, so it
+ * has none). The `ours` strategy keeps every file as it is.
+ */
+async function listReplayTrees(
+  kind: ReplayKind,
+  root: string,
+  sources: readonly string[],
+  { mainline, strategy }: Pick<CommitReplayInput, 'mainline' | 'strategy'>,
+  runner: GitRunner,
+  ctx: Context,
+): Promise<readonly string[]> {
+  if (strategy === 'ours') return [];
+  if (kind === 'cherry-pick') return sources;
+  const parents: string[] = [];
+  for (let i = 0; i < sources.length; i += SHOW_BATCH_SIZE) {
+    const res = await runner.exec(
+      ['show', '-s', '--format=%P', '--end-of-options', ...sources.slice(i, i + SHOW_BATCH_SIZE)],
+      { cwd: root },
+      ctx,
+    );
+    for (const line of res.stdout.split('\n')) {
+      const parent = line.split(' ')[(mainline ?? 1) - 1];
+      if (parent) parents.push(parent);
+    }
+  }
+  return parents;
 }
 
 /**
@@ -232,18 +238,8 @@ function buildCommitFirstSuggestions(
   repoPath: string | undefined,
 ): NextToolSuggestion[] {
   const pathArg = repoPath !== undefined ? { path: repoPath } : {};
-  const paths = conflicts.map((c) => toSuggestedPath(c.path));
   return [
-    {
-      toolName: 'git_diff',
-      reason: 'Inspect conflict markers in the conflicted files.',
-      args: { ...pathArg, paths },
-    },
-    {
-      toolName: 'git_add',
-      reason: 'Stage the conflicted files once markers are resolved.',
-      args: { ...pathArg, paths },
-    },
+    ...buildResolveSuggestions(conflicts, repoPath),
     {
       toolName: 'git_commit',
       reason: `Commit the staged result: git does not continue this ${kind} over staged changes. Then call ${tool} with mode continue to apply the remaining commits.`,
@@ -353,6 +349,16 @@ async function runCommitReplayOperation(
         };
       }
 
+      const failedHook = failedHookOf(res);
+      if (failedHook !== undefined) {
+        throw await replayStoppedByHookError(
+          repo,
+          kind,
+          { res, failedHook, after: status, captures: extras.recovery, previousHead },
+          outcome.created,
+        );
+      }
+
       if (res.exitCode !== 0) {
         if (res.stderr.includes('is a merge but no -m option was given')) {
           // A multi-commit start stops at the merge with the commits before it applied.
@@ -373,6 +379,8 @@ async function runCommitReplayOperation(
               : [],
           };
         }
+        // A start that cannot sign has thrown already; a continue or skip gets here.
+        if (isSigningFailure(res)) throw signingFailedError(kind, res.stderr);
         throw classifyGitStderr(res.stderr || res.stdout, {
           command: kind,
           exitCode: res.exitCode,
@@ -415,14 +423,40 @@ async function runCommitReplayOperation(
             cwd: repo.root,
             isWrite: true,
             allowNonZeroExit: [1, 128],
+            blockingHooks: COMMIT_HOOKS,
             configOverrides: unsignedStepConfig(),
           },
           ctx,
         );
 
       if (mode === 'continue') {
-        await assertConflictsResolved(repo, kind, ctx);
-        return await report(await runStep('--continue'), pending, 'continued');
+        const { staged } = await assertConflictsResolved(repo, kind, ctx);
+        if ((await readGitDirMarker(repo.gitDir, markerFile)) === null) {
+          // The stopped commit was already committed (git_commit clears the marker), so git moves on to the ones after it.
+          return await report(await runStep('--continue'), pending.slice(1), 'continued');
+        }
+        if (staged.length === 0) {
+          return await report(await runStep('--continue'), pending, 'continued');
+        }
+        const committed = await commitFromMergeMessage(
+          repo,
+          {
+            allowNonZeroExit: [1, 128],
+            blockingHooks: COMMIT_HOOKS,
+            configOverrides: unsignedStepConfig(),
+            ...(kind === 'cherry-pick' ? { source: 'CHERRY_PICK_HEAD' as const } : {}),
+          },
+          runner,
+          ctx,
+        );
+        // Committing the last pick ends the operation, and git then refuses to continue it.
+        const hasMore =
+          committed.exitCode === 0 && (await detectInProgressOperation(repo.gitDir))?.kind === kind;
+        return await report(
+          hasMore ? await runStep('--continue') : committed,
+          pending,
+          'continued',
+        );
       }
 
       const recovery = await captureBeforeDiscard(
@@ -446,10 +480,13 @@ async function runCommitReplayOperation(
       mode: 'start',
       includeTracked: false,
       incomingPaths: await listReplayPaths(repo.root, sources, input.mainline, runner, ctx),
+      incomingTrees: await listReplayTrees(kind, repo.root, sources, input, runner, ctx),
       runner,
       ctx,
     });
     const noCommit = input.noCommit ?? false;
+    // A sequence records the cleanup it starts with, so its later continue and skip steps use this one too.
+    const configOverrides = await readCleanupOverride(repo.root, ['strip'], runner, ctx);
 
     const abortPartialReplay = async (): Promise<void> => {
       /**
@@ -505,11 +542,17 @@ async function runCommitReplayOperation(
 
         const res = await runner.exec(
           args,
-          { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+          {
+            cwd: repo.root,
+            isWrite: true,
+            allowNonZeroExit: [1, 128],
+            blockingHooks: COMMIT_HOOKS,
+            configOverrides,
+          },
           ctx,
         );
 
-        if (res.exitCode !== 0 && isSigningFailureStderr(res.stderr)) {
+        if (isSigningFailure(res)) {
           throw signingFailedError(kind, res.stderr);
         }
 

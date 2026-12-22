@@ -10,6 +10,7 @@ import type { Context } from '@cyanheads/mcp-ts-core';
 import { configurationError, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getServerConfig } from '@/config/server-config.js';
 import { type GitRunner, redactCredentials } from './git-runner.js';
+import type { GitRunResult } from './types.js';
 
 /** Signing behavior selected from `GIT_SIGN_COMMITS`. */
 type SigningMode = 'config' | 'force-with-fallback' | 'disabled';
@@ -82,7 +83,9 @@ export function isSigningFailureStderr(stderr: string): boolean {
     lower.includes("couldn't load public key") ||
     lower.includes('sign_and_send_pubkey') ||
     lower.includes('gpg.ssh.defaultkeycommand') ||
-    lower.includes('error: failed to sign')
+    lower.includes('error: failed to sign') ||
+    // git adds this line to whatever the signing program printed.
+    lower.includes('unable to sign the tag')
   ) {
     return true;
   }
@@ -102,6 +105,11 @@ export function isSigningFailureStderr(stderr: string): boolean {
   return false;
 }
 
+/** Whether a failed step failed to sign. One a hook failed did not, whatever the hook printed. */
+export function isSigningFailure(res: GitRunResult): boolean {
+  return res.exitCode !== 0 && res.hookTrace === undefined && isSigningFailureStderr(res.stderr);
+}
+
 /**
  * Builds the `signing_failed` error a commit- or tag-creating step throws from
  * inside a `runWithSigningFallback` `run` callback, which recognizes it by
@@ -119,6 +127,8 @@ export function signingFailedError(command: string, rawStderr: string): McpError
 /** Checks whether an error thrown during a git operation is a signing failure. */
 function isSigningError(error: unknown): { matched: boolean; stderr: string } {
   if (error instanceof McpError) {
+    // Its message carries the hook's output, which can print a signing error of its own.
+    if (error.data?.reason === 'hook_rejected') return { matched: false, stderr: '' };
     const stderr = typeof error.data?.stderr === 'string' ? error.data.stderr : error.message;
     if (error.data?.reason === 'signing_failed' || isSigningFailureStderr(stderr)) {
       return { matched: true, stderr };

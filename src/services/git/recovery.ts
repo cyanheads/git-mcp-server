@@ -3,7 +3,9 @@
  * operations, captures tracked working-tree changes (including conflict
  * markers/resolutions), index state, at-risk untracked/ignored files, or
  * replaced refs, and pins them under `refs/git-mcp-server/recovery/`. Any
- * capture failure throws `capture_failed` before the destructive command runs.
+ * capture failure throws `capture_failed` before the destructive command runs,
+ * and a nested repository in its way, which no capture can hold, throws
+ * `nested_repository`.
  * @module services/git/recovery
  */
 
@@ -12,7 +14,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { internalError, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { type GitRunner, redactCredentials } from './git-runner.js';
+import { type GitRunner, LITERAL_PATHSPECS, redactCredentials } from './git-runner.js';
+import {
+  findEndangeredRepositories,
+  inspectPathDirectories,
+  nestedRepositoryError,
+} from './nested-repositories.js';
 import { RECOVERY_REF_PREFIX } from './parsers/refs.js';
 import type { RecoveryEntry, RecoveryKind } from './types.js';
 
@@ -58,68 +65,48 @@ function wrapCaptureError(step: string, error: unknown): McpError {
 }
 
 /**
- * Lists the directories that incoming paths pass through which exist on disk
- * as a file or symlink. Git replaces such a file to create the directory, so
- * it is probed like an incoming path; a real directory is not, which keeps a
- * large untracked tree (such as `node_modules/`) out of the probe.
+ * Probes incoming paths with chunked `git ls-files -o -k -z -- <chunk>` (never
+ * `--directory`) for the untracked and ignored `files` an incoming git
+ * operation would overwrite, and the nested `repositories` it would delete or
+ * overwrite files in. A file standing where an incoming directory goes is probed too,
+ * since git replaces it; a real directory is not, which keeps a large
+ * untracked tree (such as `node_modules/`) out of the probe.
  */
-async function findFilesBlockingDirectories(
-  root: string,
-  incomingPaths: readonly string[],
-): Promise<string[]> {
-  const ancestors = new Set<string>();
-  for (const incoming of incomingPaths) {
-    const segments = incoming.split('/');
-    for (let depth = 1; depth < segments.length; depth += 1) {
-      ancestors.add(segments.slice(0, depth).join('/'));
-    }
-  }
+async function probeAtRiskPaths(
+  options: CaptureFilesOptions,
+): Promise<{ files: string[]; repositories: string[] }> {
+  const { root, runner, ctx } = options;
+  const incomingPaths = [...new Set(options.incomingPaths?.filter((p) => p.length > 0))];
+  if (incomingPaths.length === 0) return { files: [], repositories: [] };
+  const directories = await inspectPathDirectories(root, incomingPaths);
 
-  const blocking: string[] = [];
-  for (const dir of ancestors) {
-    try {
-      if (!(await fs.lstat(path.join(root, dir))).isDirectory()) {
-        blocking.push(dir);
-      }
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error;
-    }
-  }
-  return blocking;
-}
-
-/**
- * Probes incoming paths, plus any file standing where an incoming directory
- * goes, with chunked `git ls-files -o -z -- <chunk>` (never `--directory`) to
- * find untracked and ignored files that an incoming git operation would
- * overwrite.
- */
-async function findAtRiskUntrackedPaths(
-  root: string,
-  incomingPaths: readonly string[],
-  runner: GitRunner,
-  ctx?: Context,
-): Promise<string[]> {
-  const uniqueIncoming = [...new Set(incomingPaths.filter((p) => p.length > 0))];
-  if (uniqueIncoming.length === 0) return [];
-  const probes = [...uniqueIncoming, ...(await findFilesBlockingDirectories(root, uniqueIncoming))];
-
-  const atRisk = new Set<string>();
-  for (const chunk of chunkArray(probes, LS_FILES_CHUNK_SIZE)) {
+  const files = new Set<string>();
+  const untrackedRepositories = new Set<string>();
+  for (const chunk of chunkArray([...incomingPaths, ...directories.blocked], LS_FILES_CHUNK_SIZE)) {
     const res = await runner.exec(
-      ['ls-files', '-o', '-z', '--', ...chunk],
-      { cwd: root, isWrite: false },
+      // `-k` adds what `-o` leaves out: a nested repository at a path the index holds as a file.
+      ['ls-files', '-o', '-k', '-z', '--', ...chunk],
+      { cwd: root, isWrite: false, env: LITERAL_PATHSPECS },
       ctx,
     );
     for (const token of res.stdout.split('\0')) {
-      if (token.length > 0) {
-        atRisk.add(token);
-      }
+      // Git lists a nested repository as one entry ending in a slash, never its files.
+      if (token.endsWith('/')) untrackedRepositories.add(token.slice(0, -1));
+      else if (token.length > 0) files.add(token);
     }
   }
 
-  return [...atRisk];
+  const repositories = await findEndangeredRepositories({
+    root,
+    runner,
+    incomingPaths,
+    incomingTrees: options.incomingTrees,
+    blocked: directories.blocked,
+    onIncomingPaths: directories.repositories,
+    untracked: [...untrackedRepositories],
+    ...(ctx !== undefined ? { ctx } : {}),
+  });
+  return { files: [...files], repositories };
 }
 
 /** Runs `git commit-tree`, retrying with fallback recovery identity if git has no user configured. */
@@ -195,8 +182,15 @@ export interface CaptureFilesOptions {
   gitDir: string;
   /** Whether to stage tracked working-tree modifications (`git add -u`). */
   includeTracked: boolean;
-  /** Incoming paths to probe via `findAtRiskUntrackedPaths` for untracked/ignored collisions. */
+  /** Paths the operation writes or deletes, probed for untracked and ignored files and nested repositories in the way. */
   incomingPaths?: readonly string[];
+  /**
+   * The commits or trees the operation writes files from. Git keeps a directory
+   * one of them records as a submodule, or that none of them holds a file at,
+   * so a nested repository there is safe. Omit when it writes from the index:
+   * every incoming path then counts as written.
+   */
+  incomingTrees?: readonly string[];
   mode: string;
   root: string;
   runner: GitRunner;
@@ -209,28 +203,29 @@ export interface CaptureFilesOptions {
  * `refs/git-mcp-server/recovery/`.
  *
  * Returns `null` only when `includeTracked` is false and no at-risk untracked
- * paths exist to capture. Throws `capture_failed` on any failure.
+ * paths exist to capture. Throws `nested_repository`, before capturing, when
+ * the operation would delete or overwrite files in a nested repository, and
+ * `capture_failed` on any failure.
  */
 export async function captureWorkingTreeAndPaths(
   options: CaptureFilesOptions,
 ): Promise<RecoveryEntry | null> {
   const { root, gitDir, tool, mode, includeTracked, runner, ctx } = options;
 
-  let currentStep = 'probe-at-risk-paths';
+  const atRisk = await probeAtRiskPaths(options).catch((error: unknown) => {
+    throw wrapCaptureError('probe-at-risk-paths', error);
+  });
+  if (atRisk.repositories.length > 0) throw nestedRepositoryError(tool, atRisk.repositories);
+  const untrackedToCapture = [
+    ...new Set([...atRisk.files, ...(options.explicitUntrackedPaths ?? [])]),
+  ];
+  if (!includeTracked && untrackedToCapture.length === 0) {
+    return null;
+  }
+
+  // Determine whether HEAD exists (unborn repository check).
+  let currentStep = 'resolve-head';
   try {
-    const probedAtRisk = options.incomingPaths
-      ? await findAtRiskUntrackedPaths(root, options.incomingPaths, runner, ctx)
-      : [];
-    const untrackedToCapture = [
-      ...new Set([...probedAtRisk, ...(options.explicitUntrackedPaths ?? [])]),
-    ];
-
-    if (!includeTracked && untrackedToCapture.length === 0) {
-      return null;
-    }
-
-    // Determine whether HEAD exists (unborn repository check).
-    currentStep = 'resolve-head';
     const headRes = await runner.exec(
       ['rev-parse', '--verify', '--quiet', 'HEAD'],
       { cwd: root, isWrite: false, allowNonZeroExit: [1, 128] },
@@ -243,7 +238,7 @@ export async function captureWorkingTreeAndPaths(
     const tmpIndexPath = path.join(gitDir, `git-mcp-recovery-index-${randomUUID()}`);
     const realIndexPath = path.join(gitDir, 'index');
     // Literal pathspecs: every path below is a file name, never a glob or magic.
-    const tmpEnv = { GIT_INDEX_FILE: tmpIndexPath, GIT_LITERAL_PATHSPECS: '1' };
+    const tmpEnv = { GIT_INDEX_FILE: tmpIndexPath, ...LITERAL_PATHSPECS };
     const copyRealIndex = async (): Promise<void> => {
       try {
         await fs.copyFile(realIndexPath, tmpIndexPath);

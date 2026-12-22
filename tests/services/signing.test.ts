@@ -518,6 +518,138 @@ describe('SSH signing matrix across all commit/tag-creating operations', () => {
     });
   });
 
+  describe('continuing after a conflict', () => {
+    const continueRebase = (repo: TempGitRepo) =>
+      rebaseOperation(toResolvedRepo(repo), { mode: 'continue' }, createMockContext());
+
+    /** Leaves a rebase of `topic` onto `main` stopped on a conflict, resolved and staged. */
+    async function stopRebase(repo: TempGitRepo, rebaseArgs?: readonly string[]): Promise<void> {
+      await repo.commitFile('c.txt', 'base\n', 'feat: base');
+      repo.git(['checkout', '-b', 'topic']);
+      await repo.commitFile('c.txt', 'topic\n', 'feat: topic');
+      repo.git(['checkout', 'main']);
+      await repo.commitFile('c.txt', 'main\n', 'feat: main');
+      repo.git(['checkout', 'topic']);
+      if (rebaseArgs !== undefined) {
+        expect(() => repo.git(['rebase', ...rebaseArgs, 'main'])).toThrow();
+      } else {
+        await rebaseOperation(toResolvedRepo(repo), { upstream: 'main' }, createMockContext());
+      }
+      await repo.writeFile('c.txt', 'resolved\n');
+      repo.git(['add', 'c.txt']);
+    }
+
+    it('signs a rebase continue as the rebase was started, with the key it was given', async () => {
+      const repo = await makeRepo();
+      configureSshSigning(repo, sshKeyPath, { commitSign: true, tagSign: false });
+      await stopRebase(repo);
+      expect(await continueRebase(repo)).toMatchObject({ result: 'continued', signed: true });
+      expect(hasCommitGpgSig(repo, 'HEAD')).toBe(true);
+
+      // Started by hand with a key id of its own, over a configured key that cannot sign.
+      const keyed = await makeRepo();
+      configureSshSigning(keyed, brokenKeyPath, { commitSign: false, tagSign: false });
+      await stopRebase(keyed, [`-S${sshKeyPath}`]);
+      await continueRebase(keyed);
+      expect(hasCommitGpgSig(keyed, 'HEAD')).toBe(true);
+    });
+
+    it('leaves a rebase continue unsigned under GIT_SIGN_COMMITS=false', async () => {
+      vi.stubEnv('GIT_SIGN_COMMITS', 'false');
+      resetServerConfig();
+      const repo = await makeRepo();
+      configureSshSigning(repo, brokenKeyPath, { commitSign: true, tagSign: false });
+      await stopRebase(repo);
+      expect(await continueRebase(repo)).toMatchObject({ result: 'continued', signed: false });
+    });
+
+    it('keeps the resolution and the rebase when a continue cannot sign, then finishes it', async () => {
+      const repo = await makeRepo();
+      configureSshSigning(repo, sshKeyPath, { commitSign: true, tagSign: false });
+      await stopRebase(repo);
+      const head = repo.git(['rev-parse', 'HEAD']);
+      repo.git(['config', 'user.signingkey', brokenKeyPath]);
+      await expect(continueRebase(repo)).rejects.toMatchObject({
+        data: { reason: 'signing_failed' },
+      });
+      expect(repo.git(['rev-parse', 'HEAD'])).toBe(head);
+      expect(repo.git(['diff', '--cached', '--name-only']).trim()).toBe('c.txt');
+
+      repo.git(['config', 'user.signingkey', sshKeyPath]);
+      expect(await continueRebase(repo)).toMatchObject({ result: 'continued', signed: true });
+    });
+  });
+
+  /** ssh-keygen then names only the key file and the passphrase, so the key's path must not say "ssh". */
+  describe('a key locked with a passphrase', () => {
+    let lockedKeyPath = '';
+
+    beforeEach(async () => {
+      const tmp = await createTempDir('git-mcp-locked-');
+      cleanups.push(tmp.cleanup);
+      lockedKeyPath = path.join(tmp.dir, 'id');
+      execFileSync('ssh-keygen', ['-t', 'ed25519', '-N', 'secret', '-f', lockedKeyPath], {
+        stdio: 'pipe',
+      });
+    });
+
+    it('fails git_tag with signing_failed, and falls back unsigned with GIT_SIGN_COMMITS=true', async () => {
+      const repo = await makeRepo();
+      await repo.commitFile('a.txt', 'a\n', 'feat: a');
+      configureSshSigning(repo, lockedKeyPath, { commitSign: false, tagSign: true });
+      const createTag = () =>
+        manageTag(
+          toResolvedRepo(repo),
+          { mode: 'create', name: 'v1', message: 'v1' },
+          createMockContext(),
+        );
+      await expect(createTag()).rejects.toMatchObject({ data: { reason: 'signing_failed' } });
+
+      vi.stubEnv('GIT_SIGN_COMMITS', 'true');
+      resetServerConfig();
+      expect(await createTag()).toMatchObject({
+        signingWarning: expect.stringContaining('unsigned'),
+        tag: { signed: false },
+      });
+      expect(hasTagSshSig(repo, 'v1')).toBe(false);
+    });
+
+    it.each(['continue', 'skip'] as const)(
+      'fails a cherry-pick and rebase %s with signing_failed',
+      async (mode) => {
+        const repo = await makeRepo();
+        await repo.commitFile('c.txt', 'base\n', 'feat: base');
+        repo.git(['checkout', '-b', 'topic']);
+        await repo.commitFile('c.txt', 'topic\n', 'feat: topic');
+        await repo.commitFile('d.txt', 'd\n', 'feat: d');
+        repo.git(['checkout', 'main']);
+        await repo.commitFile('c.txt', 'main\n', 'feat: main');
+        configureSshSigning(repo, lockedKeyPath, { commitSign: true, tagSign: false });
+        const resolved = toResolvedRepo(repo);
+        const ctx = createMockContext();
+        const settle = async () => {
+          if (mode === 'skip') return;
+          await repo.writeFile('c.txt', 'resolved\n');
+          repo.git(['add', 'c.txt']);
+        };
+
+        await cherryPickOperation(resolved, { commits: ['main..topic'] }, ctx);
+        await settle();
+        await expect(cherryPickOperation(resolved, { mode }, ctx)).rejects.toMatchObject({
+          data: { reason: 'signing_failed' },
+        });
+        await cherryPickOperation(resolved, { mode: 'abort' }, ctx);
+
+        repo.git(['checkout', 'topic']);
+        await rebaseOperation(resolved, { upstream: 'main' }, ctx);
+        await settle();
+        await expect(rebaseOperation(resolved, { mode }, ctx)).rejects.toMatchObject({
+          data: { reason: 'signing_failed' },
+        });
+      },
+    );
+  });
+
   describe('signature read-back', () => {
     it('reads up to 100 commits per git process and reports signed only when every commit carries a signature', async () => {
       initServerConfig({});

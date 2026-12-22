@@ -186,6 +186,14 @@ export const gitRevertTool = tool('git_revert', {
       thrownBy: 'service',
     },
     {
+      reason: 'nested_repository',
+      code: JsonRpcErrorCode.Conflict,
+      when: 'Starting, skipping, or aborting would delete or overwrite files in a nested repository (data.paths), which a recovery capture cannot hold; a refused skip or abort leaves the revert in progress.',
+      recovery:
+        'Move the nested repositories in data.paths outside this working tree, or delete them if they are not needed, then retry.',
+      thrownBy: 'service',
+    },
+    {
       reason: 'capture_failed',
       code: JsonRpcErrorCode.InternalError,
       when: 'Capturing at-risk files, or the work an abort or skip discards, failed before mutating.',
@@ -266,6 +274,14 @@ export const gitRevertTool = tool('git_revert', {
       when: 'Git config required commit signing and signing failed.',
       recovery:
         'Fix the signing setup available to the server process (user.signingKey, gpg/ssh agent), set GIT_SIGN_COMMITS=true to fall back to unsigned, or GIT_SIGN_COMMITS=false to disable signing.',
+      thrownBy: 'service',
+    },
+    {
+      reason: 'hook_rejected',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'A git hook stopped the revert as it committed (data.hook, with its output in data.hookOutput). The message says what is staged and whether the revert is still in progress; data.created lists the commits made before it. Or a reference-transaction hook refused to abort; the message says what state it left.',
+      recovery:
+        "Fix what data.hookOutput reports. Call git_revert { mode: 'abort' } if git_status shows a revert in progress, or git_reset { mode: 'merge' } if it only shows staged changes, then revert again.",
       thrownBy: 'service',
     },
   ],

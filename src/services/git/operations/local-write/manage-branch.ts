@@ -13,7 +13,8 @@ import {
   withRepoWriteLock,
 } from '../../git-runner.js';
 import { captureRef } from '../../recovery.js';
-import type { GitRunResult, RecoveryEntry, ResolvedRepo } from '../../types.js';
+import type { GitRunOptions, GitRunResult, RecoveryEntry, ResolvedRepo } from '../../types.js';
+import { failedHookOf, hookRejectedError } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { readCurrentBranch, requireRefSha, resolveRefSha } from '../ref-resolution.js';
 
@@ -35,6 +36,13 @@ export interface ManageBranchResult {
   recovery?: RecoveryEntry[];
   renamedFrom?: string;
 }
+
+/** How every `git branch` here runs: its failures are classified, and a hook can refuse the ref update. */
+const BRANCH_WRITE = {
+  isWrite: true,
+  allowNonZeroExit: [1, 128],
+  blockingHooks: ['reference-transaction'],
+} as const satisfies GitRunOptions;
 
 /**
  * Maps a failed `git branch` to its declared reason, falling back to
@@ -67,6 +75,34 @@ function branchFailure(res: GitRunResult, branch: string): McpError {
     command: 'branch',
     exitCode: res.exitCode,
     refExists: { reason: 'branch_exists', branch },
+  });
+}
+
+/**
+ * Throws for a failed `git branch`: `hook_rejected` with where `branches` point
+ * now when a hook refused the update, else the declared reason for `branches[0]`.
+ */
+async function assertBranchUpdated(
+  root: string,
+  res: GitRunResult,
+  branches: readonly [string, ...string[]],
+  ctx: Context,
+): Promise<void> {
+  if (res.exitCode === 0) return;
+  const failedHook = failedHookOf(res);
+  if (failedHook === undefined) throw branchFailure(res, branches[0]);
+  const state = await Promise.all(
+    branches.map(async (branch) => {
+      const sha = await resolveRefSha(root, `refs/heads/${branch}`, ctx);
+      return sha === null
+        ? `Branch "${branch}" does not exist.`
+        : `Branch "${branch}" is at ${sha}.`;
+    }),
+  );
+  throw hookRejectedError(res, failedHook, {
+    command: 'branch',
+    state: state.join(' '),
+    hint: 'Fix what data.hookOutput reports, then call git_branch again with the same input.',
   });
 }
 
@@ -141,15 +177,11 @@ export async function manageBranch(
 
       const args: string[] = ['branch'];
       if (force) args.push('--force');
-      args.push('--end-of-options', name);
-      if (input.startPoint !== undefined) args.push(input.startPoint);
+      // Without a start point git resolves the current branch by its bare name, which fails when a tag shares it.
+      args.push('--end-of-options', name, startPoint);
 
-      const res = await runner.exec(
-        args,
-        { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
-        ctx,
-      );
-      if (res.exitCode !== 0) throw branchFailure(res, name);
+      const res = await runner.exec(args, { cwd: repo.root, ...BRANCH_WRITE }, ctx);
+      await assertBranchUpdated(repo.root, res, [name], ctx);
 
       return {
         mode: 'create',
@@ -187,10 +219,10 @@ export async function manageBranch(
 
       const res = await runner.exec(
         ['branch', force ? '-D' : '-d', '--end-of-options', name],
-        { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+        { cwd: repo.root, ...BRANCH_WRITE },
         ctx,
       );
-      if (res.exitCode !== 0) throw branchFailure(res, name);
+      await assertBranchUpdated(repo.root, res, [name], ctx);
 
       return {
         mode: 'delete',
@@ -248,10 +280,10 @@ export async function manageBranch(
 
     const res = await runner.exec(
       ['branch', force ? '-M' : '-m', '--end-of-options', sourceName, newName],
-      { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+      { cwd: repo.root, ...BRANCH_WRITE },
       ctx,
     );
-    if (res.exitCode !== 0) throw branchFailure(res, newName);
+    await assertBranchUpdated(repo.root, res, [newName, sourceName], ctx);
 
     return {
       mode: 'rename',

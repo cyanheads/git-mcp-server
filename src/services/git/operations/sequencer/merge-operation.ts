@@ -8,12 +8,7 @@
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { configurationError, conflict, validationError } from '@cyanheads/mcp-ts-core/errors';
-import {
-  classifyGitStderr,
-  getGitRunner,
-  redactCredentials,
-  withRepoWriteLock,
-} from '../../git-runner.js';
+import { classifyGitStderr, getGitRunner, withRepoWriteLock } from '../../git-runner.js';
 import { parseMergeTreeOutput } from '../../parsers/merge-tree.js';
 import { detectInProgressOperation } from '../../parsers/status.js';
 import { captureWorkingTreeAndPaths } from '../../recovery.js';
@@ -24,9 +19,20 @@ import {
   runWithSigningFallback,
   signingFailedError,
 } from '../../signing.js';
-import type { ConflictKind, DiffFileStat, RecoveryEntry, ResolvedRepo } from '../../types.js';
-import { normalizeCommitMessage, withPrivateTempMessageFile } from '../commit-message.js';
+import type {
+  ConflictKind,
+  DiffFileStat,
+  GitRunResult,
+  RecoveryEntry,
+  ResolvedRepo,
+} from '../../types.js';
+import {
+  normalizeCommitMessage,
+  readCleanupOverride,
+  withPrivateTempMessageFile,
+} from '../commit-message.js';
 import { readDiffFileStats } from '../diff-file-stats.js';
+import { failedHookOf, unnamedCommitHookError } from '../hook-failure.js';
 import { assertMultiModeFields } from '../multi-mode-fields.js';
 import { buildSequencerSuggestions, type NextToolSuggestion } from '../next-tool-suggestions.js';
 import { listDiffPaths, listTreePaths } from '../path-listing.js';
@@ -39,6 +45,8 @@ import {
   buildStandaloneConflictSuggestions,
   requireOperationInProgress,
 } from './operation-state.js';
+import { commitFromMergeMessage } from './pending-commit.js';
+import { mergeStoppedByHookError } from './stopped-by-hook.js';
 
 /**
  * Reads per-file stats for a `git diff` comparison (`diffArgs`). Empty when
@@ -53,6 +61,33 @@ async function readMergedFiles(
     emptyOnFailure: true,
   });
   return files;
+}
+
+/** Resolves the commit a merge of `ref` brings in, or throws `ref_not_found`. */
+function requireMergeTarget(root: string, ref: string, ctx: Context): Promise<string> {
+  return requireRefSha(
+    root,
+    `${ref}^{commit}`,
+    ctx,
+    `Merge target "${ref}" could not be resolved.`,
+    {
+      reason: 'ref_not_found',
+      ref,
+    },
+  );
+}
+
+/**
+ * Says a fast-forward left the caller's message unused, and how to record a
+ * merge commit instead. The reset names `keep`: the default `mixed` would leave
+ * the merged files behind as local changes that block the second merge. A branch
+ * that had no commits has nothing to reset to or merge with.
+ */
+function describeUnusedMessage(hadCommits: boolean): string {
+  const unused = 'Fast-forwarded, so no merge commit was created and message was not used.';
+  return hadCommits
+    ? `${unused} To record a merge commit, call git_reset { mode: "keep", target: previousHead }, then merge again with fastForward: "never".`
+    : unused;
 }
 
 export type MergeMode = 'start' | 'continue' | 'abort';
@@ -83,6 +118,8 @@ export interface MergeOperationResult {
   head: string;
   mergeCommit?: string;
   nextToolSuggestions: NextToolSuggestion[];
+  /** Set when `message` was given and no merge commit holds it. */
+  notice?: string;
   previousHead: string;
   recovery?: RecoveryEntry[];
   result:
@@ -160,13 +197,7 @@ export async function mergeOperation(
     }
 
     const ref = input.ref ?? '';
-    const refSha = await requireRefSha(
-      repo.root,
-      `${ref}^{commit}`,
-      ctx,
-      `Merge target "${ref}" could not be resolved.`,
-      { reason: 'ref_not_found', ref },
-    );
+    const refSha = await requireMergeTarget(repo.root, ref, ctx);
 
     if (input.fastForward === 'only' && refSha !== previousHead) {
       const headIsAncestor = await runner.exec(
@@ -236,40 +267,49 @@ export async function mergeOperation(
   return await withRepoWriteLock(repo.root, async () => {
     const previousHead = (await getHeadSha(repo.root, ctx)) ?? '';
 
+    /** Throws `hook_rejected` when a `reference-transaction` hook refused the merge's ref update. */
+    const assertMergeNotStopped = async (
+      res: GitRunResult,
+      captures?: readonly RecoveryEntry[],
+    ): Promise<void> => {
+      const failedHook = failedHookOf(res);
+      if (failedHook === undefined) return;
+      throw mergeStoppedByHookError(
+        { res, failedHook, after: await getRepositoryStatus(repo, ctx), captures, previousHead },
+        'call git_merge again with the same input',
+      );
+    };
+
     if (mode === 'continue') {
       await requireOperationInProgress(repo.gitDir, 'merge', 'continue');
       await assertConflictsResolved(repo, 'merge', ctx);
 
-      /**
-       * `git merge --continue` accepts no signing flags, so run `git commit`
-       * directly. It runs the runner's no-op `GIT_EDITOR` like `--continue`
-       * does, so the edit-mode cleanup strips the commented `# Conflicts:` list
-       * from `MERGE_MSG`; `--no-edit` would commit it verbatim.
-       */
+      // `git merge --continue` accepts no signing flags and drops the message's comment lines, so run `git commit` directly.
       const { signingWarning } = await runWithSigningFallback({
         kind: 'commit',
         phase: 'continue',
         allowContinueUnsignedRetry: true,
         ctx,
         run: async (signingFlags) => {
-          const res = await runner.exec(
-            ['commit', ...signingFlags],
-            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1] },
+          const res = await commitFromMergeMessage(
+            repo,
+            {
+              flags: signingFlags,
+              allowNonZeroExit: [1],
+              blockingHooks: ['reference-transaction'],
+            },
+            runner,
             ctx,
           );
+          await assertMergeNotStopped(res);
           if (res.exitCode !== 0) {
-            if (isSigningFailureStderr(res.stderr)) throw signingFailedError('commit', res.stderr);
-            const stderr = redactCredentials(res.stderr.trim());
             /**
              * With MERGE_HEAD set, git commits even an unchanged tree, under
              * MERGE_MSG, so its only other exit 1 is a failed pre-commit or
-             * commit-msg hook, which prints just its own output. The merge
-             * stays in progress.
+             * commit-msg hook, which prints just its own output; a signing
+             * failure exits 128. The merge stays in progress.
              */
-            throw validationError(
-              `git commit was rejected by a hook: ${stderr || '(the hook printed nothing)'}`,
-              { reason: 'hook_rejected', hookOutput: stderr },
-            );
+            throw unnamedCommitHookError(res);
           }
           return res;
         },
@@ -310,13 +350,7 @@ export async function mergeOperation(
     await assertConflictsResolved(repo, 'merge', ctx, 'start');
 
     const ref = input.ref ?? '';
-    const refSha = await requireRefSha(
-      repo.root,
-      `${ref}^{commit}`,
-      ctx,
-      `Merge target "${ref}" could not be resolved.`,
-      { reason: 'ref_not_found', ref },
-    );
+    const refSha = await requireMergeTarget(repo.root, ref, ctx);
 
     // On an unborn branch the merge writes the target's whole tree.
     const incomingPaths =
@@ -330,6 +364,8 @@ export async function mergeOperation(
       mode: 'start',
       includeTracked: false,
       incomingPaths,
+      // The `ours` strategy keeps this branch's files as they are.
+      incomingTrees: input.strategy === 'ours' && previousHead.length > 0 ? [] : [refSha],
       runner,
       ctx,
     });
@@ -345,6 +381,16 @@ export async function mergeOperation(
       rawNormalizedMessage !== undefined && rawNormalizedMessage.trim().length > 0
         ? rawNormalizedMessage
         : undefined;
+
+    // A caller's message is the whole message: no dropped lines, and no shortlog from `merge.log`.
+    const callerMessage = squash ? undefined : normalizedMessage;
+    const messageConfig: Record<string, string> =
+      callerMessage !== undefined
+        ? {
+            'merge.log': 'false',
+            ...(await readCleanupOverride(repo.root, ['strip'], runner, ctx)),
+          }
+        : {};
 
     const abortPartialMerge = async (): Promise<void> => {
       const partialOp = await detectInProgressOperation(repo.gitDir);
@@ -382,11 +428,19 @@ export async function mergeOperation(
 
           const res = await runner.exec(
             args,
-            { cwd: repo.root, isWrite: true, allowNonZeroExit: [1, 128] },
+            {
+              cwd: repo.root,
+              isWrite: true,
+              allowNonZeroExit: [1, 128],
+              blockingHooks: ['reference-transaction'],
+              configOverrides: messageConfig,
+            },
             ctx,
           );
+          await assertMergeNotStopped(res, recovery);
 
-          if (res.exitCode !== 0 && isSigningFailureStderr(res.stderr)) {
+          // Exit 1 is a conflict or a hook, whatever the hook prints.
+          if (res.exitCode === 128 && isSigningFailureStderr(res.stderr)) {
             throw signingFailedError('merge', res.stderr);
           }
           return res;
@@ -394,8 +448,8 @@ export async function mergeOperation(
       });
 
     const { result: mergeRes, signingWarning } =
-      !squash && normalizedMessage !== undefined
-        ? await withPrivateTempMessageFile(normalizedMessage, executeMerge)
+      callerMessage !== undefined
+        ? await withPrivateTempMessageFile(callerMessage, executeMerge)
         : await executeMerge();
 
     const statusAfter = await getRepositoryStatus(repo, ctx);
@@ -427,7 +481,14 @@ export async function mergeOperation(
 
     // A squash never moves HEAD; an already-merged target leaves nothing staged to commit.
     if (squash ? statusAfter.staged.length === 0 : newHead === previousHead) {
-      return { result: 'up-to-date', ...base, nextToolSuggestions: [] };
+      return {
+        result: 'up-to-date',
+        ...base,
+        ...(normalizedMessage !== undefined
+          ? { notice: 'Already up to date, so nothing was merged and message was not used.' }
+          : {}),
+        nextToolSuggestions: [],
+      };
     }
 
     if (squash) {
@@ -457,7 +518,15 @@ export async function mergeOperation(
         : Promise.resolve([]);
 
     if (newHead === refSha) {
-      return { result: 'fast-forward', ...base, files: await readFiles(), nextToolSuggestions: [] };
+      return {
+        result: 'fast-forward',
+        ...base,
+        files: await readFiles(),
+        ...(normalizedMessage !== undefined
+          ? { notice: describeUnusedMessage(previousHead.length > 0) }
+          : {}),
+        nextToolSuggestions: [],
+      };
     }
 
     const [signed, files] = await Promise.all([

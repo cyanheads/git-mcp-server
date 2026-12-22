@@ -12,6 +12,7 @@ import { resolveRepository } from '@/services/git/working-directory.js';
 import { renderCommitLine } from '../format/commits.js';
 import { fenceCodeBlock } from '../format/markdown-safety.js';
 import { renderListSection, spaced } from '../format/sections.js';
+import { cappedIntSchema, clampInputs } from '../schemas/capped-inputs.js';
 import {
   ResolvedRepoEnrichmentSchema,
   resolvedRepoEnrichmentTrailer,
@@ -43,6 +44,9 @@ const BlameLineSchema = z
   })
   .describe('Single attributed source line.');
 
+/** Largest `limit`, in lines. */
+const MAX_LINES = 5000;
+
 const NOT_A_REPO_RECOVERY = isReadOnlyMode()
   ? 'Call git_set_working_dir with an existing repository.'
   : 'Call git_init to create a repository there, or git_set_working_dir with an existing repository.';
@@ -50,7 +54,7 @@ const NOT_A_REPO_RECOVERY = isReadOnlyMode()
 export const gitBlameTool = tool('git_blame', {
   title: 'Git Blame',
   description:
-    'Show line-by-line authorship for a tracked file or line range, returning commit metadata once per commit and honoring blame.ignoreRevsFile from git config. When startLine and endLine are omitted, defaults to the first limit lines (500 by default) and discloses truncation.',
+    'Show line-by-line authorship for a tracked file or line range, returning commit metadata once per commit and honoring blame.ignoreRevsFile from git config. Passing both startLine and endLine returns that whole range; otherwise at most limit lines (500 by default) are returned and truncation is disclosed.',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -67,14 +71,18 @@ export const gitBlameTool = tool('git_blame', {
       .describe('1-based starting line number of the range to inspect.'),
     endLine: positiveIntSchema()
       .optional()
-      .describe('1-based inclusive ending line number of the range to inspect.'),
+      .describe(
+        '1-based inclusive ending line number of the range to inspect (clamped to the last line if past it).',
+      ),
     revision: optionalNonBlank(safeRefSchema).describe(
       'Commit or ref to blame the file at. Omit to blame the working-tree version.',
     ),
     ignoreWhitespace: z.boolean().default(false).describe('Ignore whitespace changes (-w).'),
-    limit: positiveIntSchema(5000)
+    limit: cappedIntSchema(1, MAX_LINES)
       .default(500)
-      .describe('Maximum lines returned when no startLine/endLine range is specified (1–5000).'),
+      .describe(
+        `Maximum lines returned, counted from startLine (or line 1), unless both startLine and endLine are passed (1–${MAX_LINES}).`,
+      ),
   }),
   output: z.object({
     commits: z
@@ -90,13 +98,13 @@ export const gitBlameTool = tool('git_blame', {
   }),
   enrichment: {
     resolvedRepo: ResolvedRepoEnrichmentSchema.optional(),
-    truncated: z
-      .boolean()
-      .optional()
-      .describe('True when the file exceeded limit and no explicit range was passed.'),
+    truncated: z.boolean().optional().describe('True when limit cut the requested lines short.'),
     shown: z.number().optional().describe('Number of lines returned when truncated.'),
     cap: z.number().optional().describe('The limit applied when truncated.'),
-    notice: z.string().optional().describe('Truncation or empty-file notice.'),
+    notice: z
+      .string()
+      .optional()
+      .describe('Truncation or empty-file notice, and a limit reduced to its maximum.'),
   },
   enrichmentTrailer: {
     resolvedRepo: resolvedRepoEnrichmentTrailer,
@@ -183,7 +191,7 @@ export const gitBlameTool = tool('git_blame', {
     {
       reason: 'line_range_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'The requested range lies outside the file or startLine > endLine (data.lineCount).',
+      when: 'startLine is past the last line or exceeds endLine, or a range was passed for an empty file (data.lineCount).',
       recovery: "Use a range within the file's data.lineCount lines.",
       thrownBy: 'service',
     },
@@ -192,7 +200,7 @@ export const gitBlameTool = tool('git_blame', {
       code: JsonRpcErrorCode.ValidationError,
       when: 'The file, or git blame output for the requested range, exceeded the server output buffer (data.maxBufferBytes).',
       recovery:
-        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine range, or without a range a smaller limit.',
+        'A file larger than data.maxBufferBytes (data.sizeBytes is set, or data.subcommand is "cat-file") cannot be blamed at any line range until the operator raises GIT_MAX_BUFFER_SIZE_MB. When data.subcommand is "blame", only the blame output overflowed: pass a narrower startLine/endLine pair, or a smaller limit when either is omitted.',
       thrownBy: 'service',
     },
   ],
@@ -201,6 +209,7 @@ export const gitBlameTool = tool('git_blame', {
     const repo = await resolveRepository(ctx, input.path);
     ctx.enrich({ resolvedRepo: { root: repo.root, source: repo.source } });
 
+    const { values, joinNotice } = clampInputs(ctx, 'git_blame', input, { limit: MAX_LINES });
     const res = await blameFile(
       repo,
       {
@@ -209,19 +218,34 @@ export const gitBlameTool = tool('git_blame', {
         ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
         ...(input.revision !== undefined ? { revision: input.revision } : {}),
         ignoreWhitespace: input.ignoreWhitespace,
-        limit: input.limit,
+        limit: values.limit,
       },
       ctx,
     );
 
-    if (res.truncated && res.cap !== undefined) {
+    if (res.truncation !== undefined) {
+      const { cap, requestedEnd } = res.truncation;
+      const { start, end } = res.blame.range;
+      const nextLine = end + 1;
+      const shownRange = `File has ${res.lineCount} lines; showing ${start}–${end}`;
       ctx.enrich.truncated({
         shown: res.blame.lines.length,
-        cap: res.cap,
-        guidance: `File has ${res.lineCount} lines; showing 1–${res.blame.range.end}. Pass startLine and endLine to inspect further lines.`,
+        cap,
+        // A startLine/endLine pair ignores limit, so an endLine call continues with a pair no longer than limit.
+        guidance: joinNotice(
+          input.endLine === undefined
+            ? `${shownRange}. Pass startLine: ${nextLine} to continue.`
+            : `${shownRange} of the requested 1–${requestedEnd}. Pass startLine: ${nextLine} and endLine: ${Math.min(end + cap, requestedEnd)} to continue.`,
+        ),
       });
-    } else if (res.lineCount === 0) {
-      ctx.enrich.notice('File is empty (0 lines).');
+    } else {
+      const notice = joinNotice(
+        res.lineCount === 0 ? 'File is empty (0 lines).' : undefined,
+        input.startLine !== undefined && input.endLine !== undefined
+          ? 'it does not apply when both startLine and endLine are passed'
+          : undefined,
+      );
+      if (notice !== undefined) ctx.enrich.notice(notice);
     }
 
     return res.blame;
