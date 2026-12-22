@@ -444,7 +444,7 @@ Requires [Node.js >= 24.0.0](https://nodejs.org/) or [Bun >= 1.4.4](https://bun.
 ### Docker
 
 ```sh
-docker run --rm -p 3010:3010 -v /path/to/repos:/repos -e GIT_BASE_DIR=/repos ghcr.io/cyanheads/git-mcp-server:latest
+docker run --rm -p 127.0.0.1:3010:3010 -v /path/to/repos:/repos -e GIT_BASE_DIR=/repos ghcr.io/cyanheads/git-mcp-server:latest
 ```
 
 The image ships system `git` on `oven/bun:1.4.4-slim`, defaults to HTTP transport, stateless session mode (`MCP_SESSION_MODE=stateless`), and logs to `/var/log/git-mcp-server`. To run over stdio from an MCP client, use `"command": "docker"` with `"args": ["run", "-i", "--rm", "-v", "/path/to/repos:/repos", "-e", "MCP_TRANSPORT_TYPE=stdio", "-e", "GIT_BASE_DIR=/repos", "ghcr.io/cyanheads/git-mcp-server:latest"]`. To build locally, `docker build -t git-mcp-server .`; OpenTelemetry peer dependencies are installed by default — build with `--build-arg OTEL_ENABLED=false` to omit them.
