@@ -4,6 +4,8 @@
  * @module tests/prompts/git-wrapup.test
  */
 
+import { isCompletable, z } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { describe, expect, it } from 'vitest';
 import { gitWrapupPrompt } from '@/mcp-server/prompts/definitions/git-wrapup.prompt.js';
 import { getPromptDefinitions } from '@/mcp-server/prompts/definitions/index.js';
@@ -44,6 +46,54 @@ describe('gitWrapupPrompt', () => {
     expect(text).toContain('`git_wrapup_instructions` with `createTag: false`');
     expect(text).not.toContain('Tag the Release');
     expect(text).not.toContain('git_tag');
+  });
+
+  const promptFor = async (createTag: string): Promise<string> => {
+    const args = gitWrapupPrompt.args?.parse({ createTag }) ?? {};
+    const [message] = await gitWrapupPrompt.generate(args);
+    return message ? messageText(message) : '';
+  };
+
+  it.each(['False', 'FALSE', 'no', 'No', '0', 'off', 'n', 'disabled', ' false '])(
+    'leaves the tag step out for createTag %j',
+    async (createTag) => {
+      const text = await promptFor(createTag);
+      expect(text).toContain('`git_wrapup_instructions` with `createTag: false`');
+      expect(text).not.toContain('Tag the Release');
+    },
+  );
+
+  it.each(['true', 'True', 'yes', '1', 'on', ' TRUE ', '', '   '])(
+    'includes the tag step for createTag %j',
+    async (createTag) => {
+      const text = await promptFor(createTag);
+      expect(text).toContain('7. **Tag the Release**');
+      expect(text).not.toContain('createTag: false');
+    },
+  );
+
+  it.each(['maybe', 'false please', '2', 'nope'])(
+    'rejects createTag %j with a message naming true and false',
+    async (createTag) => {
+      const error = await promptFor(createTag).then(
+        () => undefined,
+        (err: unknown) => err,
+      );
+      expect(error).toBeInstanceOf(McpError);
+      expect(error).toMatchObject({
+        code: JsonRpcErrorCode.ValidationError,
+        message: `createTag ${JSON.stringify(createTag)} is not a yes-or-no value: pass "true" to include the release tag step or "false" to leave it out.`,
+      });
+    },
+  );
+
+  it('still advertises createTag as an optional, completable string', () => {
+    const args = gitWrapupPrompt.args;
+    if (args === undefined) throw new Error('git_wrapup declares no args');
+    const schema = z.toJSONSchema(args);
+    expect(schema).toMatchObject({ properties: { createTag: { type: 'string' } } });
+    expect(schema.required ?? []).not.toContain('createTag');
+    expect(isCompletable(args.shape.createTag.unwrap())).toBe(true);
   });
 
   it('incorporates a custom changelogPath and trims blank changelogPath back to CHANGELOG.md', async () => {

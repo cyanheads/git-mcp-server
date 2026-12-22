@@ -6,9 +6,28 @@
  */
 
 import { completable, prompt, z } from '@cyanheads/mcp-ts-core';
+import { validationError } from '@cyanheads/mcp-ts-core/errors';
 import { safeCodeSpan } from '../../tools/format/markdown-safety.js';
 
 const CREATE_TAG_OPTIONS = ['true', 'false'] as const;
+
+const CreateTagSchema = z.stringbool();
+
+/**
+ * Reads the hand-typed `createTag` argument, defaulting to true when blank.
+ * Parsed here, not in `args`, so the advertised argument stays a plain string.
+ *
+ * @throws {McpError} `ValidationError` when the value reads as neither true nor false.
+ */
+function parseCreateTag(value: string | undefined): boolean {
+  const trimmed = value?.trim();
+  if (!trimmed) return true;
+  const parsed = CreateTagSchema.safeParse(trimmed);
+  if (parsed.success) return parsed.data;
+  throw validationError(
+    `createTag ${JSON.stringify(value)} is not a yes-or-no value: pass "true" to include the release tag step or "false" to leave it out.`,
+  );
+}
 
 export const gitWrapupPrompt = prompt('git_wrapup', {
   title: 'Git Wrap-up',
@@ -33,7 +52,7 @@ export const gitWrapupPrompt = prompt('git_wrapup', {
 
   generate(args) {
     const changelogPath = args.changelogPath?.trim() || 'CHANGELOG.md';
-    const includeTag = args.createTag !== 'false';
+    const includeTag = parseCreateTag(args.createTag);
 
     const wrapupCall = includeTag
       ? '`git_wrapup_instructions`'
