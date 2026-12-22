@@ -45,11 +45,14 @@ Tailor suggestions to what's actually missing or stale — don't recite the full
 - **Real-git tests only — no mocked git CLI.** Every test runs against real temporary repositories on disk (and local bare remotes for remote operations) with an isolated `GIT_CONFIG_GLOBAL` so host git config (`commit.gpgSign`, aliases, `diff.external`, hooks) never leaks into test runs.
 - **Git version floor (`git >= 2.24`).** Startup probes `git --version` and requires `>= 2.24` for `--end-of-options`. Newer features gate per call: `worktree list -z` requires `>= 2.36` (falls back to newline-delimited porcelain on older git), and `git_merge` preview (`merge-tree --write-tree`) requires `>= 2.38` (throws `git_version_unsupported` on older git).
 - **Three-layer argument safety.** Every user-supplied positional value passes (1) Zod schema validation rejecting leading `-` (and leading `+` on branch/tag/remote names), (2) per-subcommand flag allow-lists in `src/services/git/git-runner.ts`, and (3) option delimiters (`--end-of-options` on subcommands that accept it alongside `--`, or `--` alone on pathspec-only commands like `add`, `restore`, `clean`, and `blame`).
-- **Recoverable by construction.** Destructive operations capture at-risk state before mutating and pin non-expiring commits/objects under `refs/git-mcp-server/recovery/`. If capture fails (`capture_failed`), the mutation does not run.
-- **Three operational feature modes:**
+- **Recoverable by construction.** Destructive operations capture at-risk state before mutating and pin non-expiring commits/objects under `refs/git-mcp-server/recovery/`. If capture fails (`capture_failed`), the mutation does not run. A nested repository the operation would delete or overwrite files in cannot be captured, so the call is refused (`nested_repository`).
+- **Results follow inputs, not user config.** The runner restates git's defaults with `-c` (`PINNED_CONFIG`, `READ_CONFIG`, and `COMMAND_CONFIG` in `git-runner.ts`). A config key that changes what a tool reports or writes is pinned there, on only the commands that need it since hooks inherit the pins, or overridden with an explicit flag where a more specific key outranks the pin.
+- **A hook can fail a write.** A new git write that a hook can fail passes `blockingHooks` to the runner and handles `failedHookOf(res)`: read the resulting state, then add a notice if the operation finished, or throw `hookRejectedError` and declare `hook_rejected`.
+- **Four operational feature modes:**
   - `GIT_READ_ONLY=true`: registers only 9 read tools (`git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, `git_changelog_analyze`), wraps `git_wrapup_instructions` and all 20 write tools in `disabledTool()`, and omits the `git_wrapup` prompt. Recovery hints and suggestions must never name disabled tools in read-only mode.
   - `GIT_BASE_DIR_FROM_ROOTS=true` (stdio only): resolves a relative `GIT_BASE_DIR` against the client roots each call sends. `ServerConfig.baseDir` is a union (`fixed` | `client-roots`), so containment goes through the `working-directory.ts` helpers with `ctx`, never through `getServerConfig().baseDir` directly. A call with no `file://` root refuses every path.
   - `GIT_ELICIT_CONFIRMATION=true`: omits `confirmed` from `git_clean` and `git_push` schemas, requires human confirmation via `ctx.requestInput` / `inputRequired.elicit` bound to a single-use `ctx.state` record, and configures `createApp({ sessionMode: { default: 'stateful', require: 'stateful' } })`.
+  - `GIT_CLAMP_LIMITS` (default `true`): an integer input above its maximum is reduced to it with a notice, and the advertised schema carries no `maximum`; `false` rejects the call. A capped input uses `cappedIntSchema` and passes through `clampInputs` (`tools/schemas/capped-inputs.ts`), with the maximum stated in its description.
 - **Flat multi-mode inputs.** Multi-mode tools (`git_list_refs`, `git_stash`, `git_branch`, `git_tag`, `git_remote`, `git_worktree`, and the four sequencer tools) use a flat `z.object` with a `mode` or `kind` enum discriminator and enforce per-arm fields in the handler (`missing_field`, `invalid_combination`) — never a `z.discriminatedUnion` root.
 
 ---
@@ -180,10 +183,11 @@ const RawServerConfigSchema = z.object({
   readOnly: z.stringbool().default(false),
   protectedBranches: z.string().default('main,master,production,prod,develop,dev'),
   elicitConfirmation: z.stringbool().default(false),
+  clampLimits: z.stringbool().default(true),
 });
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`GIT_MAX_COMMAND_TIMEOUT_MS`) not the path (`maxCommandTimeoutMs`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when `initServerConfig()` runs in `setup()`; import-time readers (`isReadOnlyMode()`, `isElicitConfirmationMode()`) parse only their single boolean flag for conditional tool/prompt/schema registration.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`GIT_MAX_COMMAND_TIMEOUT_MS`) not the path (`maxCommandTimeoutMs`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when `initServerConfig()` runs in `setup()`; import-time readers (`isReadOnlyMode()`, `isElicitConfirmationMode()`, `isClampLimitsMode()`) parse only their single boolean flag for conditional tool/prompt/schema registration.
 
 For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 

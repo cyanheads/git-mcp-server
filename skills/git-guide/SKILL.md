@@ -4,7 +4,7 @@ description: Multi-hop workflows, safety gates, and recovery paths for git_* too
 license: Apache-2.0
 metadata:
   author: "cyanheads"
-  version: "1.2"
+  version: "1.2.1"
 ---
 
 ## Scope
@@ -28,10 +28,12 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 - **Stop on unresolved conflicts:** Never call `continue` on a sequencer tool until every path in `conflicts` has been edited to remove markers and staged via `git_add`.
 - **Respect `GIT_READ_ONLY`:** In read-only deployments only nine read tools are registered (`git_wrapup_instructions` and all write tools are disabled); inspect with `git_set_working_dir`, `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_reflog`, `git_list_refs`, and `git_changelog_analyze`.
 
+- **Failing git hooks:** A failed `post-checkout` hook comes back as a success with a notice. After `hook_rejected`, follow the hint before retrying, since files may already have changed.
+
 ## Core chain
 
 1. Orient: `git_status` (branch, changes, stash count, active sequencer operation) and `git_list_refs` (branches, tags, remotes, worktrees).
-2. Inspect: `git_diff` (re-call with specific paths if `truncatedFiles` is non-empty) and `git_log` / `git_show` (use `startLine`/`endLine` to slice large blobs past the byte budget) / `git_blame`.
+2. Inspect: `git_diff` (if `truncatedFiles` is non-empty, follow the call the notice names) and `git_log` / `git_show` (use `startLine`/`endLine` to slice large blobs past the byte budget) / `git_blame`.
 3. Stage & commit: `git_add` (paths or unified-diff hunks) → `git_commit` (returning post-state counts and verified `signed` flag).
 
 ## Workflows
@@ -44,14 +46,16 @@ Local git repositories via the system `git` binary (≥ 2.24); no remote hosting
 
 ### Restoring a recovery capture
 
-Destructive operations (`git_reset`, `git_restore`, sequencer `abort` and `skip`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. List captures with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
+Destructive operations (`git_reset`, `git_restore`, sequencer `abort` and `skip`, `git_branch` delete/force, `git_tag` delete/force, `git_stash` drop/clear, forced `git_worktree` remove, `git_stash` push, or overwrites of at-risk untracked/ignored files) pin a non-expiring capture under `refs/git-mcp-server/recovery/` before mutating. List captures with `git_list_refs` in recovery mode (optionally filtered by tool), then restore by capture kind:
 
 - **Files capture:** `git_restore` targeting the working tree with the capture hash as source (the capture's second parent holds the index tree).
 - **Tip capture:** `git_branch` create from the capture hash, or `git_reset` hard to it.
 - **Tag capture:** `git_tag` create pointing at the capture hash.
 - **Stash capture:** `git_stash` apply using the capture hash.
 
-Note: ignored files inside a force-removed worktree are not captured.
+Note: ignored files inside a removed worktree are not captured, and an ignored nested repository there is deleted with them. Nested repositories are never captured: any other call that would delete or overwrite files in one fails with `nested_repository`, so move the directories in `data.paths` out of the way (or delete them if unneeded) and retry.
+
+A fresh `git_clone` leaves submodules empty and names them in its notice; pass `recurseSubmodules: true` when their files are needed.
 
 ### Declarative interactive rebase
 

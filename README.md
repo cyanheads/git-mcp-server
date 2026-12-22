@@ -116,20 +116,20 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_status` <sub>tool</sub>
 
 - Optional `includeUntracked` (default `true`); lock-free (`GIT_OPTIONAL_LOCKS=0`), never refreshes the index
-- Returns `branch`, `head`, upstream tracking (`upstream`, `ahead`, `behind`, `upstreamGone`), `isClean`, `staged`, `unstaged`, `untracked`, `conflicts`, `stashCount`, `operation` (`merge` / `rebase` / `cherry-pick` / `revert` with step counts), and pre-filled `nextToolSuggestions`
+- Returns `branch`, `head`, upstream tracking (`upstream`, `ahead`, `behind`, `upstreamGone`), `isClean`, `staged`, `unstaged`, `untracked`, `conflicts`, `stashCount`, `operation` (`merge` / `rebase` / `cherry-pick` / `revert` with step counts), and pre-filled `nextToolSuggestions`; a notice names any directory git could not read
 
 ---
 
 ### `git_diff` <sub>tool</sub>
 
-- Compares working tree vs index (default), index vs `HEAD` (`staged: true`), or arbitrary `base` / `head` refs (`mergeBase: true` runs `base...head`, or diffs the working tree / index against `merge-base(base, HEAD)` when `head` is omitted, failing with `no_merge_base` on unrelated histories or an unborn `HEAD`); `detail`: `"files"` or `"patch"` (default); `contextLines` 0–100 (default `3`); `includeUntracked` (default `false`) previews untracked files read-only
+- Compares working tree vs index (default), index vs `HEAD` (`staged: true`), or arbitrary `base` / `head` refs (`mergeBase: true` runs `base...head`, or diffs the working tree / index against `merge-base(base, HEAD)` when `head` is omitted, failing with `no_merge_base` when no merge base is found, history missing from a shallow clone included, or `HEAD` is unborn); `detail`: `"files"` or `"patch"` (default); `contextLines` 0–100 (default `3`); `includeUntracked` (default `false`) previews untracked files read-only, listing nested repositories and unreadable files without their contents
 - `excludeGenerated` (default `true`) omits common lock files from `patch` while keeping them in `files` with `excluded: true`; `maxBytes` (1,024–1,048,576, default `100000`) cuts only on file boundaries and lists omitted paths in `truncatedFiles`
 
 ---
 
 ### `git_log` <sub>tool</sub>
 
-- Accepts `revision` (default `HEAD`, supports ranges), `paths`, `follow` (requires exactly one path), `author`, `grep`, `pickaxe` (`-S`, or `-G` with `pickaxeRegex: true`), `since`, `until` (echoed with git-resolved ISO 8601 UTC `sinceResolved`/`untilResolved` in `appliedFilters`), `noMerges`, `firstParent`, `detail` (`"summary"` | `"stat"` | `"patch"`, default `"summary"`), and `verifySignatures`
+- Accepts `revision` (default `HEAD`, supports ranges), `paths`, `follow` (requires exactly one path), `author`, `grep`, `pickaxe` (`-S`, or `-G` with `pickaxeRegex: true`), `ignoreCase` (ASCII letters in `author`, `grep`, and `pickaxe`), `since`, `until` (echoed with git-resolved ISO 8601 UTC `sinceResolved`/`untilResolved` in `appliedFilters`), `noMerges`, `firstParent`, `detail` (`"summary"` | `"stat"` | `"patch"`, default `"summary"`), and `verifySignatures`
 - Paginates via `cursor` / `nextCursor` with `limit` 1–500 (default `20`); the cursor pins the commits the first page resolved (echoed in `appliedFilters.revision` on cursor pages) so later pages hold still while branches move, and returns an end-of-pagination notice when a cursor is exhausted
 
 ---
@@ -143,8 +143,8 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_blame` <sub>tool</sub>
 
-- Required `filePath`; optional `startLine` / `endLine` (1-based inclusive), `revision`, `ignoreWhitespace`, and `limit` 1–5,000 (default `500` when no range is passed)
-- Returns deduplicated `commits[]`, per-line `lines[]` (`{ line, hash, content }`), and effective `range`, honoring `blame.ignoreRevsFile` and disclosing truncation when the file exceeds `limit`
+- Required `filePath`; optional `startLine` / `endLine` (1-based inclusive), `revision`, `ignoreWhitespace`, and `limit` 1–5,000 (default `500`; applies unless both `startLine` and `endLine` are passed)
+- Returns deduplicated `commits[]`, per-line `lines[]` (`{ line, hash, content }`), and effective `range`, honoring `blame.ignoreRevsFile` and disclosing truncation when `limit` cuts the requested lines short
 
 ---
 
@@ -158,13 +158,13 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_list_refs` <sub>tool</sub>
 
 - `kind`: `"branches"` (default), `"tags"`, `"remotes"`, `"stashes"`, `"recovery"`, or `"worktrees"`; `limit` 1–500 (default `25`) with `cursor` / `nextCursor`
-- Per-kind filters: `branches` (`scope`: `"local"` | `"remote"` | `"all"`, `merged`, `notMerged`, `contains`, `pattern`), `tags` (`pattern`, `contains`, `pointsAt`), `recovery` (`tool`); invalid field combinations fail with `invalid_combination`
+- Per-kind filters: `branches` (`scope`: `"local"` | `"remote"` | `"all"`, `sort`: `"name"` | `"date"`, `merged`, `notMerged`, `contains`, `pattern`), `tags` (`pattern`, `contains`, `pointsAt`), `recovery` (`tool`); invalid field combinations fail with `invalid_combination`
 
 ---
 
 ### `git_add` <sub>tool</sub>
 
-- Pass either `paths` (`["."]` to stage everything) or `patch` (unified diff hunks from `git_diff`), never both; optional `trackedOnly` (`-u`) and `force` (`-f`)
+- Pass either `paths` (`["."]` to stage everything) or `patch` (unified diff hunks from `git_diff`), never both; optional `trackedOnly` (`-u`) and `force` (`-f`); a patch git cannot read is retried with a final newline, then recounted hunk headers, before failing with `patch_malformed`
 - Returns staged entries plus `unstagedRemaining` and `untrackedRemaining` counts
 
 ---
@@ -207,7 +207,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_switch` <sub>tool</sub>
 
 - Required `target`; optional `create` (`--create`), `startPoint`, `detach`, and `track`
-- Never force-switches: conflicting edits fail with `local_changes_conflict`; at-risk untracked/ignored files are captured first; returns `branch`, `head`, `previousBranch`, `created`, `upstream`, `snapshot`, and `recovery`
+- Never force-switches: conflicting edits fail with `local_changes_conflict`, a branch name on several remotes with `ambiguous_branch`; at-risk untracked/ignored files are captured first; returns `branch`, `head`, `previousBranch`, `created`, `upstream`, `snapshot`, and `recovery`
 
 ---
 
@@ -229,13 +229,14 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 - `mode`: `"start"` (default; requires `ref`, optional `preview`, `fastForward`: `"allow"` | `"only"` | `"never"`, `squash`, `message`, `strategy`, `strategyOption`), `"continue"`, or `"abort"`; `squash: true` + `fastForward: "never"` fails with `invalid_combination`, and `squash: true` + `message` pre-fills `git_commit` in `nextToolSuggestions` on `squashed` and `conflicts`
 - `preview: true` checks conflicts without modifying the working tree (`git >= 2.38`, else `git_version_unsupported`), honors `fastForward: "only"` (`not_fast_forward` on diverged histories), and works on bare repositories (omitting `nextToolSuggestions`); conflicts return `result: "conflicts"`, `conflicts[]`, and pre-filled `nextToolSuggestions`
+- A `message` that ends up unused (fast-forward or already up to date) is reported in a `notice`; `continue` keeps message lines that start with `#`
 
 ---
 
 ### `git_rebase` <sub>tool</sub>
 
 - `mode`: `"start"` (default; requires `upstream`, optional `onto`, `plan`, `autosquash`, `rebaseMerges`), `"continue"`, `"skip"`, or `"abort"`
-- Declarative `plan` accepts ordered `{ action: "pick" | "reword" | "squash" | "fixup" | "drop", commit, message? }` entries covering every commit in `upstream...HEAD` (exclusive with `autosquash` and `rebaseMerges`)
+- Declarative `plan` accepts ordered `{ action: "pick" | "reword" | "squash" | "fixup" | "drop", commit, message? }` entries covering every commit in `upstream...HEAD` (exclusive with `autosquash` and `rebaseMerges`); a `squash` without `message` joins the folded messages
 - Pins the pre-rebase tip before starting; returns `result`, `head`, `previousHead`, `rewritten`, `step`, `conflicts`, `signed`, `recovery`, and `nextToolSuggestions`
 
 ---
@@ -263,7 +264,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_fetch` <sub>tool</sub>
 
-- Optional `remote`, `all`, `branch`, `prune`, `tags`, `depth`, and `unshallow`; accepts only configured remote names (add new URLs via `git_remote` first)
+- Optional `remote` (default: the upstream's, else the only configured remote, else `origin`), `all`, `branch`, `prune`, `tags`, `depth`, and `unshallow`; accepts only configured remote names (add new URLs via `git_remote` first)
 - Returns `remotes`, `updated` ref changes, and `branch`; classifies network/auth failures as `auth_failed`, `remote_unreachable`, or `repository_not_found`
 
 ---
@@ -284,8 +285,8 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_clone` <sub>tool</sub>
 
-- Required `url` (validated schemes only — rejects `ext::` and option-like hosts/paths) and `path` (absolute, or relative to `GIT_BASE_DIR`); optional `branch`, `depth`, `singleBranch`, `bare`, `mirror`, and `setWorkingDir` (default `true`)
-- Returns `root`, `branch`, `head`, redacted `remote`, `workingDirSet`, and up to 3 `recentCommits`; pass `depth` for large repositories
+- Required `url` (validated schemes only — rejects `ext::` and option-like hosts/paths) and `path` (absolute, or relative to `GIT_BASE_DIR`); optional `branch`, `depth`, `singleBranch`, `bare`, `mirror`, `recurseSubmodules` (default `false`; not with `bare` or `mirror`), and `setWorkingDir` (default `true`)
+- Returns `root`, `branch`, `head`, redacted `remote`, `workingDirSet`, up to 3 `recentCommits`, and `submodules` with `recurseSubmodules` (a failed one carries its `error`, and the clone is kept); otherwise a notice names the submodules left empty; pass `depth` for large repositories
 
 ---
 
@@ -299,7 +300,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_worktree` <sub>tool</sub>
 
 - Required `mode`: `"add"` (`worktreePath`, optional `branch`, `commitish`, `detach`, `lock`), `"remove"` (`worktreePath`, optional `force`), `"move"` (`worktreePath`, `newPath`), or `"prune"` (`dryRun`)
-- On `remove` with `force: true`, tracked edits and untracked files in that worktree are captured first while ignored files (build output, `node_modules`, local `.env`) are deleted uncaptured; all paths obey `GIT_BASE_DIR`
+- On `remove` with `force: true`, tracked edits and untracked files in that worktree are captured first while ignored files (build output, `node_modules`, local `.env`) are deleted uncaptured; a worktree holding a nested repository that is not ignored is refused (`nested_repository`); all paths obey `GIT_BASE_DIR`
 
 ---
 
@@ -313,7 +314,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 ### `git_changelog_analyze` <sub>tool</sub>
 
 - Required `reviewTypes` (`security`, `features`, `storyline`, `gaps`, `breaking_changes`, `quality`); optional `sinceTag`, `branch`, `maxCommits` 1–1,000 (default `50`), and `maxTags` 1–1,000 (default `25`)
-- Returns `guidance`, recent `commits`, `tags`, `branch`, and `nextToolSuggestions`, disclosing truncation when capped
+- Returns `guidance`, recent `commits` (with `body`, and `breaking: true` for a `!` subject or `BREAKING CHANGE` footer), `tags`, `branch`, and `nextToolSuggestions`, disclosing truncation when capped
 
 ---
 
@@ -326,7 +327,7 @@ All repository-scoped tools accept an optional `path`. When omitted, the server 
 
 ### `git_wrapup` <sub>prompt</sub>
 
-- Optional arguments: `changelogPath` (default `CHANGELOG.md`) and `createTag` (`"true"` | `"false"`, completable, default `"true"`)
+- Optional arguments: `changelogPath` (default `CHANGELOG.md`) and `createTag` (`"true"` | `"false"`, completable, default `"true"`; other yes/no spellings are read, and an unclear value fails)
 - Returns a step-by-step wrap-up message driving `git_wrapup_instructions`, `git_diff`, `git_add`, `git_commit`, `git_status`, and optionally `git_tag`; omitted when `GIT_READ_ONLY=true`
 
 ## Features
@@ -337,7 +338,7 @@ Git-specific:
 
 - **Three-layer argument safety** — schema validation rejects leading `-` (and leading `+` on branch, tag, and remote names) and unsafe URL schemes; per-subcommand flag allow-lists block dangerous flags (`--upload-pack`, `--config`, `--exec`, `--output`); `--end-of-options` and `--` isolate positional values
 - **`GIT_BASE_DIR` containment** — resolves symlinks and Windows junctions with `realpath` before handing any repository, worktree, clone destination, local remote URL, or file path to `git`, throwing `outside_base_dir` on escapes; opt in to `GIT_BASE_DIR_FROM_ROOTS` to take the directories from the client's MCP roots
-- **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs
+- **Pinned recovery captures** — destructive operations capture tracked edits, conflict resolutions, at-risk untracked/ignored files, displaced branch tips, tag objects, and dropped stashes under non-expiring `refs/git-mcp-server/recovery/` refs before mutating; if capture fails (`capture_failed`), nothing runs, and an operation that would delete or overwrite files in a nested repository, which no capture can hold, is refused (`nested_repository`)
 - **Irreversible-action confirmation** — `git_clean` (`preview: false`), force-pushing or deleting a branch matching `GIT_PROTECTED_BRANCHES`, force-pushing tags (bulk or single-tag `force: "always"`), and deleting remote tags require `confirmed: true` by default, or interactive human approval via MCP elicitation when `GIT_ELICIT_CONFIRMATION=true` (bound to single-use `ctx.state` records)
 - **Read-only mode & parallel worktree safety** — `GIT_READ_ONLY=true` exposes only the 9 read tools and disables write tools and `git_wrapup`; writes serialize per working tree with lock-contention retries while reads stay lock-free (`GIT_OPTIONAL_LOCKS=0`), and parallel agents isolate in linked worktrees (`git_worktree add`)
 - **Config-driven signing with read-back** — unset `GIT_SIGN_COMMITS` follows git config, `true` signs with unsigned fallback and `signingWarning`, `false` disables signing; `signed` is read back from the created git object rather than assumed from flags
@@ -389,6 +390,7 @@ Set `GIT_BASE_DIR` in `env` (or `-e GIT_BASE_DIR=/path/to/repos`) to confine git
 | `GIT_READ_ONLY` | Set `true` to expose only the 9 read tools and disable `git_wrapup_instructions`, all 20 write tools, and `git_wrapup`. | `false` |
 | `GIT_PROTECTED_BRANCHES` | Comma-separated branch glob patterns requiring confirmation for force-push or remote branch deletion. | `main,master,production,prod,develop,dev` |
 | `GIT_ELICIT_CONFIRMATION` | Opt-in. Set `true` to confirm `git_clean` (`preview: false`), force-push or delete on a protected branch, force-push with `tags`, single-tag force-push (`force: "always"`), and remote tag deletion through MCP elicitation instead of `confirmed: true`. Requires stateful HTTP sessions when enabled. | `false` |
+| `GIT_CLAMP_LIMITS` | A `limit`, `maxBytes`, `maxCommits`, `maxTags`, or `contextLines` above its maximum is reduced to that maximum, and the result says so. Set `false` to reject the call instead. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto` (resolves to `stateful`). Forced to `stateful` when `GIT_ELICIT_CONFIRMATION=true`. | `auto` |

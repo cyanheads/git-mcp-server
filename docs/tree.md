@@ -1,6 +1,6 @@
 # git-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 06:15:11
+Generated on: 2026-12-22 17:22:21
 
 ```text
 git-mcp-server/
@@ -209,6 +209,7 @@ git-mcp-server/
 │   │       │   ├── repository-state.ts
 │   │       │   └── sections.ts
 │   │       └── schemas/
+│   │           ├── capped-inputs.ts
 │   │           ├── enrichment.ts
 │   │           ├── git-url-schema.ts
 │   │           ├── input-schemas.ts
@@ -233,11 +234,14 @@ git-mcp-server/
 │   │       │   │   ├── diff-repository.ts
 │   │       │   │   ├── list-refs.ts
 │   │       │   │   ├── log-repository.ts
+│   │       │   │   ├── omitted-patches.ts
 │   │       │   │   ├── reflog-entries.ts
-│   │       │   │   └── show-object.ts
+│   │       │   │   ├── show-object.ts
+│   │       │   │   └── untracked-files-diff.ts
 │   │       │   ├── remote/
 │   │       │   │   ├── branch-upstream-config.ts
 │   │       │   │   ├── clone-repository.ts
+│   │       │   │   ├── clone-submodules.ts
 │   │       │   │   ├── fetch-remote.ts
 │   │       │   │   ├── init-repository.ts
 │   │       │   │   ├── manage-remote.ts
@@ -249,10 +253,14 @@ git-mcp-server/
 │   │       │   │   ├── commit-replay.ts
 │   │       │   │   ├── merge-operation.ts
 │   │       │   │   ├── operation-state.ts
-│   │       │   │   └── rebase-operation.ts
+│   │       │   │   ├── pending-commit.ts
+│   │       │   │   ├── rebase-operation.ts
+│   │       │   │   ├── rebase-plan.ts
+│   │       │   │   └── stopped-by-hook.ts
 │   │       │   ├── commit-message.ts
 │   │       │   ├── commit-range.ts
 │   │       │   ├── diff-file-stats.ts
+│   │       │   ├── hook-failure.ts
 │   │       │   ├── multi-mode-fields.ts
 │   │       │   ├── next-tool-suggestions.ts
 │   │       │   ├── path-listing.ts
@@ -262,18 +270,27 @@ git-mcp-server/
 │   │       │   ├── repo-snapshot.ts
 │   │       │   ├── repository-status.ts
 │   │       │   ├── stash-listing.ts
+│   │       │   ├── tag-listing.ts
+│   │       │   ├── tracking-branches.ts
+│   │       │   ├── unread-directories.ts
 │   │       │   └── worktree-listing.ts
 │   │       ├── parsers/
 │   │       │   ├── blame.ts
 │   │       │   ├── clean.ts
+│   │       │   ├── conventional-commit.ts
 │   │       │   ├── diff.ts
 │   │       │   ├── log.ts
 │   │       │   ├── merge-tree.ts
 │   │       │   ├── push.ts
 │   │       │   ├── refs.ts
-│   │       │   └── status.ts
+│   │       │   ├── status.ts
+│   │       │   └── unread-directories.ts
+│   │       ├── ascii-control-char.ts
 │   │       ├── confirmation.ts
 │   │       ├── git-runner.ts
+│   │       ├── git-url.ts
+│   │       ├── hook-trace.ts
+│   │       ├── nested-repositories.ts
 │   │       ├── path-exists.ts
 │   │       ├── recovery.ts
 │   │       ├── repository-layout.ts
@@ -286,7 +303,9 @@ git-mcp-server/
 │   │   └── instructions-and-modes.test.ts
 │   ├── fuzz/
 │   ├── helpers/
-│   │   └── git-test-repo.ts
+│   │   ├── git-daemon.ts
+│   │   ├── git-test-repo.ts
+│   │   └── tool-result.ts
 │   ├── integration/
 │   │   └── stdio-e2e.test.ts
 │   ├── prompts/
@@ -296,8 +315,11 @@ git-mcp-server/
 │   ├── services/
 │   │   ├── argument-injection.test.ts
 │   │   ├── bare-repositories.test.ts
+│   │   ├── conventional-commit.test.ts
 │   │   ├── git-runner-and-parsers.test.ts
+│   │   ├── hook-trace.test.ts
 │   │   ├── path-listing.test.ts
+│   │   ├── pending-commit.test.ts
 │   │   ├── recovery.test.ts
 │   │   ├── security-hardening-batch2.test.ts
 │   │   ├── security-hardening.test.ts
@@ -310,11 +332,22 @@ git-mcp-server/
 │   │   └── definitions.smoke.test.ts
 │   └── tools/
 │       ├── branch-sequencer-tools.test.ts
+│       ├── clamped-limits.test.ts
+│       ├── failing-hooks.test.ts
 │       ├── format-renderers.test.ts
+│       ├── git-add-patch.test.ts
+│       ├── git-clone-submodules.test.ts
+│       ├── git-diff-untracked.test.ts
 │       ├── input-schemas.test.ts
 │       ├── local-write-tools.test.ts
+│       ├── message-lines.test.ts
+│       ├── nested-repositories.test.ts
 │       ├── read-tools.test.ts
-│       └── remote-worktree-tools.test.ts
+│       ├── remote-branch-guess.test.ts
+│       ├── remote-worktree-tools.test.ts
+│       ├── shared-ref-names.test.ts
+│       ├── truncation-notices.test.ts
+│       └── user-git-config.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
